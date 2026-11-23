@@ -10,10 +10,15 @@ nothing is reported as published until a bounded ``GetDataset`` poll sees ``ACTI
 write and the draft matches the new version. Republishing replaces the draft wholesale and then
 versions it; published versions are never touched. Reads use ``ListDatasetExamples`` (not the
 presigned download URL), so they stay on the guarded client and need no HTTP library.
+
+A slice whose examples encode to more than AgentCore's 5 MB inline limit is refused before any
+call. The two writes that carry the examples, ``CreateDataset`` and ``AddDatasetExamples``, are
+sent once, on a single-attempt view of the clients that keeps their guards.
 """
 
 from __future__ import annotations
 
+import json
 import time
 import uuid
 from collections.abc import Callable, Iterator, Sequence
@@ -21,6 +26,7 @@ from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import Any
 
+from botocore.config import Config
 from botocore.exceptions import (
     BotoCoreError,
     ClientError,
@@ -62,6 +68,7 @@ from calibrated_agent_evaluation.scenarios.types import (
 __all__ = [
     "DATASET_OPERATIONS",
     "MAX_EXAMPLES_PER_REQUEST",
+    "MAX_INLINE_BYTES",
     "DatasetPlan",
     "dataset_guard",
     "plan_publish",
@@ -73,6 +80,8 @@ __all__ = [
 
 _SERVICE = "bedrock-agentcore-control"
 MAX_EXAMPLES_PER_REQUEST = 1000
+MAX_INLINE_BYTES = 5_000_000
+"""The most example JSON one request carries inline: AgentCore's documented 5 MB, in bytes."""
 _FAILED = frozenset({"CREATE_FAILED", "UPDATE_FAILED", "DELETE_FAILED"})
 
 DATASET_OPERATIONS: frozenset[Operation] = frozenset(
@@ -92,6 +101,16 @@ DATASET_OPERATIONS: frozenset[Operation] = frozenset(
 
 class _WaitFailed(DatasetPublishError):
     """A bounded wait ended without the dataset ready; its message already says the state."""
+
+
+class _TooLarge(DatasetPublishError):
+    """AgentCore refused a write's inline examples as too large; publishing again can't help."""
+
+
+# The writes that carry the slice's examples inline. Each is sent once: AgentCore answers an
+# oversized body with a server error the SDK's standard retries would send three more times.
+_INLINE_WRITES = frozenset({"CreateDataset", "AddDatasetExamples"})
+_ONE_ATTEMPT = Config(retries={"mode": "standard", "total_max_attempts": 1})
 
 
 def dataset_guard() -> ReadOnlyGuard:
@@ -133,6 +152,7 @@ def plan_publish(clients: AwsClients, slice_: DatasetSlice, name: str) -> Datase
             f"the slice holds {n} scenarios, more than the {MAX_EXAMPLES_PER_REQUEST} examples "
             "AgentCore accepts in one request; split the slice (S3 uploads are not supported yet)"
         )
+    _inline_source(slice_)
     region = _region(clients)
     schema = schema_for_form(slice_.form)
     digest = content_digest(slice_)
@@ -195,9 +215,9 @@ def publish(
     """Create or version the dataset the plan names and return where the slice now lives."""
     if plan.unchanged and slice_.published is not None:
         return slice_.published
+    source = _inline_source(slice_)
+    examples = source["inlineExamples"]["examples"]
     control = clients.client(_SERVICE)
-    examples = [encode_example(s) for s in slice_.scenarios]
-    source = {"inlineExamples": {"examples": examples}}
 
     def wait(
         dataset_id: str,
@@ -221,9 +241,10 @@ def publish(
         )
 
     if plan.existing_id is None:
-        created = _call(
+        created = _send_once(
+            clients,
             "CreateDataset",
-            control.create_dataset,
+            "create_dataset",
             datasetName=plan.name,
             schemaType=plan.schema_type,
             source=source,
@@ -260,9 +281,10 @@ def publish(
                 )
             if draft_ids:
                 wait(dataset_id, "clearing the draft", draft_touched=True, count=0)
-            _call(
+            _send_once(
+                clients,
                 "AddDatasetExamples",
-                control.add_dataset_examples,
+                "add_dataset_examples",
                 datasetId=dataset_id,
                 source=source,
                 clientToken=_token(),
@@ -271,9 +293,12 @@ def publish(
         except _WaitFailed:
             raise
         except AgentCoreError as exc:
+            # Publishing the same slice again would be refused the same way; its message already
+            # says to split it.
+            then = "" if isinstance(exc, _TooLarge) else "; publish again to finish"
             raise DatasetPublishError(
                 f"{exc}; dataset {dataset_id}'s draft may now differ from its last version, which "
-                "is unchanged; publish again to finish"
+                f"is unchanged{then}"
             ) from exc
 
     try:
@@ -411,6 +436,29 @@ def _call(operation: str, fn: Callable[..., Any], **kwargs: Any) -> dict[str, An
         raise _translate(operation, exc) from exc
 
 
+def _inline_source(slice_: DatasetSlice) -> dict[str, Any]:
+    """The slice's examples as a write sends them inline, refused over :data:`MAX_INLINE_BYTES`."""
+    source: dict[str, Any] = {
+        "inlineExamples": {"examples": [encode_example(s) for s in slice_.scenarios]}
+    }
+    # Measured as botocore encodes the request body (`json.dumps` with its defaults, so non-ASCII
+    # text counts as its escapes), so the size is the one sent.
+    size = len(json.dumps(source).encode("utf-8"))
+    if size > MAX_INLINE_BYTES:
+        raise DatasetPublishError(
+            f"the slice's {len(slice_.scenarios)} scenario(s) encode to {size:,} bytes, more than "
+            f"the 5 MB ({MAX_INLINE_BYTES:,} bytes) AgentCore accepts inline in one request; split "
+            "the slice (S3 uploads are not supported yet)"
+        )
+    return source
+
+
+def _send_once(clients: AwsClients, operation: str, method: str, **kwargs: Any) -> dict[str, Any]:
+    """Send one inline write with the SDK's retries off, on clients that keep every guard."""
+    with clients.with_config(_ONE_ATTEMPT) as once:
+        return _call(operation, getattr(once.client(_SERVICE), method), **kwargs)
+
+
 def _wait_active(
     control: Any,
     dataset_id: str,
@@ -477,6 +525,14 @@ def _translate(operation: str, exc: ClientError | BotoCoreError) -> AgentCoreErr
         message = str(error.get("Message", "")) or str(exc)
         if code == "ResourceNotFoundException" and operation in _NOT_FOUND_MEANS_MISSING_VERSION:
             return DatasetVersionNotFound(f"{operation}: {message}")
+        # Seen live: an oversized inline write comes back as AuthorizerConfigurationException,
+        # "Request Too Long", which points at authorization rather than at the slice's size.
+        if operation in _INLINE_WRITES and "request too long" in message.lower():
+            return _TooLarge(
+                f"AgentCore refused {operation} as too large ({code}: {message}): it accepts at "
+                "most 5 MB of examples inline in one request; split the slice (S3 uploads are "
+                "not supported yet)"
+            )
         if code in {"AccessDeniedException", "AccessDenied", "UnauthorizedOperation"}:
             return AgentCoreError(
                 f"{operation} was denied ({message}); the credentials need "

@@ -5,20 +5,37 @@
 
 from __future__ import annotations
 
+import json
+from datetime import UTC, datetime
 from typing import Any
 
 import pytest
 from botocore.exceptions import StubResponseError
 
+from _agentcore_runtime_fakes import (
+    CountingAwsClients,
+    Scripted,
+    ScriptedSends,
+    json_answer,
+    zero_retry_backoff,
+)
 from agentcore_dataset_stubs import (
+    ARN,
     DATASET_ID,
     NAME,
+    PREDEFINED,
     Account,
     a_slice,
     pointer,
+    scenario,
 )
-from calibrated_agent_evaluation.agentcore.datasets import plan_publish, publish
-from calibrated_agent_evaluation.agentcore.datasets_codec import content_digest
+from calibrated_agent_evaluation.agentcore.datasets import (
+    MAX_INLINE_BYTES,
+    dataset_guard,
+    plan_publish,
+    publish,
+)
+from calibrated_agent_evaluation.agentcore.datasets_codec import content_digest, encode_example
 from calibrated_agent_evaluation.agentcore.errors import (
     AgentCoreError,
     AwsCredentialsMissing,
@@ -27,6 +44,7 @@ from calibrated_agent_evaluation.agentcore.errors import (
     DatasetPublishError,
     ReadOnlyViolation,
 )
+from calibrated_agent_evaluation.scenarios.types import DatasetSlice, PublishedVersion, Turn
 
 _NO_SLEEP: dict[str, Any] = {"sleep": lambda _s: None}
 
@@ -142,6 +160,105 @@ def test_more_than_a_thousand_scenarios_is_refused_before_any_call() -> None:
 
     with pytest.raises(DatasetPublishError, match="1001 scenarios.*1000"):
         plan_publish(account.clients, a_slice(1001), NAME)
+
+
+def _encoded_size(slice_: DatasetSlice) -> int:
+    """The bytes of the slice's inline examples as botocore writes them into the request body."""
+    examples = [encode_example(s) for s in slice_.scenarios]
+    return len(json.dumps({"inlineExamples": {"examples": examples}}).encode("utf-8"))
+
+
+def _sized_slice(n_bytes: int, *, published: PublishedVersion | None = None) -> DatasetSlice:
+    """A one-scenario slice whose inline examples encode to exactly ``n_bytes``."""
+    base = scenario("ORD-0000")
+    padding = n_bytes - _encoded_size(DatasetSlice(form="predefined", scenarios=[base]))
+    turn = Turn(input={"message": f"refund ORD-0000{'x' * padding}"}, expected_response='{"a":1}')
+    sized = base.model_copy(update={"turns": [turn]})
+    return DatasetSlice(form="predefined", scenarios=[sized], published=published)
+
+
+def test_a_slice_at_the_5_mb_inline_limit_is_accepted() -> None:
+    at_limit = _sized_slice(MAX_INLINE_BYTES)
+    assert _encoded_size(at_limit) == MAX_INLINE_BYTES == 5_000_000
+
+    assert plan_publish(Account().no_datasets().clients, at_limit, NAME).n_scenarios == 1
+
+
+def test_a_slice_over_the_5_mb_inline_limit_is_refused_before_creating_or_clearing() -> None:
+    over = _sized_slice(MAX_INLINE_BYTES + 1, published=pointer("1"))
+
+    # Nothing queued: any call, a read included, fails the stub.
+    with pytest.raises(DatasetPublishError, match="5,000,001 bytes") as refused:
+        plan_publish(Account().clients, over, NAME)
+    assert "5 MB" in str(refused.value)
+    assert "split the slice" in str(refused.value)
+
+    # Handed a plan made before the slice grew, publish still sends nothing: no CreateDataset for
+    # a new dataset, and no draft read or clear for an existing one.
+    new = Account().no_datasets()
+    new_plan = plan_publish(new.clients, a_slice(1), NAME)
+    existing = Account().existing().versions(1)
+    existing_plan = plan_publish(existing.clients, a_slice(1, published=pointer("1")), NAME)
+    for account, plan in ((new, new_plan), (existing, existing_plan)):
+        with pytest.raises(DatasetPublishError, match="5,000,001 bytes.*5 MB"):
+            publish(account.clients, over, plan, clock=_Clock(), **_NO_SLEEP)
+        account.done()
+
+
+_WHEN = datetime(2026, 10, 27, 19, 0, tzinfo=UTC).timestamp()
+# AgentCore answers an oversized write with a server error the SDK's standard retries resend.
+_TOO_LONG: Scripted = (
+    500,
+    {"x-amzn-errortype": "AuthorizerConfigurationException", "content-type": "application/json"},
+    b'{"message": "Request Too Long"}',
+)
+
+
+def _wire_before(operation: str) -> dict[str, list[Scripted]]:
+    """The reads a publish makes on the wire before ``operation``, its first write."""
+    if operation == "CreateDataset":
+        return {"ListDatasets": [json_answer({"datasets": []})]}
+    summary = {
+        "datasetArn": ARN,
+        "datasetId": DATASET_ID,
+        "datasetName": NAME,
+        "status": "ACTIVE",
+        "schemaType": PREDEFINED,
+        "exampleCount": 0,
+        "createdAt": _WHEN,
+        "updatedAt": _WHEN,
+    }
+    version = {"datasetVersion": "1", "exampleCount": 0, "createdAt": _WHEN}
+    # An empty draft, so the publish's next call is the add.
+    draft = {"datasetArn": ARN, "datasetId": DATASET_ID, "datasetVersion": "DRAFT", "examples": []}
+    return {
+        "ListDatasets": [json_answer({"datasets": [summary]})],
+        "ListDatasetVersions": [json_answer({"versions": [version]})],
+        "ListDatasetExamples": [json_answer(draft)],
+    }
+
+
+@pytest.mark.parametrize("operation", ["CreateDataset", "AddDatasetExamples"])
+def test_a_request_too_long_rejection_names_the_5_mb_inline_limit_and_is_sent_once(
+    monkeypatch: pytest.MonkeyPatch, operation: str
+) -> None:
+    zero_retry_backoff(monkeypatch)
+    # Enough answers for every attempt the SDK's default retries would make.
+    sends = ScriptedSends({**_wire_before(operation), operation: [_TOO_LONG] * 4})
+    slice_ = a_slice(published=pointer("1") if operation == "AddDatasetExamples" else None)
+    with CountingAwsClients(sends, handlers=[dataset_guard()]) as clients:
+        plan = plan_publish(clients, slice_, NAME)
+
+        with pytest.raises(DatasetPublishError) as refused:
+            publish(clients, slice_, plan, clock=_Clock(), **_NO_SLEEP)
+
+    assert sends.count(operation) == 1
+    message = str(refused.value)
+    assert f"AgentCore refused {operation} as too large" in message
+    assert "Request Too Long" in message
+    assert "5 MB" in message
+    assert "split the slice" in message
+    assert "publish again to finish" not in message
 
 
 @pytest.mark.parametrize("name", ["a", "orderbot_regressions", "A" + "b" * 47])
