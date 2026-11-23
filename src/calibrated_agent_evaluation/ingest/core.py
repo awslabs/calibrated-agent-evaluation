@@ -323,6 +323,22 @@ def content_loss_error(source_content_span_count: int) -> IngestError:
     )
 
 
+def agent_content_loss_error(source_agent_content_span_count: int) -> IngestError:
+    """Build the refusal for agent messages present on the source but none recovered.
+
+    The part of a content loss :func:`content_loss_error` cannot see once tools kept their
+    arguments: the trace has content, but none of it is what the agent was asked or answered.
+    """
+    return IngestError(
+        f"source carried agent input or output on {source_agent_content_span_count} "
+        "invoke_agent span(s) but the normalized trace recovered no agent input or output, only "
+        "tool content; the agent's messages are in a shape or placement the adapter did not read, "
+        "and tool arguments alone are not a record of what the agent was asked or answered. "
+        "Refusing rather than persisting the run with its conversation empty; report the message "
+        "shape as an adapter gap"
+    )
+
+
 def probed_refusal_error(trace_id: str, reason: str | None = None) -> IngestError:
     """Build the ``--require-owned`` refusal for a trace that degraded to outcome-only.
 
@@ -386,6 +402,35 @@ _CONTENT_ROLES: tuple[content_placements.ContentRole, ...] = (
 )
 
 
+def source_agent_content_span_count(otlp: dict[str, Any]) -> int:
+    """Count the source's ``invoke_agent`` spans that carry the agent's own input or output.
+
+    The agent half of :func:`source_content_span_count`: a span counts when it carries a value on
+    a registered agent input/output placement, or an agent message event (a user message, an
+    assistant message, a choice, or the inference-details event). Tool arguments and results are
+    left out, so a trace that lost every agent message while its tools kept their arguments can be
+    told from one whose agent spans never carried a message.
+    """
+    keys = tuple(
+        dict.fromkeys(
+            key for role in _AGENT_CONTENT_ROLES for key in content_placements.placement_keys(role)
+        )
+    )
+    events = (EVENT_USER_MESSAGE, EVENT_ASSISTANT_MESSAGE, EVENT_CHOICE, EVENT_INFERENCE_DETAILS)
+    return sum(
+        1
+        for span in iter_spans(otlp)
+        if attributes(span).get(ATTR_OP) == "invoke_agent"
+        and (
+            any(_has_payload(latest_content(span, key)) for key in keys)
+            or any(event for name in events for event in event_attributes(span, name))
+        )
+    )
+
+
+_AGENT_CONTENT_ROLES: tuple[content_placements.ContentRole, ...] = ("agent_input", "agent_output")
+
+
 def _has_payload(value: Any) -> bool:
     """Whether an attribute value holds content, reading a JSON string as the value it encodes."""
     if isinstance(value, str):
@@ -427,6 +472,7 @@ def verify_no_silent_loss(
     source_content_spans: int = 0,
     recovery: Recovery | None = None,
     source_agent_spans: int | None = None,
+    source_agent_content_spans: int = 0,
 ) -> None:
     """Refuse a trace that would silently lose data; no-op on a faithful one.
 
@@ -461,6 +507,12 @@ def verify_no_silent_loss(
     ``source_agent_spans`` is the source's agent-span count (:func:`source_agent_span_count`),
     ``None`` when the caller did not measure it. A tool loss whose source has no agent span at all
     is refused as a run whose agent spans are missing, not as an adapter mismatch.
+
+    ``source_agent_content_spans`` (:func:`source_agent_content_span_count`) gates the agent's own
+    messages on their own, for an ``owned`` trace: tool arguments are content, so a trace that lost
+    every agent message while its tools kept their arguments clears the content gate. When the
+    source's agent spans carried input or output and no normalized span came back with either, the
+    trace is refused. It defaults to 0 (off), like ``source_content_spans``.
     """
     if dup_span_names:
         raise duplicate_span_error(dup_span_names)
@@ -473,6 +525,12 @@ def verify_no_silent_loss(
         raise tool_loss_error(source_tool_span_count, agent_spans_missing=source_agent_spans == 0)
     if source_content_spans > 0 and not _recovered_any_content(trace, source_content_spans):
         raise content_loss_error(source_content_spans)
+    if (
+        source_agent_content_spans > 0
+        and trace.ownership == "owned"
+        and not any(span.input or span.output for span in trace.spans)
+    ):
+        raise agent_content_loss_error(source_agent_content_spans)
 
 
 def _recovered_any_content(trace: Trace, source_content_spans: int) -> bool:
@@ -635,6 +693,7 @@ def _ingest_path(
     tool_spans = 0
     content_spans = 0
     agent_spans: int | None = None
+    agent_content_spans = 0
     dup_names: list[str] = []
     if isinstance(descriptor, OTelSpans | StrandsSession):
         try:
@@ -655,6 +714,7 @@ def _ingest_path(
             tool_spans, dup_names = source_signals(loaded)
             content_spans = source_content_span_count(loaded)
             agent_spans = source_agent_span_count(loaded)
+            agent_content_spans = source_agent_content_span_count(loaded)
         except _UNHANDLED_CONTENT as exc:
             reason = unreadable_source_error(exc)
             return [IngestResult(source=src, status="skipped", adapter=adapter, reason=reason)]
@@ -687,6 +747,7 @@ def _ingest_path(
             tool_spans=tool_spans if source_tools is None else source_tools,
             content_spans=content_spans,
             agent_spans=agent_spans,
+            agent_content_spans=agent_content_spans,
             backend=backend,
             dry_run=dry_run,
             require_owned=require_owned,
@@ -782,6 +843,7 @@ def _ingest_dataset(
                     tool_spans=tool_spans,
                     content_spans=source_content_span_count(otlp),
                     agent_spans=source_agent_span_count(otlp),
+                    agent_content_spans=source_agent_content_span_count(otlp),
                     backend=backend,
                     dry_run=dry_run,
                     require_owned=require_owned,
@@ -841,6 +903,7 @@ def _gate_and_persist(
     stamp_frame: Frame | None = None,
     session_id: str | None = None,
     agent_spans: int | None = None,
+    agent_content_spans: int = 0,
 ) -> IngestResult:
     """Run the gates on one normalized trace and persist it unless refused or a dry run.
 
@@ -866,6 +929,7 @@ def _gate_and_persist(
             source_content_spans=content_spans,
             recovery=recovery,
             source_agent_spans=agent_spans,
+            source_agent_content_spans=agent_content_spans,
         )
     except IngestError as exc:
         return IngestResult(

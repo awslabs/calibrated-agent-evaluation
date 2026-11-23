@@ -38,6 +38,7 @@ from collections import defaultdict
 from typing import Any
 
 from calibrated_agent_evaluation.agentcore.errors import AgentCoreContentMissing, AgentCoreError
+from calibrated_agent_evaluation.ingest.detect import looks_strands
 from calibrated_agent_evaluation.normalize import otlp_json
 from calibrated_agent_evaluation.normalize.otlp_json import (
     ATTR_INPUT_CONTENT,
@@ -54,6 +55,8 @@ from calibrated_agent_evaluation.normalize.otlp_json import (
 # AgentCore stamps each execute_tool span with the id of the tool-use it ran; the content records
 # carry the same id, so it is the join key between a tool span and its arguments/result.
 _ATTR_TOOL_CALL_ID = "gen_ai.tool.call.id"
+# The instrumentation scope whose event grammar the re-homed content is written in.
+_REHOMED_SCOPE = "strands.telemetry.tracer"
 
 
 def xray_trace_id_to_otel(raw: str) -> str:
@@ -128,14 +131,98 @@ def adot_to_otlp(
             # rather than being rejected as a dangling edge.
             span["parentSpanId"] = ""
 
-    return {
+    otlp = {
         "resourceSpans": [
             {
                 "resource": {"attributes": dict(resource_attributes or {})},
-                "scopeSpans": [{"scope": {"name": "strands.telemetry.tracer"}, "spans": spans}],
+                "scopeSpans": _scope_spans(spans),
             }
         ]
     }
+    if looks_strands(otlp):
+        # Only the Strands grammar needs it: it reads messages in the OTel `parts` shape alone,
+        # where the generic reader keeps a span's message list as it was recorded.
+        for span in spans:
+            _read_converse_messages(span)
+    return otlp
+
+
+def _scope_spans(spans: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Group the spans by the instrumentation scope each record carries, in first-seen order.
+
+    A span's ``aws/spans`` record names the scope that emitted it (``strands.telemetry.tracer``,
+    the HTTP server's instrumentation, the model client's), and the ingest picks the grammar it
+    reads a trace with from those scopes. Each span keeps its own, so a non-Strands agent is not
+    read with the Strands grammar. A record that names no scope is put under the Strands scope:
+    the content re-homed above is written in the Strands event grammar, and with no scope to say
+    otherwise that is the grammar that reads it.
+    """
+    groups: dict[str, dict[str, Any]] = {}
+    for span in spans:
+        recorded = span.pop("scope", None)
+        named = isinstance(recorded, dict) and isinstance(recorded.get("name"), str)
+        scope = dict(recorded) if named else {"name": _REHOMED_SCOPE}
+        key = json.dumps(scope, sort_keys=True, default=str)
+        groups.setdefault(key, {"scope": scope, "spans": []})["spans"].append(span)
+    return list(groups.values())
+
+
+def _read_converse_messages(span: dict[str, Any]) -> None:
+    """Give Converse-shape messages on a span the OTel ``parts`` the normalizer reads.
+
+    A span can carry its messages on its own ``gen_ai.input.messages`` / ``gen_ai.output.messages``
+    in the Bedrock Converse shape, ``[{"role", "content": [{"text": ...}]}]``, which is what
+    ``evaluate_payload`` writes; the Strands grammar reads only the OTel shape,
+    ``[{"role", "parts": [{"type": "text", "content": ...}]}]``, and found no text in the other.
+    Each message with text blocks and no ``parts`` gets one text part per block, alongside its
+    original ``content``, and the attribute keeps its encoding (a list, or a JSON string).
+    """
+    raw = span.get("attributes")
+    if not isinstance(raw, dict):
+        return
+    for key in (ATTR_INPUT_MESSAGES, ATTR_OUTPUT_MESSAGES):
+        value = raw.get(key)
+        messages = _decoded(value)
+        if not isinstance(messages, list):
+            continue
+        converted = [_with_text_parts(message) for message in messages]
+        if converted == messages:
+            continue
+        raw = {**raw, key: json.dumps(converted) if isinstance(value, str) else converted}
+        span["attributes"] = raw
+
+
+def _with_text_parts(message: Any) -> Any:
+    """``message`` with a text part per Converse text block, when it has blocks and no parts."""
+    if not isinstance(message, dict) or "parts" in message:
+        return message
+    blocks = message.get("content")
+    if not isinstance(blocks, list):
+        return message
+    parts = [
+        {"type": "text", "content": block["text"]}
+        for block in blocks
+        if isinstance(block, dict) and isinstance(block.get("text"), str) and block["text"]
+    ]
+    return {**message, "parts": parts} if parts else message
+
+
+def _decoded(value: Any) -> Any:
+    """An attribute value, with a JSON string read as the value it encodes."""
+    if isinstance(value, str):
+        try:
+            return json.loads(value)
+        except json.JSONDecodeError:
+            return value
+    return value
+
+
+def _has_payload(value: Any) -> bool:
+    """Whether a content attribute holds content: ``""``, ``"[]"``, ``[]`` and ``{}`` do not."""
+    decoded = _decoded(value)
+    if isinstance(decoded, str):
+        return bool(decoded.strip())
+    return decoded not in (None, [], {})
 
 
 def _op(span: dict[str, Any]) -> str | None:
@@ -254,13 +341,15 @@ def _has_agent_content(span: dict[str, Any]) -> bool:
     # Recognise content in every placement the normalizer recovers from, so the gate is never
     # narrower than the adapter (a narrower gate falsely refuses a trace the pipeline could read):
     # latest-convention messages on the span OR the inference-details event (latest_content tries
-    # both), the legacy single-blob content attributes, and the legacy user/choice events.
-    if otlp_json.latest_content(span, ATTR_INPUT_MESSAGES) or otlp_json.latest_content(
-        span, ATTR_OUTPUT_MESSAGES
+    # both), the legacy single-blob content attributes, and the legacy user/choice events. An
+    # attribute that is present but holds nothing (`"[]"`) is not content. Whether content that is
+    # present can be read is checked after normalization, by the shared ingest gate.
+    if _has_payload(otlp_json.latest_content(span, ATTR_INPUT_MESSAGES)) or _has_payload(
+        otlp_json.latest_content(span, ATTR_OUTPUT_MESSAGES)
     ):
         return True
     attrs = otlp_json.attributes(span)
-    if attrs.get(ATTR_INPUT_CONTENT) or attrs.get(ATTR_OUTPUT_CONTENT):
+    if _has_payload(attrs.get(ATTR_INPUT_CONTENT)) or _has_payload(attrs.get(ATTR_OUTPUT_CONTENT)):
         return True
     return _has_event(span, EVENT_USER_MESSAGE) or _has_event(span, EVENT_CHOICE)
 

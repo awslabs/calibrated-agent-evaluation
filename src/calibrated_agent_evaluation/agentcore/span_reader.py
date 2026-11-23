@@ -345,6 +345,16 @@ class AgentCoreSpanReader:
         self, spans: list[dict[str, Any]], content: list[dict[str, Any]], trace_id: str, w3c: str
     ) -> list[Span]:
         """Join, normalize and check one stable read; raise when it is not yet a whole tree."""
+        if not any(
+            _mapping(span.get("attributes")).get("gen_ai.operation.name") == "invoke_agent"
+            for span in spans
+        ):
+            # Only the runtime's HTTP span, or model and tool spans, so far: no agent roots a tree.
+            raise _NoAgentTree(
+                f"run {trace_id!r} (w3c {w3c!r}) has no agent span yet ({len(spans)} span(s) "
+                "read), so its spans form no agent span tree. Refused rather than returned as an "
+                "empty list"
+            )
         otlp = adot_to_otlp(spans, content)
         tree = self._normalize(otlp, trace_id)
         if not tree:

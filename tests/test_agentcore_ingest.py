@@ -6,13 +6,14 @@
 from __future__ import annotations
 
 import dataclasses
+import json
 from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
 
 import pytest
 
-from _agentcore_capture import captured_run
+from _agentcore_capture import CAPTURED_QUESTION, captured_run
 from calibrated_agent_evaluation.agentcore.ingest import ingest_agentcore
 from calibrated_agent_evaluation.agentcore.settle import SettlePolicy
 from calibrated_agent_evaluation.agentcore.sources import (
@@ -326,6 +327,63 @@ def test_a_mixed_session_trace_is_still_refused_without_rekeying(tmp_path: Path)
     [result] = report.results
     assert result.status == "skipped"
     assert "2 session ids" in (result.reason or "")
+    assert backend.query() == []
+
+
+def _as_exported(trace: Trace) -> RawTrace:
+    """``trace`` as the Evaluate serializer writes it: unified spans, messages on the spans.
+
+    The span documents carry the agent's messages on their own attributes in the Converse shape
+    (``{"role", "content": [{"text"}]}``) under a generic instrumentation scope, with no
+    ``otel-rt-logs`` records; exported into ``aws/spans``, that is what a reader decodes.
+    """
+    from calibrated_agent_evaluation.agentcore.evaluate_payload import trace_to_evaluation_input
+
+    documents = trace_to_evaluation_input(trace)["sessionSpans"]
+    trace_id = documents[0]["traceId"]
+    return RawTrace(
+        trace_id=trace_id, span_records=documents, log_records=[], session_ids=(trace_id,)
+    )
+
+
+def test_converse_shape_messages_on_the_agent_span_survive_or_refuse(tmp_path: Path) -> None:
+    _, original = _pull([_capture()], tmp_path / "original")
+    exported = _as_exported(original.get_trace(_CAPTURE_ID))
+
+    report, backend = _pull([exported], tmp_path / "exported")
+
+    [result] = report.results
+    assert result.status == "ingested", result.reason
+    [agent] = backend.get_trace(exported.trace_id).spans
+    assert CAPTURED_QUESTION in json.dumps(agent.input)
+    assert "RF-30187" in json.dumps(agent.output)  # the refund id the agent's answer gives
+    assert len(agent.tool_calls) == 3
+
+
+def test_an_agent_whose_messages_are_unreadable_is_refused_though_its_tools_kept_args(
+    tmp_path: Path,
+) -> None:
+    _, original = _pull([_capture()], tmp_path / "original")
+    exported = _as_exported(original.get_trace(_CAPTURE_ID))
+    for span in exported.span_records:
+        attributes = span["attributes"]
+        if attributes.get("gen_ai.operation.name") != "invoke_agent":
+            continue
+        # The same messages in a shape no reader knows: neither parts nor content blocks.
+        for key, role in (("gen_ai.input.messages", "user"), ("gen_ai.output.messages", "agent")):
+            [message] = attributes[key]
+            attributes[key] = [{"role": role, "text": message["content"][0]["text"]}]
+        for key in ("gen_ai.task.input", "gen_ai.task.output"):
+            attributes.pop(key)
+        for key in ("agentcore.invocation.user_prompt", "agentcore.invocation.agent_response"):
+            attributes.pop(key)
+        span["scope"] = {"name": "strands.telemetry.tracer"}
+
+    report, backend = _pull([exported], tmp_path / "exported")
+
+    [result] = report.results
+    assert result.status == "refused"
+    assert "agent input or output" in (result.reason or "")
     assert backend.query() == []
 
 
