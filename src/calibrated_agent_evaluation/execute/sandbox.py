@@ -9,7 +9,7 @@ seam and never see a vendor type. Only CODE execution is pluggable; SQL executio
 
 ``LocalSubprocessSandbox`` is the default: an isolated-mode (``python -I``) subprocess under a
 wall-clock timeout, in a per-execution temporary working directory, with a minimal environment that
-inherits none of the caller's variables, Python-level socket creation disabled inside the child and
+inherits none of the caller's variables, Python-level Internet sockets refused inside the child and
 POSIX CPU/memory limits applied where the platform offers them. It is best-effort resource and
 accident isolation for benchmark code and is not a security boundary: the network block and the
 working directory are Python-level measures that code can bypass (it can restore the socket module,
@@ -36,21 +36,38 @@ from typing import Protocol, runtime_checkable
 
 from calibrated_agent_evaluation.execute.errors import SandboxError
 
-# Source that disables Python-level socket creation in the process that runs it. The local sandbox
-# prepends it to every program; a program that runs further Python children (the code scorer's
-# harness does) must apply it in them too, since a fresh interpreter starts unpatched. Best-effort
-# only: code can undo it. Patching ``socket.socket.__init__`` keeps the class intact, so modules
-# that subclass it (``ssl``) still import.
+# Source that refuses Internet sockets (IPv4 and IPv6) in the process that runs it. The local
+# sandbox prepends it to every program; a program that runs further Python children (the code
+# scorer's harness does) must apply it in them too, since a fresh interpreter starts unpatched.
+# Best-effort only: code can undo it. The check sits in the constructor of the C socket type, which
+# ``socket.socket`` calls on every construction, so the socket classes stay classes (``ssl``
+# subclasses them) and local sockets still open: asyncio's event loop and multiprocessing pipes use
+# AF_UNIX socket pairs, which are not the network. A socket wrapped from an existing descriptor is
+# checked by the family it turns out to have. ``create_connection`` is refused outright, before it
+# resolves a host name. On Windows, where socket pairs are built from loopback TCP, asyncio and
+# multiprocessing pipes are refused too.
 NETWORK_BLOCK_SOURCE = (
     "import socket as _cae_socket, _socket as _cae_csocket\n"
-    "def _cae_blocked(*a, **k):\n"
-    "    raise OSError('network disabled in the sandbox')\n"
-    "_cae_socket.socket.__init__ = _cae_blocked\n"
-    "for _cae_mod, _cae_name in ((_cae_socket, 'create_connection'), (_cae_socket, 'socketpair'),\n"
-    "        (_cae_socket, 'fromfd'), (_cae_csocket, 'socket'), (_cae_csocket, 'socketpair')):\n"
-    "    if hasattr(_cae_mod, _cae_name):\n"
-    "        setattr(_cae_mod, _cae_name, _cae_blocked)\n"
-    "del _cae_socket, _cae_csocket, _cae_mod, _cae_name\n"
+    "def _cae_network_block(socket_mod, c_mod):\n"
+    "    c_socket = c_mod.socket\n"
+    "    c_init = c_socket.__init__\n"
+    "    names = ('AF_INET', 'AF_INET6')\n"
+    "    inet = frozenset(getattr(c_mod, n) for n in names if hasattr(c_mod, n))\n"
+    "    def refuse(*a, **k):\n"
+    "        raise OSError('network disabled in the sandbox')\n"
+    "    def guarded_init(self, family=-1, type=-1, proto=-1, fileno=None):\n"
+    "        if fileno is None and (family == -1 or family in inet):\n"
+    "            refuse()\n"
+    "        c_init(self, family, type, proto, fileno)\n"
+    "        if self.family in inet:\n"
+    "            self.detach()\n"
+    "            refuse()\n"
+    "    body = {'__init__': guarded_init, '__module__': '_socket'}\n"
+    "    guarded = type('socket', (c_socket,), body)\n"
+    "    c_mod.socket = c_mod.SocketType = socket_mod.SocketType = guarded\n"
+    "    socket_mod.create_connection = refuse\n"
+    "_cae_network_block(_cae_socket, _cae_csocket)\n"
+    "del _cae_socket, _cae_csocket, _cae_network_block\n"
 )
 
 # ``python -I`` leaves the script's directory off ``sys.path``; put the sandbox dir back so seeded

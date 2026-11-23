@@ -44,6 +44,74 @@ def test_outbound_network_is_disabled_inside_the_sandbox() -> None:
     assert "network disabled" in result.stderr
 
 
+_NETWORK_MODULES = (
+    "ssl",
+    "urllib.request",
+    "http.client",
+    "asyncio",
+    "smtplib",
+    "ftplib",
+    "xmlrpc.client",
+)
+
+
+@pytest.mark.parametrize("module", _NETWORK_MODULES)
+def test_standard_network_modules_import_under_the_network_block(module: str) -> None:
+    """A program that only imports a standard network module runs; the block bites when the
+    program reaches for the network, not at import."""
+    result = LocalSubprocessSandbox().run_code(f"import {module}\nprint('imported')", timeout_s=20)
+    assert result.exit_code == 0, result.stderr
+    assert "imported" in result.stdout
+
+
+def test_local_ipc_still_works_under_the_network_block() -> None:
+    """asyncio's event loop and multiprocessing pipes use local socket pairs; those are not the
+    network, so they keep working."""
+    code = (
+        "import asyncio, multiprocessing\n"
+        "async def main():\n"
+        "    await asyncio.sleep(0)\n"
+        "    return 7\n"
+        "print('loop', asyncio.run(main()))\n"
+        "a, b = multiprocessing.Pipe()\n"
+        "a.send('ping')\n"
+        "print('pipe', b.recv())\n"
+    )
+    result = LocalSubprocessSandbox().run_code(code, timeout_s=20)
+    assert result.exit_code == 0, result.stderr
+    assert "loop 7" in result.stdout
+    assert "pipe ping" in result.stdout
+
+
+@pytest.mark.parametrize(
+    "opener",
+    [
+        "socket.socket(socket.AF_INET, socket.SOCK_STREAM)",
+        "socket.socket(socket.AF_INET6, socket.SOCK_DGRAM)",
+        "socket.socket()",
+        "socket.create_connection(('127.0.0.1', 9), timeout=1)",
+        "socket.socket(fileno=socket.socket(socket.AF_UNIX).detach())",
+    ],
+)
+def test_an_internet_socket_is_refused_as_a_network_error(opener: str) -> None:
+    code = (
+        "import socket\n"
+        "try:\n"
+        f"    {opener}\n"
+        "except OSError as exc:\n"
+        "    print('refused', exc)\n"
+        "else:\n"
+        "    print('opened')\n"
+    )
+    result = LocalSubprocessSandbox().run_code(code, timeout_s=10)
+    assert result.exit_code == 0, result.stderr
+    if "AF_UNIX" in opener:
+        # Wrapping a local socket's descriptor is still local IPC.
+        assert "opened" in result.stdout
+    else:
+        assert "refused network disabled in the sandbox" in result.stdout
+
+
 def test_a_limitless_host_still_runs_and_records_limits_not_applied(monkeypatch) -> None:
     # Force the no-POSIX-limits path (e.g. Windows) and confirm the run still completes.
     monkeypatch.setattr(

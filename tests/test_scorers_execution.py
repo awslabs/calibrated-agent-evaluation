@@ -268,6 +268,23 @@ def test_a_candidate_cannot_open_a_socket_to_a_live_listener() -> None:
     assert label.outcome == "PASS", label.critique
 
 
+def test_a_correct_asyncio_candidate_passes_under_the_network_block() -> None:
+    """The scored code runs under the network block, which refuses Internet sockets only, so a
+    correct solution built on asyncio (whose event loop opens a local socket pair) scores PASS."""
+    code = (
+        "import asyncio, urllib.request\n"
+        "async def _add(a, b):\n"
+        "    await asyncio.sleep(0)\n"
+        "    return a + b\n"
+        "def add(a, b):\n"
+        "    return asyncio.run(_add(a, b))\n"
+    )
+    label = CodeExecutionScorer(timeout_s=20).score(
+        {"code": code}, {"tests": _TESTS}, trace_id="t-async"
+    )
+    assert label.outcome == "PASS", label.critique
+
+
 def test_a_candidate_that_forges_the_old_result_file_and_exits_still_fails() -> None:
     forged = (
         "import json, os\n"
