@@ -89,6 +89,9 @@ def run_slice(args: argparse.Namespace) -> StageOutcome:
             "or recording run"
         )
     scenarios = [s for s in slice_.scenarios if isinstance(s, SimulatedScenario)]
+    if judge_file is not None:
+        # Known from the slice alone: a scenario the judge can't send is refused before the plan.
+        _require_judgeable(scenarios)
     most_turns = sum(s.max_turns for s in scenarios)
     # What each turn on a runtime can bill beyond its invocation: its span read's queries under
     # --omni (the default Logs Insights read bills none). A local agent's turns bill nothing.
@@ -129,6 +132,11 @@ def run_slice(args: argparse.Namespace) -> StageOutcome:
                 "CALIBRATED_AGENT_EVALUATION_CASSETTE_MODE=replay and --cassette PATH"
             )
         budget = _check_budget(most_billed) if most_billed and not replay else None
+        # Built from its evaluator (a GetEvaluator read, not billed) before any conversation runs,
+        # so an evaluator whose level the judge can't run is refused before anything is billed.
+        judge = (
+            None if judge_file is None else _build_judge(args, judge_file, budget, executor_flag)
+        )
         if executor_flag == "agentcore":
             executor, task_for = _agentcore_executor(args, mode, cassette, budget)
         else:
@@ -140,8 +148,8 @@ def run_slice(args: argparse.Namespace) -> StageOutcome:
             backend.put_trace(trace)
         judged = (
             []
-            if judge_file is None
-            else _judge(args, judge_file, traces, budget, backend, executor_flag)
+            if judge is None
+            else _judge(args, judge_file, judge, traces, budget, backend, executor_flag)
         )
 
     summary = [
@@ -293,19 +301,25 @@ def _judge_file(args: argparse.Namespace) -> Any:
     return judge_file
 
 
-def _judge(
-    args: argparse.Namespace,
-    judge_file: Any,
-    traces: list[Any],
-    budget: Any,
-    backend: Any,
-    executor_flag: str,
-) -> list[str]:
-    """Judge every stored conversation; store the verdicts once every result has mapped."""
-    from calibrated_agent_evaluation._model import replace
+def _require_judgeable(scenarios: list[Any]) -> None:
+    """Refuse a scenario whose assertions one ``Evaluate`` call can't carry, before any call.
+
+    Raises:
+        AgentCoreBlankAssertion: A scenario has a blank assertion.
+        AgentCoreEvaluateLimitExceeded: A scenario has more assertions than one call takes.
+    """
+    from calibrated_agent_evaluation.agentcore.evaluate_payload import require_sendable_assertions
+
+    for scenario in scenarios:
+        require_sendable_assertions(
+            scenario.assertions,
+            owner=f"scenario {scenario.scenario_id!r}, which --judge would send to the evaluator,",
+        )
+
+
+def _judge_clients(args: argparse.Namespace, budget: Any, executor_flag: str) -> Any:
+    """The AWS clients the judge calls on: the runtime's region with a runtime, else --region."""
     from calibrated_agent_evaluation.agentcore import AwsClients
-    from calibrated_agent_evaluation.agentcore.evaluate import run_agentcore_judge
-    from calibrated_agent_evaluation.agentcore.judge import build_agentcore_judge
 
     region = (
         args.runtime_arn.split(":")[3]
@@ -313,6 +327,37 @@ def _judge(
         else getattr(args, "region", None)
     )
     handlers = [budget] if budget is not None else []
+    return AwsClients.from_profile(
+        region=region, profile=getattr(args, "profile", None), handlers=handlers
+    )
+
+
+def _build_judge(args: argparse.Namespace, judge_file: Any, budget: Any, executor_flag: str) -> Any:
+    """The judge ``judge_file`` names, built from its evaluator before any conversation runs.
+
+    Raises:
+        AgentCoreEvaluatorLevelUnsupported: The evaluator is not a SESSION evaluator.
+        AgentCoreError: The account has no such evaluator, or the read failed.
+    """
+    from calibrated_agent_evaluation.agentcore.judge import build_agentcore_judge
+
+    with _judge_clients(args, budget, executor_flag) as clients:
+        return build_agentcore_judge(judge_file, clients=clients)
+
+
+def _judge(
+    args: argparse.Namespace,
+    judge_file: Any,
+    judge: Any,
+    traces: list[Any],
+    budget: Any,
+    backend: Any,
+    executor_flag: str,
+) -> list[str]:
+    """Judge every stored conversation; store the verdicts once every result has mapped."""
+    from calibrated_agent_evaluation._model import replace
+    from calibrated_agent_evaluation.agentcore.evaluate import run_agentcore_judge
+
     estimate_text: list[str] = []
 
     def confirm(estimate: Any) -> bool:
@@ -320,10 +365,7 @@ def _judge(
         estimate_text.append(estimate.describe())
         return True
 
-    with AwsClients.from_profile(
-        region=region, profile=getattr(args, "profile", None), handlers=handlers
-    ) as clients:
-        judge = build_agentcore_judge(judge_file, clients=clients)
+    with _judge_clients(args, budget, executor_flag) as clients:
         labels = run_agentcore_judge(judge, traces, clients=clients, confirm=confirm)
     verdicts = [replace(label, failure_mode=judge_file.failure_mode) for label in labels]
     for label in verdicts:

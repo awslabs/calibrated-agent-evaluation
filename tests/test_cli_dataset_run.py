@@ -376,29 +376,40 @@ _GOAL_SUCCESS = {
 
 
 class _JudgedRuntime(_Runtime):
-    """``_Runtime`` for the run's clients, then a second set that answers the judge's calls.
+    """``_Runtime`` for the run's clients, between a set that answers the judge's ``GetEvaluator``
+    with ``evaluator`` and one that answers its ``Evaluate`` calls.
 
-    The judge's clients are built after every conversation is stored, so each verdict is
+    The judge is built from its evaluator before any conversation runs, on the first set. The
+    second is the run's. The third is built after every conversation is stored, so each verdict is
     addressed to the session its conversation is sent as, read off the stored trace.
     """
 
     def __init__(
-        self, conversations: list[int], verdicts: dict[str, tuple[float, str]], root: Path
+        self,
+        conversations: list[int],
+        verdicts: dict[str, tuple[float, str]],
+        root: Path,
+        *,
+        evaluator: dict[str, Any] | None = None,
     ) -> None:
         super().__init__(conversations)
         self.verdicts = verdicts
         self.root = root
+        self.evaluator = _GOAL_SUCCESS if evaluator is None else evaluator
 
     def __call__(self, *, region: str | None = None, **options: Any) -> StubbedAwsClients:
-        if not self.built:
+        if len(self.built) == 1:
             return super().__call__(region=region, **options)
         from calibrated_agent_evaluation.agentcore.evaluate_payload import conversation_session_id
 
         options.pop("profile", None)
         clients = StubbedAwsClients(region=region or REGION, **options)
-        clients.stub("bedrock-agentcore-control").add_response(
-            "get_evaluator", _GOAL_SUCCESS, {"evaluatorId": "Builtin.GoalSuccessRate"}
-        )
+        if not self.built:
+            clients.stub("bedrock-agentcore-control").add_response(
+                "get_evaluator", self.evaluator, {"evaluatorId": "Builtin.GoalSuccessRate"}
+            )
+            self.built.append(clients)
+            return clients
         with LocalBackend(root=self.root) as backend:
             stored = {t.input["scenario_id"]: t for t in backend.query()}
         for scenario_id in ("ORD-1001-sim", "ORD-1002-sim"):
@@ -473,8 +484,54 @@ def test_judging_stores_one_advisory_verdict_per_conversation(
         "1 of 2 scenario(s) had no assertions and were judged on their goal alone: ORD-1002-sim"
         in out
     )
-    [_run_clients, judge_clients] = runtime.built
+    [evaluator_clients, _run_clients, judge_clients] = runtime.built
+    evaluator_clients.assert_no_pending_responses()
     judge_clients.assert_no_pending_responses()
+
+
+def test_a_session_judge_over_a_trace_evaluator_is_refused_before_any_conversation_runs(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    root = tmp_path / "store"
+    trace_level = {**_GOAL_SUCCESS, "level": "TRACE"}
+    runtime = _runtime(monkeypatch, _JudgedRuntime([1, 1], _VERDICTS, root, evaluator=trace_level))
+    _actor(monkeypatch, follow_ups=0)
+
+    rc = _run(root, _SLICE, *_AGENTCORE, "--judge", str(_JUDGE), "--yes", "--explain")
+
+    err = capsys.readouterr().err
+    assert rc == EXIT_DOMAIN_ERROR
+    assert "AgentCoreEvaluatorLevelUnsupported" in err
+    assert "is a TRACE evaluator, and a session judge runs SESSION evaluators" in err
+    # Only the judge's evaluator was read: the run's clients were never built.
+    [evaluator_clients] = runtime.built
+    evaluator_clients.assert_no_pending_responses()
+    assert runtime.invocations == 0
+    assert _stored(root) == []
+
+
+def test_a_scenario_over_100_assertions_is_refused_before_any_conversation_runs(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    slice_ = read_slice(_SLICE)
+    first, *rest = slice_.scenarios
+    crowded = first.model_copy(update={"assertions": [f"assertion {n}" for n in range(1, 102)]})
+    path = tmp_path / "crowded.json"
+    write_slice(path, slice_.model_copy(update={"scenarios": [crowded, *rest]}))
+    root = tmp_path / "store"
+    runtime = _runtime(monkeypatch, _JudgedRuntime([1, 1], _VERDICTS, root))
+    _actor(monkeypatch, follow_ups=0)
+
+    rc = _run(root, path, *_AGENTCORE, "--judge", str(_JUDGE), "--yes", "--explain")
+
+    err = capsys.readouterr().err
+    assert rc == EXIT_DOMAIN_ERROR
+    assert "AgentCoreEvaluateLimitExceeded" in err
+    assert "scenario 'ORD-1001-sim'" in err
+    assert "has 101 assertions, and one Evaluate reference input takes at most 100" in err
+    assert runtime.built == []
+    assert runtime.invocations == 0
+    assert _stored(root) == []
 
 
 def test_judging_is_refused_in_replay(

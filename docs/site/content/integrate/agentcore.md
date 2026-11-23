@@ -509,13 +509,16 @@ calibrated-agent-evaluation dataset run slice.json --executor agentcore --runtim
 ```
 
 Without `--yes`, the run only prints its plan: the scenarios, the most agent turns it can send,
-and the most `Evaluate` calls. With `--yes`, it holds every conversation, then stores each as one
-trace: its transcript, the goal, the assertions, why it stopped, and every turn's spans. A slice
-that was published also names its dataset id and version on each trace. Then it sends each
-conversation to the evaluator as one session, each turn as its own trace and the scenario's
-assertions as the session's ground truth. It prints the estimate and one verdict per scenario,
-and stores each verdict as an advisory `llm-judge` label on the conversation's trace. A scenario
-with no assertions is judged on its goal alone, and the output names it.
+and the most `Evaluate` calls. A scenario with more assertions than one `Evaluate` call takes
+(100) is refused before the plan. With `--yes`, the run first reads the judge's evaluator, and a
+judge whose evaluator is not a session evaluator is refused before any conversation runs. Then it
+holds every conversation and stores each as one trace: its transcript, the goal, the assertions,
+why it stopped, and every turn's spans. A slice that was published also names its dataset id and
+version on each trace. Then it sends each conversation to the evaluator as one session, each turn
+as its own trace and the scenario's assertions as the session's ground truth. It prints the
+estimate and one verdict per scenario, and stores each verdict as an advisory `llm-judge` label
+on the conversation's trace. A scenario with no assertions is judged on its goal alone, and the
+output names it.
 
 - `--executor strands --agent module:callable` runs a local Strands agent instead of a deployed
   one. Each turn reruns the agent over the whole history, so its model tokens grow with the turns.
