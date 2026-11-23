@@ -52,6 +52,7 @@ _FLAGS: dict[str, frozenset[str]] = {
             "config_bundle_version",
             "read_timeout",
             "log_dir",
+            "omni",
         }
     ),
 }
@@ -89,6 +90,7 @@ _FLAG_NAMES = {
     "config_bundle_version": "--config-bundle-version",
     "read_timeout": "--read-timeout",
     "log_dir": "--log-dir",
+    "omni": "--omni",
 }
 
 

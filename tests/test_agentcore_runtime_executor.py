@@ -1178,12 +1178,13 @@ def test_a_reader_span_with_finite_floats_or_nested_256_levels_is_accepted(
 
 @pytest.mark.parametrize("chained", [False, True], ids=["as-is", "chained"])
 def test_a_guard_refusal_inside_the_reader_names_the_guard(tmp_path: Path, chained: bool) -> None:
-    # One billed call is allowed: the invocation spends it, so the reader's billed read is refused.
+    # One billed call is allowed: the invocation spends it, so the reader's billed Omni read is
+    # refused.
     with StubbedAwsClients(handlers=[BilledCallBudget(1)]) as clients:
         _one_run(clients)
         # Queued so the stub accepts the call's parameters; the guard refuses it before it is sent.
-        add_reader_response(clients)
-        reader: Any = FakeAgentCoreSpanReader(clients)
+        add_reader_response(clients, omni=True)
+        reader: Any = FakeAgentCoreSpanReader(clients, use_omni=True)
         if chained:
             inner = reader
 

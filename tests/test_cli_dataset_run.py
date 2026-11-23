@@ -19,6 +19,7 @@ pytest.importorskip("strands_evals")
 from _agentcore_runtime_fakes import (
     REGION,
     RUNTIME_ARN,
+    FakeAgentCoreSpanReader,
     StubbedAwsClients,
     add_reader_response,
     register_fake_agentcore_span_reader,
@@ -68,12 +69,17 @@ def _no_ambient_aws(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
 
 class _Runtime:
     """Stands in for ``AwsClients.from_profile``: answers ``turns`` per conversation, each with a
-    span read, and stops each conversation's session once. ``fail_on`` fails that invocation."""
+    span read (through Omni with ``omni``), and stops each conversation's session once.
+    ``fail_on`` fails that invocation."""
 
-    def __init__(self, conversations: list[int], *, fail_on: int | None = None) -> None:
+    def __init__(
+        self, conversations: list[int], *, fail_on: int | None = None, omni: bool = False
+    ) -> None:
         self.conversations = conversations
         self.fail_on = fail_on
+        self.omni = omni
         self.built: list[StubbedAwsClients] = []
+        self.readers: list[FakeAgentCoreSpanReader] = []
 
     def __call__(self, *, region: str | None = None, **options: Any) -> StubbedAwsClients:
         options.pop("profile", None)
@@ -100,7 +106,7 @@ class _Runtime:
                         "statusCode": 200,
                     },
                 )
-                add_reader_response(clients)
+                add_reader_response(clients, omni=self.omni)
             clients.stub("bedrock-agentcore").add_response(
                 "stop_runtime_session", {"statusCode": 200}, stop_params()
             )
@@ -127,7 +133,7 @@ def _actor(monkeypatch: pytest.MonkeyPatch, follow_ups: int) -> None:
 
 def _runtime(monkeypatch: pytest.MonkeyPatch, runtime: _Runtime) -> _Runtime:
     monkeypatch.setattr(AwsClients, "from_profile", runtime)
-    register_fake_agentcore_span_reader(monkeypatch)
+    runtime.readers = register_fake_agentcore_span_reader(monkeypatch)
     return runtime
 
 
@@ -233,6 +239,10 @@ def test_an_unreachable_store_is_refused_before_any_call(
             ("--agent", "corpus.agents.orderbot_strands:build", "--runtime-arn", RUNTIME_ARN),
             "--runtime-arn is read only with --executor agentcore",
         ),
+        (
+            ("--agent", "corpus.agents.orderbot_strands:build", "--omni"),
+            "--omni is read only with --executor agentcore",
+        ),
     ],
 )
 def test_agent_flags_follow_the_generate_rules(
@@ -265,11 +275,61 @@ def test_the_budget_must_cover_every_possible_turn(
     assert _run(tmp_path / "a", _SLICE, *_AGENTCORE, "--yes") != EXIT_OK
     assert "up to 8 billed AgentCore call(s)" in capsys.readouterr().err
     assert runtime.built == []
-    # A budget equal to the most invocations runs (these conversations stop after one turn each,
-    # so their two invocations and two billed span reads fit in it).
+    # A budget equal to the most invocations runs: the default span read bills nothing.
     monkeypatch.setenv("CALIBRATED_AGENT_EVALUATION_AGENTCORE_MAX_BILLED_CALLS", "8")
     assert _run(tmp_path / "b", _SLICE, *_AGENTCORE, "--yes") == EXIT_OK, capsys.readouterr().err
     assert len(_stored(tmp_path / "b")) == 2
+
+
+def test_under_omni_the_budget_must_also_cover_every_turns_billed_span_read(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    runtime = _runtime(monkeypatch, _Runtime([1, 1], omni=True))
+    _actor(monkeypatch, follow_ups=0)
+    # 8 possible turns, each an invocation and an Omni read of up to 62 billed queries: 504.
+    monkeypatch.setenv("CALIBRATED_AGENT_EVALUATION_AGENTCORE_MAX_BILLED_CALLS", "503")
+    assert _run(tmp_path / "a", _SLICE, *_AGENTCORE, "--omni", "--yes") != EXIT_OK
+    err = capsys.readouterr().err
+    assert "up to 504 billed AgentCore call(s)" in err
+    assert "span-read queries" in err
+    assert runtime.built == []
+    monkeypatch.setenv("CALIBRATED_AGENT_EVALUATION_AGENTCORE_MAX_BILLED_CALLS", "504")
+    rc = _run(tmp_path / "b", _SLICE, *_AGENTCORE, "--omni", "--yes")
+    assert rc == EXIT_OK, capsys.readouterr().err
+    assert len(_stored(tmp_path / "b")) == 2
+
+
+def test_the_plan_under_omni_names_the_billed_span_read_queries(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    runtime = _runtime(monkeypatch, _Runtime([1, 1], omni=True))
+    rc = _run(tmp_path / "store", _SLICE, *_AGENTCORE, "--omni")
+    err = capsys.readouterr().err
+    assert rc == EXIT_DOMAIN_ERROR
+    assert "through CloudWatch Omni" in err
+    assert "up to 62 StartTelemetryQuery call(s) per turn, 496 in all" in err
+    assert runtime.built == []
+
+
+@pytest.mark.parametrize("omni", [False, True], ids=["logs-insights", "omni"])
+def test_dataset_run_with_omni_builds_the_omni_reader(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    omni: bool,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    runtime = _runtime(monkeypatch, _Runtime([1, 1], omni=omni))
+    _actor(monkeypatch, follow_ups=0)
+
+    rc = _run(tmp_path / "store", _SLICE, *_AGENTCORE, *(["--omni"] if omni else []), "--yes")
+
+    assert rc == EXIT_OK, capsys.readouterr().err
+    [reader] = runtime.readers
+    assert reader.use_omni is omni
+    [clients] = runtime.built
+    assert len(clients.calls_to("StartTelemetryQuery")) == (2 if omni else 0)
+    assert len(clients.calls_to("StartQuery")) == (0 if omni else 2)
+    clients.assert_no_pending_responses()
 
 
 def test_a_failed_conversation_stores_none_of_the_run(

@@ -746,6 +746,14 @@ def test_billed_calls_stay_within_the_documented_bound_across_the_poll_loop(
 
     bound = 2 * (math.ceil(2.0 / 1.0) + 1)  # two StartTelemetryQuery calls per poll
     assert calls["n"] == bound  # the most polls the deadline allows, and not one more
+    # The bound a plan or a budget check reads is the one the poll loop keeps to.
+    published = span_reader.most_billed_calls_per_read
+    assert published(use_omni=True, settle_deadline_seconds=2.0, poll_interval_seconds=1.0) == bound
+
+
+def test_the_default_billed_read_bound_is_62_through_omni_and_none_through_logs_insights() -> None:
+    assert span_reader.most_billed_calls_per_read(use_omni=True) == 62
+    assert span_reader.most_billed_calls_per_read(use_omni=False) == 0
 
 
 def test_a_budget_guard_refusal_on_the_clients_propagates_and_stops_the_read() -> None:

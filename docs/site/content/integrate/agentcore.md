@@ -70,6 +70,9 @@ Live runs read each run's spans with the AgentCore per-run span reader
 and waits for its telemetry to settle; the window ingest above is a separate reader for a time
 window. `calibrated-agent-evaluation generate` builds the reader for a run that can call AWS; from
 Python, pass the executor a span reader as `span_reader=`, such as `AgentCoreSpanReader(clients)`.
+The reader queries Logs Insights by default. With `--omni` on `generate` or `dataset run` (from
+Python, `use_omni=True`) it queries CloudWatch Omni instead, whose queries are billed: up to 62 for
+each run, which the plan names and the billed-call cap counts.
 The executor's own calls need `bedrock-agentcore:GetAgentRuntime` on the runtime, and
 `GetAgentRuntimeEndpoint`, `InvokeAgentRuntime` and `StopRuntimeSession` on the runtime and the
 endpoint, as `infra/agentcore-live-test-role.yaml` in the repository grants them.
@@ -521,7 +524,8 @@ with no assertions is judged on its goal alone, and the output names it.
   scenario, the turn and whether the customer or the agent failed, and its runtime session is
   still stopped.
 - `CALIBRATED_AGENT_EVALUATION_AGENTCORE_MAX_BILLED_CALLS` caps the run. It is checked before anything is sent,
-  against every scenario running to `max_turns` plus one `Evaluate` per conversation.
+  against every scenario running to `max_turns` plus one `Evaluate` per conversation. With
+  `--omni`, each turn's span read counts too, up to 62 billed queries a turn.
 - With `--cassette PATH`, the agent's turns are recorded in `PATH` and the customer's turns
   beside it, in `<stem>.actor.json`. With `CALIBRATED_AGENT_EVALUATION_CASSETTE_MODE=replay`, the whole run replays
   offline, the simulated customer included; a recording that no longer matches the agent's

@@ -147,16 +147,23 @@ def _no_span_reader(monkeypatch: pytest.MonkeyPatch) -> None:
 class _StubbedRuntime:
     """Stands in for ``AwsClients.from_profile`` with stubbed clients that answer like a runtime.
 
-    Each set answers the preflight, then ``runs`` times an invocation, one fake span read and a
-    stop. ``on_build`` runs as each set is built, before any call goes through it.
+    Each set answers the preflight, then ``runs`` times an invocation, one fake span read (through
+    Omni with ``omni``) and a stop. ``on_build`` runs as each set is built, before any call goes
+    through it.
     """
 
     def __init__(
-        self, runs: int, *, qualifier: str = "DEFAULT", on_build: Callable[[], None] | None = None
+        self,
+        runs: int,
+        *,
+        qualifier: str = "DEFAULT",
+        on_build: Callable[[], None] | None = None,
+        omni: bool = False,
     ) -> None:
         self.runs = runs
         self.qualifier = qualifier
         self.on_build = on_build
+        self.omni = omni
         self.built: list[StubbedAwsClients] = []
         self.profiles: list[str | None] = []
 
@@ -170,7 +177,7 @@ class _StubbedRuntime:
         queue_preflight(clients, self.qualifier)
         for _ in range(self.runs):
             queue_run(clients, _ANSWER, self.qualifier)
-            add_reader_response(clients)
+            add_reader_response(clients, omni=self.omni)
         self.built.append(clients)
         return clients
 
@@ -332,16 +339,25 @@ def test_a_live_cli_run_sends_every_input_through_the_clients_its_flags_build_wi
 # --- the billed-call budget -------------------------------------------------------------------
 
 
+_INVOKE = "bedrock-agentcore:InvokeAgentRuntime"
+
+
 @pytest.mark.parametrize(
-    ("budget", "cells", "named", "reads"),
+    ("budget", "cells", "omni", "named", "reads"),
     [
-        # One invocation and the reader's one billed read use it up, so the second is refused.
+        # The first invocation uses the only billed call (its Logs Insights read bills none), so
+        # the second invocation is refused.
+        pytest.param("1", (_CELL, _OTHER_CELL), False, (_INVOKE,), 0, id="invocation"),
+        # One invocation and the reader's one billed Omni read use it up, so the second is refused.
+        pytest.param("2", (_CELL, _OTHER_CELL), True, (_INVOKE,), 1, id="invocation-omni"),
+        # The invocation uses the only billed call, so the span reader's Omni read is refused.
         pytest.param(
-            "2", (_CELL, _OTHER_CELL), ("bedrock-agentcore:InvokeAgentRuntime",), 1, id="invocation"
-        ),
-        # The invocation uses the only billed call, so the span reader's read is refused.
-        pytest.param(
-            "1", (_CELL,), ("cloudwatchomni:StartTelemetryQuery", "span reader"), 0, id="span-read"
+            "1",
+            (_CELL,),
+            True,
+            ("cloudwatchomni:StartTelemetryQuery", "span reader"),
+            0,
+            id="span-read-omni",
         ),
     ],
 )
@@ -351,14 +367,16 @@ def test_the_executor_and_the_span_reader_stop_at_one_shared_billed_call_budget(
     tmp_path: Path,
     budget: str,
     cells: tuple[dict[str, str], ...],
+    omni: bool,
     named: tuple[str, ...],
     reads: int,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
     monkeypatch.setenv(_BUDGET_VARIABLE, budget)
-    runtime = _stubbed_runtime(monkeypatch, _StubbedRuntime(runs=len(cells)))
+    runtime = _stubbed_runtime(monkeypatch, _StubbedRuntime(runs=len(cells), omni=omni))
+    flags = ("--omni",) if omni else ()
 
-    rc = _generate(root, "--frame", str(_frame_file(tmp_path, *cells)), "--yes")
+    rc = _generate(root, "--frame", str(_frame_file(tmp_path, *cells)), *flags, "--yes")
 
     err = capsys.readouterr().err
     assert rc == EXIT_DOMAIN_ERROR
@@ -370,6 +388,49 @@ def test_the_executor_and_the_span_reader_stop_at_one_shared_billed_call_budget(
     assert len(clients.calls_to("StartTelemetryQuery")) == reads
     assert len(clients.calls_to("StopRuntimeSession")) == 1
     assert _stored(root) == []
+
+
+def test_the_default_span_reader_spends_none_of_the_billed_call_budget(
+    monkeypatch: pytest.MonkeyPatch, root: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    # One billed call: the invocation. The Logs Insights read the CLI builds by default bills none.
+    monkeypatch.setenv(_BUDGET_VARIABLE, "1")
+    runtime = _stubbed_runtime(monkeypatch, _StubbedRuntime(runs=1))
+
+    rc = _generate(root, "--frame", str(_FRAME), "--yes")
+
+    assert rc == EXIT_OK, capsys.readouterr().err
+    [clients] = runtime.built
+    assert len(clients.calls_to("InvokeAgentRuntime")) == 1
+    assert len(clients.calls_to("StartQuery")) == 1
+    assert clients.calls_to("StartTelemetryQuery") == []
+    assert len(_stored(root)) == 1
+
+
+@pytest.mark.parametrize("omni", [False, True], ids=["logs-insights", "omni"])
+def test_generate_run_with_omni_builds_the_omni_reader(
+    monkeypatch: pytest.MonkeyPatch, root: Path, omni: bool, capsys: pytest.CaptureFixture[str]
+) -> None:
+    runtime = _StubbedRuntime(runs=1, omni=omni)
+    monkeypatch.setattr(AwsClients, "from_profile", runtime)
+    readers = register_fake_agentcore_span_reader(monkeypatch)
+
+    rc = _generate(root, "--frame", str(_FRAME), *(["--omni"] if omni else []), "--yes")
+
+    err = capsys.readouterr().err
+    assert rc == EXIT_OK, err
+    [reader] = readers
+    assert reader.use_omni is omni
+    [clients] = runtime.built
+    assert len(clients.calls_to("StartTelemetryQuery")) == (1 if omni else 0)
+    assert len(clients.calls_to("StartQuery")) == (0 if omni else 1)
+    clients.assert_no_pending_responses()
+    # The plan names the billed Omni queries a read can make, and only when it reads through Omni.
+    if omni:
+        assert "through CloudWatch Omni" in err
+        assert "up to 62 StartTelemetryQuery call(s) per input" in err
+    else:
+        assert "Omni" not in err
 
 
 @pytest.mark.parametrize("yes", [False, True], ids=["without-yes", "with-yes"])
@@ -569,6 +630,7 @@ _AGENTCORE_ONLY_FLAGS: list[tuple[str, ...]] = [
     ("--profile", "calibrated-agent-evaluation-test"),
     ("--log-dir", "agentcore-logs"),
     ("--yes",),
+    ("--omni",),
 ]
 _AGENT_FLAGS = [("--agent", "myagents.orderbot:build"), ("--agent-model", "bedrock/some-model")]
 _STRANDS = ("generate", "--run", "--executor", "strands", "--agent", "os:getcwd")
@@ -608,6 +670,12 @@ _REFUSED = [
         ("generate", "--executor", "agentcore", "--log-dir", "agentcore-logs"),
         ("--log-dir", "without --run"),
         id="log-dir-without-run",
+    ),
+    pytest.param(
+        None,
+        ("generate", "--executor", "agentcore", "--omni"),
+        ("--omni", "without --run"),
+        id="omni-without-run",
     ),
     pytest.param("replay", (*_LIVE, "--yes"), ("--cassette",), id="replay-without-cassette"),
     pytest.param(

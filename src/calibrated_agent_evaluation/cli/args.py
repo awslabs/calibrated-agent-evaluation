@@ -45,12 +45,13 @@ AGENTCORE_ONLY_FLAGS: Mapping[str, str] = {
     "profile": "--profile",
     "log_dir": "--log-dir",
     "yes": "--yes",
+    "omni": "--omni",
 }
 """The flags of ``generate`` and ``probe`` only ``--executor agentcore`` reads, by parsed name.
 
 Either command refuses each of them without ``--executor agentcore``, and ``generate`` without
 ``--run`` too, since it would otherwise be ignored. ``--log-dir`` among them names the directory of
-the run manifest both commands share.
+the run manifest both commands share. ``--omni`` is ``generate``'s alone: ``probe`` reads no spans.
 """
 
 
@@ -505,6 +506,25 @@ def _generate(sub: argparse.ArgumentParser) -> None:
         help="write the synthesized inputs as JSONL, one per line (without --run)",
     )
     _add_agentcore_args(sub)
+    _add_omni_arg(sub, what="run's")
+
+
+def _add_omni_arg(sub: argparse.ArgumentParser, *, what: str) -> None:
+    """``--omni``: the span reader of ``--executor agentcore`` reads through CloudWatch Omni.
+
+    Only the commands whose runtime runs read spans take it, so not ``probe``.
+
+    Args:
+        sub: The command's parser.
+        what: Whose spans each read is for, possessive, e.g. ``"run's"`` or ``"turn's"``.
+    """
+    sub.add_argument(
+        "--omni",
+        action="store_true",
+        help=f"with --executor agentcore: read each {what} spans through CloudWatch Omni instead "
+        "of Logs Insights. Each Omni query is a billed call: the plan names the most a read can "
+        "make, and the billed-call budget counts them",
+    )
 
 
 def add_simulator_args(sub: argparse.ArgumentParser) -> None:
@@ -528,7 +548,7 @@ def add_simulator_args(sub: argparse.ArgumentParser) -> None:
 def _add_agentcore_args(
     sub: argparse.ArgumentParser, *, skip: frozenset[str] = frozenset()
 ) -> None:
-    """The flags of ``--executor agentcore``, the nine :data:`AGENTCORE_ONLY_FLAGS`.
+    """The flags of ``--executor agentcore``: :data:`AGENTCORE_ONLY_FLAGS` but ``--omni``.
 
     Added to each command that can send to an AgentCore Runtime agent; the command refuses each
     of them without ``--executor agentcore``. ``skip`` names flags (by parsed name) the command
@@ -1436,6 +1456,7 @@ def _dataset(sub: argparse.ArgumentParser) -> None:
     )
     add_simulator_args(sub)
     _add_agentcore_args(sub, skip=frozenset({"profile", "yes"}))
+    _add_omni_arg(sub, what="turn's")
 
 
 def _audit(sub: argparse.ArgumentParser) -> None:

@@ -117,6 +117,9 @@ ANSWER = "Denied: the vacancy exclusion applies."
 _CLM_4471 = "CLM-4471"
 # The fake reader's telemetry query session; any value the service's pattern accepts.
 _READER_QUERY_SESSION = "calibrated-agent-evaluation-fake-span-reader"
+_READER_QUERY_ID = "calibrated-agent-evaluation-fake-query"
+# The shared log group the real reader's Logs Insights path queries first.
+_SPANS_LOG_GROUP = "aws/spans"
 _STASHED_PARAMS = "calibrated_agent_evaluation_test_api_params"
 # The header both runtime calls carry their session ID in, per the installed service model.
 _SESSION_HEADER = "X-Amzn-Bedrock-AgentCore-Runtime-Session-Id"
@@ -626,42 +629,70 @@ class FakeRunSpanReader:
 class FakeAgentCoreSpanReader:
     """Stands in for the AgentCore span reader in CLI tests.
 
-    Built like the real one, from the clients the CLI builds. Each read makes one billed call
-    (CloudWatch's ``StartTelemetryQuery``) through those clients, so it counts against their
-    billed-call budget, then returns the re-keyed CLM-4471 tree. Queue that call's answer with
+    Built like the real one, from the clients the CLI builds and its ``use_omni`` choice. Each read
+    makes the call its path starts with through those clients, then returns the re-keyed CLM-4471
+    tree: by default a Logs Insights ``StartQuery``, which is not billed, and with
+    ``use_omni=True`` a CloudWatch Omni ``StartTelemetryQuery``, which is billed, so it counts
+    against the clients' billed-call budget. Queue that call's answer with
     :func:`add_reader_response`.
     """
 
-    def __init__(self, clients: AwsClients) -> None:
+    def __init__(self, clients: AwsClients, *, use_omni: bool = False) -> None:
         self.clients = clients
+        self.use_omni = use_omni
         self.queries: list[RunSpanQuery] = []
 
     def read_spans(self, query: RunSpanQuery) -> list[Span]:
-        """The re-keyed CLM-4471 spans, after one billed call."""
+        """The re-keyed CLM-4471 spans, after one call on the reader's path."""
         self.queries.append(query)
-        self.clients.client("cloudwatchomni").start_telemetry_query(  # pyright: ignore[reportAttributeAccessIssue]
-            queryString=f"filter attributes.session.id = '{query.session_id}'",
-            sessionId=_READER_QUERY_SESSION,
-        )
+        query_string = f"filter attributes.session.id = '{query.session_id}'"
+        if self.use_omni:
+            self.clients.client("cloudwatchomni").start_telemetry_query(  # pyright: ignore[reportAttributeAccessIssue]
+                queryString=query_string, sessionId=_READER_QUERY_SESSION
+            )
+        else:
+            self.clients.client("logs").start_query(  # pyright: ignore[reportAttributeAccessIssue]
+                logGroupName=_SPANS_LOG_GROUP, startTime=0, endTime=1, queryString=query_string
+            )
         return clm_4471_spans(query.trace_id)
 
 
-def add_reader_response(clients: StubbedAwsClients) -> None:
-    """Queue the answer to one :class:`FakeAgentCoreSpanReader` read on ``clients``."""
-    clients.stub("cloudwatchomni").add_response(
-        "start_telemetry_query",
-        {"queryId": "calibrated-agent-evaluation-fake-query", "sessionId": _READER_QUERY_SESSION},
-        {"queryString": ANY, "sessionId": _READER_QUERY_SESSION},
+def add_reader_response(clients: StubbedAwsClients, *, omni: bool = False) -> None:
+    """Queue the answer to one :class:`FakeAgentCoreSpanReader` read on ``clients``.
+
+    ``omni`` says which path the reader reads through, as its ``use_omni`` does.
+    """
+    if omni:
+        clients.stub("cloudwatchomni").add_response(
+            "start_telemetry_query",
+            {"queryId": _READER_QUERY_ID, "sessionId": _READER_QUERY_SESSION},
+            {"queryString": ANY, "sessionId": _READER_QUERY_SESSION},
+        )
+        return
+    clients.stub("logs").add_response(
+        "start_query",
+        {"queryId": _READER_QUERY_ID},
+        {"logGroupName": _SPANS_LOG_GROUP, "startTime": ANY, "endTime": ANY, "queryString": ANY},
     )
 
 
-def register_fake_agentcore_span_reader(monkeypatch: pytest.MonkeyPatch) -> None:
+def register_fake_agentcore_span_reader(
+    monkeypatch: pytest.MonkeyPatch,
+) -> list[FakeAgentCoreSpanReader]:
     """Make ``calibrated_agent_evaluation.agentcore.AgentCoreSpanReader`` the fake for the rest of
-    the test."""
+    the test; the list returned holds each reader built, in order."""
+    built: list[FakeAgentCoreSpanReader] = []
+
+    class _Registered(FakeAgentCoreSpanReader):
+        def __init__(self, clients: AwsClients, *, use_omni: bool = False) -> None:
+            super().__init__(clients, use_omni=use_omni)
+            built.append(self)
+
     # Not raising: until the real reader is registered there is no attribute to replace.
     monkeypatch.setattr(
         calibrated_agent_evaluation.agentcore,
         "AgentCoreSpanReader",
-        FakeAgentCoreSpanReader,
+        _Registered,
         raising=False,
     )
+    return built

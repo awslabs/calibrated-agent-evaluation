@@ -41,12 +41,14 @@ _RUNTIME_FLAGS = {
     "config_bundle_version": "--config-bundle-version",
     "read_timeout": "--read-timeout",
     "log_dir": "--log-dir",
+    "omni": "--omni",
 }
 
 
 def run_slice(args: argparse.Namespace) -> StageOutcome:
     """Run every scenario of the simulated slice ``args.slice`` and store one trace per scenario."""
     from calibrated_agent_evaluation.cli.agentcore_route import (
+        billed_span_reads,
         cassette_mode_from_env,
         check_trace_store,
     )
@@ -88,9 +90,16 @@ def run_slice(args: argparse.Namespace) -> StageOutcome:
         )
     scenarios = [s for s in slice_.scenarios if isinstance(s, SimulatedScenario)]
     most_turns = sum(s.max_turns for s in scenarios)
+    # What each turn on a runtime can bill beyond its invocation: its span read's queries under
+    # --omni (the default Logs Insights read bills none). A local agent's turns bill nothing.
+    billed_reads = (
+        billed_span_reads(use_omni=bool(getattr(args, "omni", False)))
+        if executor_flag == "agentcore"
+        else 0
+    )
     # Every billed call the run can make: each scenario's last possible turn on a runtime, and
     # one Evaluate per conversation when judging.
-    most_billed = (most_turns if executor_flag == "agentcore" else 0) + (
+    most_billed = (most_turns * (1 + billed_reads) if executor_flag == "agentcore" else 0) + (
         len(scenarios) if judge_file is not None else 0
     )
 
@@ -106,7 +115,14 @@ def run_slice(args: argparse.Namespace) -> StageOutcome:
             if most_billed:
                 # Refused before the plan: a run that would be refused anyway is not planned.
                 _check_budget(most_billed)
-            _print_plan(len(scenarios), most_turns, describe, simulator, judge_file)
+            _print_plan(
+                len(scenarios),
+                most_turns,
+                describe,
+                simulator,
+                judge_file,
+                billed_reads=billed_reads,
+            )
             raise CliError(
                 "nothing has run: this run calls the agent and the simulated user's model, so it "
                 "needs --yes. Pass --yes to go ahead, or replay a cassette offline with "
@@ -219,7 +235,10 @@ def _agentcore_executor(
         region=target.region, profile=getattr(args, "profile", None), handlers=[budget]
     )
     executor = agentcore.AgentCoreRuntimeExecutor(
-        target, span_reader=reader_class(clients), clients=clients, **options
+        target,
+        span_reader=reader_class(clients, use_omni=bool(getattr(args, "omni", False))),
+        clients=clients,
+        **options,
     )
     return _ClosingWith(executor, clients), builder.build_conversation_turn
 
@@ -237,8 +256,9 @@ def _check_budget(most_billed: int) -> Any:
     if budget.remaining is not None and budget.remaining < most_billed:
         raise BilledCallBudgetExceeded(
             f"the run can make up to {most_billed} billed AgentCore call(s) (InvokeAgentRuntime "
-            "for each possible turn, and one Evaluate per conversation when judging), and the "
-            f"billed-call budget allows {budget.remaining}; nothing was sent. Raise "
+            "for each possible turn, with --omni each turn's span-read queries, and one Evaluate "
+            f"per conversation when judging), and the billed-call budget allows "
+            f"{budget.remaining}; nothing was sent. Raise "
             "CALIBRATED_AGENT_EVALUATION_AGENTCORE_MAX_BILLED_CALLS or run fewer scenarios"
         )
     return budget
@@ -355,7 +375,13 @@ class _ClosingWith:
 
 
 def _print_plan(
-    scenarios: int, most_turns: int, describe: str, simulator: str, judge_file: Any
+    scenarios: int,
+    most_turns: int,
+    describe: str,
+    simulator: str,
+    judge_file: Any,
+    *,
+    billed_reads: int = 0,
 ) -> None:
     judging = (
         ""
@@ -364,12 +390,18 @@ def _print_plan(
         f"judge {judge_file.judge_id} ({judge_file.evaluator_id}); the cost estimate is printed "
         "when the judging starts."
     )
+    reads = (
+        f" Each turn's spans are read through CloudWatch Omni, whose queries are billed: up to "
+        f"{billed_reads} StartTelemetryQuery call(s) per turn, {billed_reads * most_turns} in all."
+        if billed_reads
+        else ""
+    )
     print(
         f"calibrated-agent-evaluation dataset run: plan (nothing has run): {scenarios} "
         f"scenario(s), up to {most_turns} "
         f"agent turn(s) on {describe}, and up to {max(most_turns - scenarios, 0)} simulated-user "
         f"model call(s) through the {simulator} simulator. A strands agent replays the whole "
-        f"history on each turn, so its model tokens grow with the turn count.{judging}",
+        f"history on each turn, so its model tokens grow with the turn count.{reads}{judging}",
         file=sys.stderr,
         flush=True,
     )

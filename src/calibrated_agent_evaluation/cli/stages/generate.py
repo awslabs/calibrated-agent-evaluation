@@ -35,10 +35,11 @@ import json
 import sys
 from collections.abc import Callable
 from pathlib import Path
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Protocol
 
 from calibrated_agent_evaluation.cli.agentcore_route import (
     billed_call_budget,
+    billed_span_reads,
     cassette_mode_from_env,
     check_trace_store,
     extra_missing_error,
@@ -484,6 +485,7 @@ def _generate_and_run_agentcore(
     # would be refused anyway is not asked to go ahead.
     budget = billed_call_budget()
     reader_class = _span_reader_class()
+    use_omni = bool(getattr(args, "omni", False))
     # Before the plan and before --yes: a trace store that can't take the traces would lose every
     # billed run, since they are stored only once the last input has run.
     check_trace_store(backend)
@@ -495,6 +497,7 @@ def _generate_and_run_agentcore(
         noun="agent turn" if multi_turn else "input",
         reads_spans=True,
         cassette=cassette,
+        billed_reads=billed_span_reads(use_omni=use_omni),
     )
     if not getattr(args, "yes", False):
         raise CliError(
@@ -508,7 +511,10 @@ def _generate_and_run_agentcore(
     # executor gets these clients and no profile: the profile already chose them.
     with clients:
         executor = agentcore.AgentCoreRuntimeExecutor(
-            target, span_reader=reader_class(clients), clients=clients, **options
+            target,
+            span_reader=reader_class(clients, use_omni=use_omni),
+            clients=clients,
+            **options,
         )
         return _route_through_agentcore(executor, *route, conversation=conversation, users=users)
 
@@ -613,7 +619,15 @@ def _require_discovery_rows(frame: Any, source: str) -> None:
         )
 
 
-def _span_reader_class() -> Callable[[AwsClients], RunSpanReader]:
+class _SpanReaderFactory(Protocol):
+    """Builds the span reader of a live run from its clients, and whether it reads through Omni."""
+
+    def __call__(self, clients: AwsClients, *, use_omni: bool) -> RunSpanReader:
+        """The reader, its billed reads counted on ``clients``."""
+        ...
+
+
+def _span_reader_class() -> _SpanReaderFactory:
     import calibrated_agent_evaluation.agentcore as agentcore
     from calibrated_agent_evaluation.agentcore import AgentCoreExtraMissing
 

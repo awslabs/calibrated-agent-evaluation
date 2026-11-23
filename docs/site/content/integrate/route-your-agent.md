@@ -209,6 +209,8 @@ The others are optional:
 - `--read-timeout SECONDS` is how long an invocation waits for each read of the response, not
   for the whole answer (default 300). It must be a positive, finite number of seconds.
 - `--profile NAME` is the AWS profile (default `AWS_PROFILE`).
+- `--omni` reads each run's spans through CloudWatch Omni instead of Logs Insights. Omni queries
+  are billed calls, and the plan names the most one read can make.
 - `--cassette PATH` records runs into this file and replays them from it.
 - `--log-dir DIR` is where the run manifest goes instead.
 - `--yes` goes ahead with the billed calls.
@@ -234,7 +236,9 @@ response included, stops the command at that input, and the traces of the inputs
 not stored: with `--cassette` they stay in the cassette, without it only their records in the
 run manifest are kept. `CALIBRATED_AGENT_EVALUATION_AGENTCORE_MAX_BILLED_CALLS=N` caps the billed calls a command
 makes, retries included. It does not count CloudWatch Logs Insights queries (`logs:StartQuery`),
-which a span reader may make and which Logs Insights bills by the data each one scans.
+which the span reader makes by default and which Logs Insights bills by the data each one scans.
+With `--omni` it counts the reader's CloudWatch Omni queries (`StartTelemetryQuery`), up to 62 for
+each run.
 
 Live runs read each run's span tree from AgentCore Observability with the per-run span reader,
 `calibrated_agent_evaluation.agentcore.AgentCoreSpanReader`, which `calibrated-agent-evaluation

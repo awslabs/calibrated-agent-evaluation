@@ -54,6 +54,7 @@ if TYPE_CHECKING:
 __all__ = [
     "RecordsRuns",
     "billed_call_budget",
+    "billed_span_reads",
     "cassette_mode_from_env",
     "check_trace_store",
     "extra_missing_error",
@@ -304,13 +305,15 @@ def print_plan(
     noun: str,
     reads_spans: bool,
     cassette: str | None = None,
+    billed_reads: int = 0,
 ) -> None:
     """Print to stderr what a run that can call AWS will call; call it before any AWS call.
 
     The plan names the runtime ARN and qualifier, the configuration bundle when the target names
     one, and the most invocations the run sends, each billed and retried when the session is busy
-    or the runtime throttles. It says what is read
-    back, and what is kept when an invocation fails: the run stops there and stores no trace.
+    or the runtime throttles. It says what is read back (and, when the span reader's reads are
+    billed, the most billed queries one read makes), and what is kept when an invocation fails:
+    the run stops there and stores no trace.
 
     Args:
         command: The command's name, as the line's prefix, e.g. ``"generate"``.
@@ -322,6 +325,8 @@ def print_plan(
         reads_spans: True when a span reader reads each run's spans. False when none does, so
             the replies are stored as ``probed``, outcome-only traces.
         cassette: The cassette the runs are recorded in, which keeps them when one fails.
+        billed_reads: The most billed calls the span reader makes per ``noun``, as
+            :func:`billed_span_reads` gives them; 0 when its reads are not billed.
     """
     sends = f"{count} {noun}" if count == 1 else f"{count} {noun}s"
     bundle = (
@@ -330,11 +335,15 @@ def print_plan(
         if target.config_bundle_arn is not None
         else ""
     )
-    reads = (
-        "the span reader reads each run's spans"
-        if reads_spans
-        else "no spans are read, so the replies are stored as probed, outcome-only traces"
-    )
+    if not reads_spans:
+        reads = "no spans are read, so the replies are stored as probed, outcome-only traces"
+    elif billed_reads:
+        reads = (
+            f"the span reader reads each run's spans through CloudWatch Omni, whose queries are "
+            f"billed: up to {billed_reads} StartTelemetryQuery call(s) per {noun}"
+        )
+    else:
+        reads = "the span reader reads each run's spans"
     lost = (
         f"the traces of the {noun}s before it are then not stored"
         if reads_spans
@@ -354,6 +363,20 @@ def print_plan(
         file=sys.stderr,
         flush=True,
     )
+
+
+def billed_span_reads(*, use_omni: bool) -> int:
+    """The most billed calls the span reader of a live run makes for one run.
+
+    The reader the commands build reads through Logs Insights by default, which makes no billed
+    call; through CloudWatch Omni (``--omni``) each read makes up to 62.
+
+    Args:
+        use_omni: Whether the reader reads through CloudWatch Omni.
+    """
+    from calibrated_agent_evaluation.agentcore.span_reader import most_billed_calls_per_read
+
+    return most_billed_calls_per_read(use_omni=use_omni)
 
 
 def billed_call_budget() -> BilledCallBudget:

@@ -23,14 +23,16 @@ Billed calls: only ``cloudwatchomni:StartTelemetryQuery`` is billed, so the Logs
 (the default) spends none of the budget. On the Omni path one read issues two
 ``StartTelemetryQuery`` calls (spans + content) per poll, so an upper bound for one
 ``read_spans`` is ``2 * (ceil(settle_deadline_seconds / poll_interval_seconds) + 1)``, which is 62
-with the defaults (300s, every 10s); a budget on the injected clients covers the invocations,
-retries and this read together. The deadline bounds when a new poll may start, not total wall
-time: a single Logs Insights or Omni query can itself take a while to complete.
+with the defaults (300s, every 10s; :func:`most_billed_calls_per_read`); a budget on the injected
+clients covers the invocations, retries and this read together. The deadline bounds when a new
+poll may start, not total wall time: a single Logs Insights or Omni query can itself take a while
+to complete.
 """
 
 from __future__ import annotations
 
 import json
+import math
 import tempfile
 import time
 from datetime import datetime, timedelta
@@ -77,6 +79,31 @@ _DEFAULT_SETTLE_DEADLINE_SECONDS = 300.0
 _DEFAULT_POLL_INTERVAL_SECONDS = 10.0
 # Slack added to each side of the invocation window (see read_spans).
 _WINDOW_SLACK_SECONDS = 60
+# Each Omni poll is two StartTelemetryQuery calls: the spans, then the content.
+_OMNI_QUERIES_PER_POLL = 2
+
+
+def most_billed_calls_per_read(
+    *,
+    use_omni: bool,
+    settle_deadline_seconds: float = _DEFAULT_SETTLE_DEADLINE_SECONDS,
+    poll_interval_seconds: float = _DEFAULT_POLL_INTERVAL_SECONDS,
+) -> int:
+    """The most billed calls one :meth:`AgentCoreSpanReader.read_spans` makes on its path.
+
+    The Logs Insights path makes none. The Omni path makes two ``StartTelemetryQuery`` calls per
+    poll, and polls at most ``ceil(settle_deadline_seconds / poll_interval_seconds) + 1`` times, so
+    the bound is 62 with the defaults (300 s, every 10 s).
+
+    Args:
+        use_omni: Whether the reader reads through CloudWatch Omni.
+        settle_deadline_seconds: The reader's settle deadline.
+        poll_interval_seconds: The reader's poll interval.
+    """
+    if not use_omni:
+        return 0
+    polls = math.ceil(settle_deadline_seconds / poll_interval_seconds) + 1
+    return _OMNI_QUERIES_PER_POLL * polls
 
 
 def _require_w3c(trace_id: str) -> str:
