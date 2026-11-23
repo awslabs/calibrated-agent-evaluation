@@ -432,3 +432,88 @@ def test_code_scorer_does_not_require_the_scorers_extra(tmp_path, monkeypatch):
         == EXIT_OK
     )
     assert "autoevals" not in required
+
+
+def _score_code(root: Path, spec: str, *extra: str) -> int:
+    argv = ["--root", str(root), "score", "--scorer", "code", "--mode", "m", "--expected", spec]
+    return main([*argv, *extra])
+
+
+def _one_code_trace(tmp_path: Path) -> tuple[Path, str]:
+    root = tmp_path / "store"
+    _seed(root, _trace("c1", {"code": _GOOD, "language": "python"}))
+    spec = _expected_file(tmp_path / "e.jsonl", [{"trace_id": "c1", "expected": {"tests": _TESTS}}])
+    return root, spec
+
+
+def _no_sandbox(monkeypatch) -> None:
+    """Fail the test if the handler gets as far as building any code sandbox."""
+    import calibrated_agent_evaluation.cli.stages.score as score_mod
+
+    def _boom(*_a, **_k):
+        raise AssertionError("the refusal must come before any sandbox or AWS client is built")
+
+    monkeypatch.setattr(score_mod, "_code_sandbox", _boom)
+
+
+@pytest.mark.parametrize("value", ["-1", "abc", "1.5"])
+def test_a_negative_max_billed_calls_is_refused_with_a_message(
+    tmp_path, monkeypatch, capsys, value
+):
+    """A budget that is not a whole number of calls at or above zero is a one-line usage error
+    naming the value, before any sandbox is built."""
+    _no_sandbox(monkeypatch)
+    root, spec = _one_code_trace(tmp_path)
+    with pytest.raises(SystemExit) as raised:
+        _score_code(root, spec, "--sandbox", "agentcore", "--max-billed-calls", value)
+    assert raised.value.code == EXIT_USAGE
+    err = capsys.readouterr().err
+    assert "--max-billed-calls" in err
+    assert repr(value) in err
+    assert "Traceback" not in err
+
+
+@pytest.mark.parametrize(
+    "value",
+    [
+        "not-an-arn",
+        "arn:aws:iam::111122223333:user/someone",
+        "arn:aws:sts::111122223333:assumed-role/Scoped/session",
+        "arn:aws:iam::1:role/Scoped",
+    ],
+)
+def test_a_malformed_role_arn_is_refused_before_any_sts_call(tmp_path, monkeypatch, capsys, value):
+    """--role-arn must be an IAM role ARN. Anything else is refused as malformed by the parser,
+    before AWS clients exist, so no identity call is sent only to report a wrong identity."""
+    _no_sandbox(monkeypatch)
+    root, spec = _one_code_trace(tmp_path)
+    with pytest.raises(SystemExit) as raised:
+        _score_code(root, spec, "--sandbox", "agentcore", "--role-arn", value)
+    assert raised.value.code == EXIT_USAGE
+    err = capsys.readouterr().err
+    assert "--role-arn" in err
+    assert repr(value) in err
+    assert "is not an IAM role ARN" in err
+
+
+def test_a_well_formed_role_arn_and_budget_reach_the_sandbox(tmp_path, monkeypatch):
+    import calibrated_agent_evaluation.cli.stages.score as score_mod
+
+    seen: dict = {}
+
+    class _Sandbox:
+        def run_code(self, code, *, language="python", timeout_s, files=None):
+            return SandboxResult(_pass_marker(), "", 0, False, True, 0.0)
+
+    def _capture(args, _n):
+        seen.update(role_arn=args.role_arn, max_billed_calls=args.max_billed_calls)
+        return _Sandbox()
+
+    monkeypatch.setattr(score_mod, "_agentcore_sandbox", _capture)
+    root, spec = _one_code_trace(tmp_path)
+    role = "arn:aws:iam::111122223333:role/service-role/Scoped"
+    rc = _score_code(
+        root, spec, "--sandbox", "agentcore", "--role-arn", role, "--max-billed-calls", "0"
+    )
+    assert rc == EXIT_OK
+    assert seen == {"role_arn": role, "max_billed_calls": 0}

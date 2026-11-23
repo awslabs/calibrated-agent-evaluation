@@ -12,6 +12,7 @@ import-light.
 from __future__ import annotations
 
 import argparse
+import re
 from collections.abc import Callable, Mapping
 from pathlib import Path
 
@@ -51,6 +52,30 @@ Either command refuses each of them without ``--executor agentcore``, and ``gene
 ``--run`` too, since it would otherwise be ignored. ``--log-dir`` among them names the directory of
 the run manifest both commands share.
 """
+
+
+_IAM_ROLE_ARN = re.compile(r"arn:aws[a-z-]*:iam::[0-9]{12}:role/[\w+=,.@/-]+")
+
+
+def _non_negative_int(value: str) -> int:
+    """An argparse type: a whole number at or above zero, refused naming the value otherwise."""
+    try:
+        number = int(value)
+    except ValueError:
+        number = -1
+    if number < 0:
+        raise argparse.ArgumentTypeError(f"{value!r} is not a whole number of 0 or more")
+    return number
+
+
+def _iam_role_arn(value: str) -> str:
+    """An argparse type: an IAM role ARN, ``arn:aws:iam::<account>:role/<path/><name>``."""
+    if not _IAM_ROLE_ARN.fullmatch(value):
+        raise argparse.ArgumentTypeError(
+            f"{value!r} is not an IAM role ARN; pass one of the form "
+            "arn:aws:iam::<12-digit account>:role/<name>"
+        )
+    return value
 
 
 def add_trace_arg(sub: argparse.ArgumentParser) -> None:
@@ -1212,6 +1237,7 @@ def _score(sub: argparse.ArgumentParser) -> None:
     sub.add_argument(
         "--role-arn",
         dest="role_arn",
+        type=_iam_role_arn,
         default=None,
         metavar="ARN",
         help="require --sandbox agentcore to run as this IAM role, refusing before any call if "
@@ -1220,7 +1246,7 @@ def _score(sub: argparse.ArgumentParser) -> None:
     sub.add_argument(
         "--max-billed-calls",
         dest="max_billed_calls",
-        type=int,
+        type=_non_negative_int,
         default=None,
         metavar="N",
         help="cap on billed Code Interpreter calls for --sandbox agentcore; the call past the cap "
