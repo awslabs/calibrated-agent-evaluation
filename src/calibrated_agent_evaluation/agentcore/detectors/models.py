@@ -296,8 +296,20 @@ def detector_bedrock_model(
         ``temperature`` when one is given.
 
     Raises:
-        DetectorConfigError: ``timeout_seconds`` is not a positive, finite number.
+        DetectorConfigError: ``region`` is neither ``None`` nor a non-empty, lower-case string
+            with no whitespace; or ``timeout_seconds`` is not a positive, finite number.
     """
+    # Checked here, not left to the first call: an empty region would silently fall back to the
+    # default one, and an upper-case or non-string one fails only once a billed call is attempted.
+    if region is not None and (
+        not isinstance(region, str)
+        or not region.islower()
+        or any(character.isspace() for character in region)
+    ):
+        raise DetectorConfigError(
+            f"region={region!r} is not an AWS region name: pass one in lower case, such as "
+            "'us-east-1', or leave region out to use the region your AWS configuration sets"
+        )
     if (
         isinstance(timeout_seconds, bool)
         or not isinstance(timeout_seconds, int | float)

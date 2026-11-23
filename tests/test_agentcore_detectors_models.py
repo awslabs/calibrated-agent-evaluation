@@ -185,6 +185,21 @@ def test_a_non_positive_timeout_is_refused(timeout_seconds: float) -> None:
         models.detector_bedrock_model("m-bedrock", timeout_seconds=timeout_seconds)
 
 
+@pytest.mark.parametrize(
+    "region", ["", "US-EAST-1", 5, " us-east-1"], ids=["empty", "upper-case", "not-text", "spaced"]
+)
+def test_a_region_that_is_not_a_lowercase_region_name_is_refused_at_build(region: Any) -> None:
+    # Left unchecked, an empty region silently used the default one, an upper-case one was sent
+    # and refused by Bedrock, and a number failed inside botocore: each only at the first call.
+    with pytest.raises(DetectorConfigError) as refused:
+        models.detector_bedrock_model("m-bedrock", region=region)
+
+    assert str(refused.value) == (
+        f"region={region!r} is not an AWS region name: pass one in lower case, such as "
+        "'us-east-1', or leave region out to use the region your AWS configuration sets"
+    )
+
+
 def test_a_replay_builds_no_bedrock_model_and_opens_no_connection(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, bedrock: _RecordingBedrock
 ) -> None:
