@@ -244,9 +244,21 @@ def main(argv: list[str] | None = None) -> int:
         return 1
     print(
         "license-scan OK: no copyleft node, and no unreviewed weak-copyleft or unknown-license "
-        "node, in the default install or any optional extra."
+        f"node, in {_scanned(list(findings))}."
     )
     return 0
+
+
+def _scanned(scopes: list[str]) -> str:
+    """The scopes a run scanned, in words: "the default install and the ui and synth extras"."""
+    default = [s for s in scopes if s in ("(default)", "default")]
+    extras = [s for s in scopes if s not in default]
+    parts = ["the default install"] if default else []
+    if len(extras) == 1:
+        parts.append(f"the {extras[0]} extra")
+    elif extras:
+        parts.append(f"the {', '.join(extras[:-1])} and {extras[-1]} extras")
+    return " and ".join(parts) or "no scope"
 
 
 if __name__ == "__main__":

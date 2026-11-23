@@ -56,6 +56,51 @@ def test_permissive_tree_has_no_offenders(tmp_path):
     assert "license-scan OK" in run.stdout
 
 
+def test_a_single_extra_scan_reports_only_the_scope_it_scanned(tmp_path):
+    """The OK line names the scopes the run scanned, not every extra the project declares."""
+    run = _scan(tmp_path, agentcore=_PERMISSIVE_TREE)
+
+    assert run.returncode == 0, run.stderr
+    (ok,) = [line for line in run.stdout.splitlines() if line.startswith("license-scan OK")]
+    assert ok.endswith("in the agentcore extra.")
+    assert "default install" not in ok
+    assert "any optional extra" not in ok
+
+
+def test_the_ok_line_names_the_default_install_and_each_extra_scanned(tmp_path):
+    run = _scan(tmp_path, default=_PERMISSIVE_TREE, agentcore=_PERMISSIVE_TREE, synth=[])
+
+    assert run.returncode == 0, run.stderr
+    assert "in the default install and the agentcore and synth extras." in run.stdout
+
+
+def test_the_license_scan_resolves_outside_the_project_environment(monkeypatch):
+    """Each scope resolves in a fresh environment, so the project's own .venv can't leak in."""
+    import importlib.util
+
+    spec = importlib.util.spec_from_file_location("license_scan_under_test", _SCRIPT)
+    assert spec is not None
+    assert spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    monkeypatch.setitem(sys.modules, spec.name, module)  # its dataclasses look themselves up there
+    spec.loader.exec_module(module)
+    seen: list[tuple[list[str], str]] = []
+
+    def resolve(cmd, *, cwd, **_kwargs):
+        seen.append((cmd, cwd))
+        return subprocess.CompletedProcess(cmd, 0, stdout="[]", stderr="")
+
+    monkeypatch.setattr(module.subprocess, "run", resolve)
+
+    assert module._resolve_and_list("agentcore") == []
+
+    ((cmd, cwd),) = seen
+    assert cmd[:2] == ["uv", "run"]
+    assert {"--no-project", "--isolated"} <= set(cmd)
+    assert f"{_REPO}[agentcore]" in cmd
+    assert not pathlib.Path(cwd).resolve().is_relative_to(_REPO)
+
+
 def test_copyleft_node_is_caught_and_named(tmp_path):
     """Negative: a seeded copyleft node is flagged, named, with its license."""
     run = _scan(tmp_path, default=_COPYLEFT_TREE)
