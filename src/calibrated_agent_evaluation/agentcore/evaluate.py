@@ -110,8 +110,8 @@ class AgentCoreJudgeRun:
 
     Attributes:
         labels: The advisory labels, in trace order.
-        session_ids: The ``session.id`` each call's span documents carried, one per trace, in
-            trace order, read from the requests as sent.
+        session_ids: The ``session.id`` each call's span documents carried, one per call (one per
+            distinct trace, in the order first given), read from the requests as sent.
     """
 
     labels: tuple[Label, ...]
@@ -158,7 +158,9 @@ def run_agentcore_judge_with_sessions(
 
     Sends one ``Evaluate`` call per trace, carrying only that trace's spans and that trace as the
     only target: the service refuses an input whose spans belong to more than one session, and each
-    trace is its own session. Each result addresses a conforming id, mapped back to the original
+    trace is its own session. A trace given more than once is sent once and gets one verdict, and
+    the run logs a warning naming the repeats; two different traces under one trace id refuse the
+    run before any billed call. Each result addresses a conforming id, mapped back to the original
     trace and span id before the advisory label is built; when ``store`` is given, the labels are
     persisted after every call has mapped. Every target is serialized before the first call, so a
     trace that cannot be sent refuses the run at no cost. A trace sent with any synthetic time (its
@@ -194,6 +196,7 @@ def run_agentcore_judge_with_sessions(
     :func:`~calibrated_agent_evaluation.agentcore.pricing.estimate_run`).
 
     Each of these refuses the run, and no label from it is written:
+    :class:`AgentCoreError` if two targets share a trace id but differ (before any billed call);
     :class:`AgentCoreContentUnserializable` if a trace cannot be sent, or its documents carry no
     session id, and :class:`AgentCoreMixedSession` if they carry several (before any billed call);
     :class:`AgentCoreError` if ``max_concurrency`` is outside 1 to :data:`MAX_CONCURRENCY` (before
@@ -243,7 +246,7 @@ def run_agentcore_judge_with_sessions(
     # content, partial timing, a parent outside an untimed trace, not a conversation) refuses the
     # run at no cost.
     requests: list[_Request] = []
-    for trace in targets:
+    for trace in _distinct(targets, judge_id=judge.judge_id):
         references: list[dict[str, Any]] = []
         if session:
             payload, references = conversation_to_evaluation_input(trace)
@@ -310,6 +313,38 @@ def run_agentcore_judge_with_sessions(
     return AgentCoreJudgeRun(
         labels=tuple(labels), session_ids=tuple(sent for _, _, _, sent, _ in requests)
     )
+
+
+def _distinct(targets: Sequence[Trace], *, judge_id: str) -> list[Trace]:
+    """Each target once, in the order first given, so a repeated trace is billed and stored once.
+
+    Raises :class:`AgentCoreError` when two targets share a trace id but differ, before any billed
+    call: the one verdict stored under that id could not say which of them it scored.
+    """
+    first: dict[str, Trace] = {}
+    repeated: dict[str, int] = {}
+    for trace in targets:
+        kept = first.get(trace.trace_id)
+        if kept is None:
+            first[trace.trace_id] = trace
+            continue
+        if kept is not trace and kept != trace:
+            raise AgentCoreError(
+                f"judge {judge_id!r}: two targets carry trace id {trace.trace_id!r} but differ, so "
+                "a verdict stored under that id could not say which one it scored; refused before "
+                "any billed call. Pass each trace once"
+            )
+        repeated[trace.trace_id] = repeated.get(trace.trace_id, 1) + 1
+    if repeated:
+        shown = ", ".join(f"{trace_id} (x{count})" for trace_id, count in repeated.items())
+        logger.warning(
+            "judge %s was given %d trace(s) more than once: %s; each is sent once and gets one "
+            "verdict",
+            judge_id,
+            len(repeated),
+            shown,
+        )
+    return list(first.values())
 
 
 def _session_of(trace: Trace, documents: list[dict[str, Any]]) -> str:

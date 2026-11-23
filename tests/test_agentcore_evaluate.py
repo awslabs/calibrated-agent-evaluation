@@ -982,6 +982,53 @@ def test_a_failed_evaluate_call_is_sent_once_so_the_budget_counts_every_billed_r
     assert backend.get_scores("t-1") == []
 
 
+def test_a_target_listed_twice_in_one_run_is_sent_once_and_stored_once(
+    tmp_path: Any, caplog: pytest.LogCaptureFixture
+) -> None:
+    budget = BilledCallBudget()
+    clients = _budgeted_clients(budget)
+    stub = Stubber(clients.client("bedrock-agentcore"))
+    # One answer per distinct trace: a second call for t-1 would find none and fail the run.
+    stub.add_response("evaluate", {"evaluationResults": [_result("t-1")]})
+    stub.add_response("evaluate", {"evaluationResults": [_result("t-2")]})
+    backend = LocalBackend(root=str(tmp_path / "store"))
+    estimates: list[RunEstimate] = []
+
+    def approve(estimate: RunEstimate) -> bool:
+        estimates.append(estimate)
+        return True
+
+    with stub, caplog.at_level("WARNING", logger="calibrated_agent_evaluation.agentcore.evaluate"):
+        labels = run_agentcore_judge(
+            _judge(),
+            [_trace("t-1"), _trace("t-2"), _trace("t-1")],
+            clients=clients,
+            confirm=approve,
+            store=backend,
+        )
+
+    stub.assert_no_pending_responses()
+    assert budget.used == 2
+    [estimate] = estimates
+    assert estimate.calls == 2
+    assert [label.trace_id for label in labels] == ["t-1", "t-2"]
+    assert len(backend.get_scores("t-1")) == 1
+    assert len(backend.get_scores("t-2")) == 1
+    assert "t-1 (x2)" in caplog.text
+
+
+def test_two_different_traces_under_one_trace_id_are_refused_before_any_billed_call() -> None:
+    budget = BilledCallBudget()
+    clients = _budgeted_clients(budget)
+    stub = Stubber(clients.client("bedrock-agentcore"))  # no response queued: a call would fail
+    other = _trace("t-1").model_copy(update={"output": {"answer": "denied"}})
+
+    with stub, pytest.raises(AgentCoreError, match="two targets carry trace id 't-1'"):
+        run_agentcore_judge(_judge(), [_trace("t-1"), other], clients=clients, confirm=_approve)
+
+    assert budget.used == 0
+
+
 def test_a_call_with_no_result_for_its_trace_is_refused_as_incomplete_and_stores_nothing(
     tmp_path: Any,
 ) -> None:
