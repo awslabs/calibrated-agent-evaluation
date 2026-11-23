@@ -40,6 +40,23 @@ def test_a_failing_solution_scores_fail_and_the_critique_names_the_failure() -> 
     assert "add returned the wrong value" in label.critique
 
 
+def test_a_bare_assert_that_fails_is_cited_by_its_test_line() -> None:
+    """A plain ``assert`` with no message leaves only "AssertionError" in the traceback, so the
+    critique cites the failing test's line from the oracle as well."""
+    tests = "assert add(2, 3) == 5\nassert add(1, 1) == 3\n"
+    label = CodeExecutionScorer().score({"code": _GOOD}, {"tests": tests}, trace_id="bare")
+    assert label.outcome == "FAIL"
+    assert label.critique == (
+        "code execution: tests failed: AssertionError at test line 2: assert add(1, 1) == 3"
+    )
+
+
+def test_an_assertion_message_and_the_test_line_both_reach_the_critique() -> None:
+    label = CodeExecutionScorer().score({"code": _BAD}, {"tests": _TESTS_MSG}, trace_id="msg")
+    assert "AssertionError: add returned the wrong value" in label.critique
+    assert "at test line 1: assert add(2, 3) == 5" in label.critique
+
+
 def test_every_label_is_a_code_label_with_the_trace_id_and_a_critique() -> None:
     label = CodeExecutionScorer().score({"code": _BAD}, {"tests": _TESTS_MSG}, trace_id="t-1")
     assert label.kind == "code"
@@ -177,6 +194,27 @@ def test_a_candidate_query_error_scores_fail_citing_the_error() -> None:
     )
     assert label.outcome == "FAIL"
     assert "errored" in label.critique
+
+
+def test_a_missing_candidate_query_is_refused_naming_the_output_and_its_keys() -> None:
+    with pytest.raises(ScorerError) as raised:
+        SqlExecutionScorer().score(
+            {"text": "SELECT id FROM t"}, _sql_expected("SELECT id FROM t"), trace_id="sql-key"
+        )
+    message = str(raised.value)
+    assert "needs a string 'sql' in the output" in message
+    assert "got keys ['text']" in message
+    assert "expected" not in message.split("(")[0]
+
+
+def test_a_missing_gold_query_is_refused_naming_the_expected_value_and_its_keys() -> None:
+    with pytest.raises(ScorerError) as raised:
+        SqlExecutionScorer().score(
+            {"sql": "SELECT id FROM t"}, {"gold": "SELECT id FROM t"}, trace_id="sql-gold-key"
+        )
+    message = str(raised.value)
+    assert "needs a string 'sql' in the expected value" in message
+    assert "got keys ['gold']" in message
 
 
 def test_a_broken_gold_query_raises_scorer_error() -> None:

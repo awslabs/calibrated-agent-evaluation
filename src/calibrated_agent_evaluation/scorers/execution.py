@@ -89,6 +89,22 @@ class _Tail(io.TextIOBase):
         return self._buf
 
 
+_TESTS_FILE = "_calibrated_agent_evaluation_tests.py"
+
+
+def _failing_test_line(tests, tb):
+    # The innermost frame in the tests is the failing test; its source is not on disk, so the
+    # traceback can't show it. Cite it from the oracle text, numbered as the user wrote it.
+    lineno = None
+    for frame in traceback.extract_tb(tb):
+        if frame.filename == _TESTS_FILE:
+            lineno = frame.lineno
+    lines = tests.splitlines()
+    if not lineno or lineno > len(lines):
+        return None
+    return "test line %d: %s" % (lineno, lines[lineno - 1].strip()[:200])
+
+
 def _main():
     payload = json.loads(sys.stdin.buffer.read().decode("utf-8"))
     nonce, tests = payload["nonce"], payload["tests"]
@@ -96,20 +112,21 @@ def _main():
     dumps = json.dumps
     real_out, real_err = sys.stdout, sys.stderr
     cap = _Tail()
-    passed, err = False, None
+    passed, err, test_line = False, None, None
     sys.stdout = sys.stderr = cap
     try:
         ns = runpy.run_path(
             "_calibrated_agent_evaluation_solution.py",
             run_name="_calibrated_agent_evaluation_candidate",
         )
-        exec(compile(tests, "_calibrated_agent_evaluation_tests.py", "exec"), ns)
+        exec(compile(tests, _TESTS_FILE, "exec"), ns)
         passed = True
     except BaseException:
         err = traceback.format_exc()
+        test_line = _failing_test_line(tests, sys.exc_info()[2])
     finally:
         sys.stdout, sys.stderr = real_out, real_err
-    record = dumps({"passed": passed, "error": err, "tail": cap.value()})
+    record = dumps({"passed": passed, "error": err, "test_line": test_line, "tail": cap.value()})
     real_out.write(nonce + " " + record + "\n")
     real_out.flush()
 
@@ -152,7 +169,9 @@ except subprocess.TimeoutExpired:
 except Exception:
     pass
 
-_result = {"passed": False, "error": None, "tail": "", "timed_out": _timed_out}
+_result = {
+    "passed": False, "error": None, "test_line": None, "tail": "", "timed_out": _timed_out
+}
 if not _timed_out:
     _tag = _nonce + " "
     _records = [
@@ -170,6 +189,7 @@ if not _timed_out:
             _inner = json.loads(_records[0])
             _result["passed"] = _inner.get("passed") is True
             _result["error"] = _inner.get("error")
+            _result["test_line"] = _inner.get("test_line")
             _result["tail"] = _inner.get("tail", "")
         except (ValueError, AttributeError):
             _result["error"] = "the runner's result record was malformed"
@@ -297,6 +317,9 @@ class CodeExecutionScorer:
         if marker.get("passed"):
             return _label(trace_id, "PASS", "code execution: all tests passed")
         tail = _last_line(marker.get("error")) or "tests failed"
+        test_line = marker.get("test_line")
+        if isinstance(test_line, str) and test_line:
+            tail = f"{tail} at {test_line}"
         return _label(trace_id, "FAIL", f"code execution: tests failed: {tail}")
 
     def _timeout_critique(self) -> str:
@@ -345,12 +368,10 @@ class SqlExecutionScorer:
         """
         if expected is None:
             raise ScorerError("SqlExecutionScorer requires an expected value with the gold query")
-        candidate = output.get("sql")
-        gold = expected.get("sql")
+        candidate = _sql_of(output, "output")
+        gold = _sql_of(expected, "expected value")
         schema_sql = expected.get("schema_sql", "")
         seed_sql = expected.get("seed_sql", "")
-        if not isinstance(candidate, str) or not isinstance(gold, str):
-            raise ScorerError("SqlExecutionScorer needs a string 'sql' in both output and expected")
 
         with closing(sqlite3.connect(":memory:")) as conn:
             try:
@@ -424,6 +445,17 @@ class SqlExecutionScorer:
         if len(rows) > self._max_rows:
             raise _SqlLimitExceeded(f"returned more than {self._max_rows} rows, the row cap")
         return rows
+
+
+def _sql_of(side: dict[str, Any], name: str) -> str:
+    """The string ``sql`` one side carries, or a refusal naming the side and the keys it has."""
+    sql = side.get("sql")
+    if not isinstance(sql, str):
+        raise ScorerError(
+            f"SqlExecutionScorer needs a string 'sql' in the {name} (got keys {sorted(side)}); "
+            "the output carries the candidate query and --expected carries the gold query"
+        )
+    return sql
 
 
 class _SqlLimitExceeded(Exception):
