@@ -1,7 +1,7 @@
 # AgentCore judge replay fixtures
 
-Written offline by `scripts/record_agentcore_evaluate.py`, with no AWS call, for the demo's
-`agentcore-judge` stage, which replays them through botocore `Stubber`.
+Written offline by `scripts/record_agentcore_evaluate.py`, with no AWS call, to replay the
+AgentCore judge through botocore `Stubber` with no AWS account.
 
 - `get_evaluator.json`: a `GetEvaluator` document for `Builtin.Correctness`.
 - `evaluate.json`: for ORD-1002 and CLM-4471, the `Evaluate` request the serializer builds and the

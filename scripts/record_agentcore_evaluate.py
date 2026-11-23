@@ -4,8 +4,8 @@
 
 """Write the AgentCore judge's offline replay fixtures, with no AWS call.
 
-The demo's ``agentcore-judge`` stage replays these through botocore ``Stubber``, so the walk runs
-the shipped judge code with no AWS account. Three files go to ``fixtures/raw/agentcore/evaluate/``:
+They replay the shipped judge code through botocore ``Stubber`` with no AWS account. Three files
+go to ``fixtures/raw/agentcore/evaluate/``:
 
 - ``get_evaluator.json``: a ``GetEvaluator`` document for ``Builtin.Correctness`` in the service's
   shape: a ``TRACE`` evaluator on the three-rung scale 0.0 "Incorrect", 0.5 "Partially Correct",
