@@ -288,6 +288,43 @@ def test_network_and_throttling_failures_are_unknown_and_the_other_checks_still_
         assert results[name].status == "pass", results[name]
 
 
+def test_after_the_region_check_fails_the_agentcore_checks_say_agentcore_is_not_offered_there() -> (
+    None
+):
+    # AgentCore has no endpoint in the region, and its services' hosts don't answer there either.
+    unreachable = {
+        op: EndpointConnectionError(endpoint_url=f"https://{op.lower()}.{_REGION}.amazonaws.com")
+        for op in ("ListAgentRuntimes", "GetAgentRuntime", "ListDomains")
+    }
+    account = Account(
+        raises={
+            "ListEvaluators": UnknownEndpointError(service_name="x", region_name=_REGION),
+            **unreachable,
+        }
+    )
+    account.respond(
+        "xray",
+        "get_trace_segment_destination",
+        {"Destination": "CloudWatchLogs", "Status": "ACTIVE"},
+    )
+    account.respond("xray", "get_indexing_rules", _indexing(100.0))
+    account.respond("logs", "describe_log_groups", {"logGroups": [{"logGroupName": "aws/spans"}]})
+
+    results = _by_name(account.run(_target()))
+
+    assert results["region"].status == "fail"
+    for name in ("transaction_search", "indexing", "span_log_group"):
+        assert results[name].status == "pass", results[name]
+    for name in ("runtime_log_group", "omni_domain", "content_extraction"):
+        result = results[name]
+        assert result.status == "unknown", result
+        assert f"AgentCore isn't offered in {_REGION}" in result.observed
+        assert result.next_step is not None
+        assert f"AgentCore isn't offered in {_REGION}" in result.next_step
+        assert "--region" in result.next_step
+        assert "network" not in result.next_step
+
+
 class _FakeEndpointClient:
     def __init__(self, error: Exception | None) -> None:
         self.error = error

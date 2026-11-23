@@ -460,11 +460,44 @@ def read_only_guard(checks: Sequence[Check]) -> ReadOnlyGuard:
     return ReadOnlyGuard(allowed_operations(checks))
 
 
+# The services only an AgentCore account answers on. Once the region check finds AgentCore isn't
+# offered, a check calling one of them can only fail to connect, so it is not run. Omni is read
+# here only for AgentCore's traces.
+_AGENTCORE_SERVICES = frozenset(
+    {"bedrock-agentcore", "bedrock-agentcore-control", "cloudwatchomni"}
+)
+
+
 def run_checks(checks: Sequence[Check], clients: AwsClients, target: DoctorTarget) -> DoctorReport:
-    """Confirm the identity, then run every check, isolating each one's AWS failures."""
+    """Confirm the identity, then run every check, isolating each one's AWS failures.
+
+    Once the region check finds AgentCore isn't offered in the region, the checks that call an
+    AgentCore service are not run: each is unknown, saying AgentCore isn't offered there.
+    """
     identity = clients.caller_identity()
-    results = tuple(_run_one(check, clients, target) for check in checks)
-    return DoctorReport(target=target, identity=identity, results=results)
+    results: list[CheckResult] = []
+    offered = True
+    for check in checks:
+        if not offered and any(service in _AGENTCORE_SERVICES for service, _ in check.operations):
+            results.append(_not_offered(check, target))
+            continue
+        result = _run_one(check, clients, target)
+        if isinstance(check, RegionCheck) and result.status == "fail":
+            offered = False
+        results.append(result)
+    return DoctorReport(target=target, identity=identity, results=tuple(results))
+
+
+def _not_offered(check: Check, target: DoctorTarget) -> CheckResult:
+    return CheckResult(
+        name=check.name,
+        status="unknown",
+        observed=f"not checked: AgentCore isn't offered in {target.region}",
+        next_step=(
+            f"AgentCore isn't offered in {target.region}; pick a region where it is and pass it "
+            "with --region"
+        ),
+    )
 
 
 def _run_one(check: Check, clients: AwsClients, target: DoctorTarget) -> CheckResult:
