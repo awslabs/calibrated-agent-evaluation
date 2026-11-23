@@ -277,6 +277,49 @@ def test_an_advisory_only_evaluator_is_refused_at_certification() -> None:
         require_calibratable(advisory)
 
 
+_NEXT_STEP = (
+    "Use a Custom evaluator, a CustomDerived one with a pinned model, or a CustomCode one pinned "
+    "to a qualified Lambda version to certify"
+)
+
+
+@pytest.mark.parametrize(
+    "qualifier", ["", ":$LATEST", ":live"], ids=["unqualified", "latest", "alias"]
+)
+def test_a_customcode_evaluator_on_an_unpublished_lambda_is_refused_naming_the_lambda_not_aws(
+    qualifier: str,
+) -> None:
+    fn = f"arn:aws:lambda:us-east-1:111122223333:function:scorer{qualifier}"
+    judge = judge_from_evaluator(
+        "code-judge",
+        _evaluator(
+            evaluatorId="code_unqualified",
+            evaluatorType="CustomCode",
+            evaluatorConfig={"codeBased": {"lambdaConfig": {"lambdaArn": fn}}},
+        ),
+    )
+    with pytest.raises(AgentCoreAdvisoryOnly) as refused:
+        require_calibratable(judge)
+    message = str(refused.value)
+    assert "AWS can change" not in message
+    assert "'code_unqualified'" in message
+    assert "not pinned to a published version" in message
+    assert "whoever owns the function can change its code" in message
+    assert message.endswith(_NEXT_STEP)
+
+
+def test_the_builtin_advisory_reason_still_names_aws() -> None:
+    advisory = judge_from_evaluator(
+        "built-in-judge", _evaluator(evaluatorType="Builtin", evaluatorConfig={})
+    )
+    with pytest.raises(AgentCoreAdvisoryOnly) as refused:
+        require_calibratable(advisory)
+    assert str(refused.value) == (
+        "evaluator 'corr' is 'Builtin', which AWS can change without notice; it stays advisory "
+        f"and cannot be certified or used as a gate. {_NEXT_STEP}"
+    )
+
+
 def test_an_agentcore_judge_with_no_certifying_record_is_refused_by_the_score_gate() -> None:
     from _helpers import TEST_STAMP
     from calibrated_agent_evaluation.calibrate.record import Bound, CalibrationRecord

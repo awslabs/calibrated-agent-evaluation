@@ -266,22 +266,36 @@ def _calibratability(
     return CalibratabilityClass.ADVISORY_ONLY
 
 
+_CERTIFIABLE = (
+    "Use a Custom evaluator, a CustomDerived one with a pinned model, or a CustomCode one pinned "
+    "to a qualified Lambda version to certify"
+)
+
+
 def require_calibratable(judge: AgentCoreJudge) -> None:
     """Refuse an advisory-only evaluator, naming why it can never be certified.
 
     An advisory-only evaluator can never obtain a certifying calibration record, so the existing
-    score gate refuses it like any uncertified judge. This check makes the reason explicit (the
-    evaluator type AWS can change) rather than a bare "no calibration". Nothing in Calibrated Agent
-    Evaluation calls it yet: certifying and calibrating AgentCore judges comes in a later feature,
-    which is expected to call it before calibrating.
+    score gate refuses it like any uncertified judge. This check makes the reason explicit rather
+    than a bare "no calibration": an evaluator type AWS can change, or, for a ``CustomCode``
+    evaluator, a Lambda function not pinned to a published version, whose code its owner can
+    change. Calibrating an AgentCore judge and attaching it online call it before any billed call.
     """
-    if judge.calibratability is CalibratabilityClass.ADVISORY_ONLY:
-        raise AgentCoreAdvisoryOnly(
-            f"evaluator {judge.evaluator_id!r} is {judge.evaluator_type!r}, which AWS can change "
-            "without notice; it stays advisory and cannot be certified or used as a gate. Use a "
-            "Custom evaluator, a CustomDerived one with a pinned model, or a CustomCode one pinned "
-            "to a qualified Lambda version to certify"
+    if judge.calibratability is not CalibratabilityClass.ADVISORY_ONLY:
+        return
+    if judge.evaluator_type == "CustomCode":
+        # Its Lambda is unqualified, $LATEST or an alias: the function's owner, not AWS, can
+        # change the code that decides its verdicts.
+        reason = (
+            "on a Lambda function that is not pinned to a published version (its ARN names no "
+            "version, or $LATEST or an alias), so whoever owns the function can change its code"
         )
+    else:
+        reason = "which AWS can change without notice"
+    raise AgentCoreAdvisoryOnly(
+        f"evaluator {judge.evaluator_id!r} is {judge.evaluator_type!r}, {reason}; it stays "
+        f"advisory and cannot be certified or used as a gate. {_CERTIFIABLE}"
+    )
 
 
 def _iso(value: Any) -> str:
