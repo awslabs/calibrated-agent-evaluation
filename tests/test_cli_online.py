@@ -889,6 +889,23 @@ def test_publish_corrects_over_the_named_verdicts_only_and_publishes_three_metri
         assert name in out.out
 
 
+def test_the_too_few_verdicts_publish_refusal_ends_in_one_period(reading, capsys) -> None:
+    _traffic(reading, 10)
+    reading["control"] = [_evaluator_doc_queue()]
+    assert main(_online_argv(reading, "read", *_WINDOW)) == EXIT_OK
+    capsys.readouterr()
+    reading["control"] = [_evaluator_doc_queue()]
+
+    code = main(_online_argv(reading, "publish"))
+
+    out = capsys.readouterr()
+    (refusal,) = [line for line in (out.out + out.err).splitlines() if "Published nothing" in line]
+    assert code != EXIT_OK
+    assert "too few online verdicts" in refusal
+    assert refusal.endswith(".")
+    assert not refusal.endswith("..")
+
+
 def test_publish_refuses_a_named_verdict_the_store_no_longer_holds(reading, capsys) -> None:
     from calibrated_agent_evaluation.agentcore.online_record import OnlineReadRecord, ReadVerdict
     from calibrated_agent_evaluation.cli.records import append_records

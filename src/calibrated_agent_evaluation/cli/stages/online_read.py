@@ -250,7 +250,7 @@ def online_publish(args: argparse.Namespace) -> StageOutcome:
             if published.refusal is not None:
                 summary.append(
                     f"Published nothing for judge {judge.judge_id} ({count} online verdict(s)): "
-                    f"{published.refusal}."
+                    f"{published.refusal.rstrip('.')}."
                 )
                 if published.detail:
                     detail.append(f"  {judge.judge_id}: {published.detail}")
