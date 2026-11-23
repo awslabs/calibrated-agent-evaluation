@@ -7,17 +7,34 @@ The fallback renderer used for any trace no registered plugin renderer matches. 
 shows the trace's terminal input/output and, for an ``owned`` trace, the span tree with each
 span's received handoff ``input``, ``tool_calls`` (name/args/result), and emitted ``output``;
 the "look at the data" primary view. A ``probed`` trace (no spans) shows the
-terminal input/output only. Produces FastHTML components; imported only when the ``[ui]`` extra
-is installed.
+terminal input/output only. A simulated conversation shows its transcript as a dialogue, each
+message under its turn and speaker, and the rest of its input below it. Each span is named as the
+attribution choices name it (``turns.span_labels``). Produces FastHTML components; imported only
+when the ``[ui]`` extra is installed.
 """
 
 from __future__ import annotations
 
 import json
+from collections.abc import Mapping, Sequence
 from typing import Any
 
-from fasthtml.common import H3, H4, Details, Div, Li, Pre, Section, Span, Strong, Summary, Ul
+from fasthtml.common import (
+    H3,
+    H4,
+    Details,
+    Div,
+    Li,
+    Ol,
+    Pre,
+    Section,
+    Span,
+    Strong,
+    Summary,
+    Ul,
+)
 
+from calibrated_agent_evaluation.review.renderers.turns import conversation, dialogue, span_labels
 from calibrated_agent_evaluation.schema import Trace
 from calibrated_agent_evaluation.schema.types import Span as TraceSpan
 
@@ -52,11 +69,11 @@ def _tool_calls(span: TraceSpan) -> Any:
     return Ul(*items, cls="hd-tools")
 
 
-def _span_node(span: TraceSpan, children: list[Any]) -> Any:
+def _span_node(span: TraceSpan, label: str, children: list[Any]) -> Any:
     return Li(
         Div(
-            Strong(f"{span.agent} "),
-            Span(f"[{span.role}] seq={span.seq} status={span.status}", cls="hd-muted"),
+            Strong(label),
+            Span(f" [{span.role}] status={span.status}", cls="hd-muted"),
             cls="hd-span-head",
         ),
         Div(Strong("input: "), _block(span.input, "hd-io"), cls="hd-span-input"),
@@ -69,17 +86,57 @@ def _span_node(span: TraceSpan, children: list[Any]) -> Any:
 
 
 def _span_tree(trace: Trace) -> Any:
+    labels = span_labels(trace)
     by_parent: dict[str | None, list[TraceSpan]] = {}
     for span in sorted(trace.spans, key=lambda s: s.seq):
         by_parent.setdefault(span.parent, []).append(span)
 
     def build(parent_id: str | None) -> list[Any]:
-        return [_span_node(sp, build(sp.span_id)) for sp in by_parent.get(parent_id, [])]
+        return [
+            _span_node(sp, labels[sp.span_id], build(sp.span_id))
+            for sp in by_parent.get(parent_id, [])
+        ]
 
     roots = build(None)
     if not roots:  # defensive: an owned trace with orphaned parents still shows every span flat
-        roots = [_span_node(sp, []) for sp in sorted(trace.spans, key=lambda s: s.seq)]
+        roots = [
+            _span_node(sp, labels[sp.span_id], [])
+            for sp in sorted(trace.spans, key=lambda s: s.seq)
+        ]
     return Ul(*roots, cls="hd-span-tree")
+
+
+_MESSAGE_CLASS = {"user": "hd-customer", "assistant": "hd-agent"}
+
+
+def _dialogue(messages: Sequence[Mapping[str, Any]]) -> Any:
+    items = [
+        Li(
+            Div(Strong(f"Turn {m.turn} · {m.speaker}"), cls="hd-message-head"),
+            Div(m.text, cls="hd-message-text"),
+            cls=f"hd-message {_MESSAGE_CLASS.get(m.role, 'hd-other')}",
+        )
+        for m in dialogue(messages)
+    ]
+    return Ol(*items, cls="hd-dialogue")
+
+
+def _terminal(trace: Trace) -> Any:
+    messages = conversation(trace)
+    if messages is None:
+        return Section(
+            Div(Strong("input: "), _block(trace.input, "hd-io")),
+            Div(Strong("output: "), _block(trace.output, "hd-io")),
+            cls="hd-terminal",
+        )
+    rest = {key: value for key, value in trace.input.items() if key != "conversation"}
+    return Section(
+        H4("Conversation"),
+        _dialogue(messages),
+        Div(Strong("input, besides the transcript: "), _block(rest, "hd-io")) if rest else "",
+        Div(Strong("output: "), _block(trace.output, "hd-io")),
+        cls="hd-terminal",
+    )
 
 
 def tool_call_tree_renderer(trace: Trace) -> Any:
@@ -93,11 +150,7 @@ def tool_call_tree_renderer(trace: Trace) -> Any:
         ),
         cls="hd-trace-header",
     )
-    terminal = Section(
-        Div(Strong("input: "), _block(trace.input, "hd-io")),
-        Div(Strong("output: "), _block(trace.output, "hd-io")),
-        cls="hd-terminal",
-    )
+    terminal = _terminal(trace)
     if trace.spans:
         body = Section(H4("Span tree"), _span_tree(trace), cls="hd-spans")
     else:

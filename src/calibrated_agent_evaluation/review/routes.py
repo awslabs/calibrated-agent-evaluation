@@ -29,6 +29,7 @@ from calibrated_agent_evaluation.review.record import ProposedModeRecord, mode_k
 from calibrated_agent_evaluation.review.renderers.trace_view import (
     completion_view,
     history_view,
+    saved_notice,
     stored_labels_view,
 )
 from calibrated_agent_evaluation.schema import CalibratedAgentEvaluationDataError, Label
@@ -223,16 +224,18 @@ def register_verdict_routes(app: Any, ctx: ReviewContext) -> None:
         if log_failure is not None:
             # The verdict is stored; only its timing record is missing. Say so on screen.
             return with_status(ctx.current(notice=f"Verdict recorded; {log_failure}"), "error")
+        saved = saved_notice(label, defect, ctx.trace(trace_id))
         if notice is not None:
-            return with_status(ctx.current(notice=notice), "recorded")
+            return with_status(ctx.current(notice=notice, saved=saved), "recorded")
         if request.headers.get("HD-Optimistic") == "1":
-            # The optimistic client already shows the next trace and discards this body, so do not
-            # render one. Its timer still starts now, which is when the client swapped it in.
+            # The optimistic client already shows the next trace, so send only the confirmation,
+            # which it shows above that trace. Its timer still starts now, which is when the client
+            # swapped the trace in.
             nxt = ctx.shown_id()
             if nxt is not None:
                 ctx.session.mark_shown(nxt)
-            return with_status("", "recorded")
-        return with_status(ctx.current(), "recorded")
+            return with_status(saved, "recorded")
+        return with_status(ctx.current(saved=saved), "recorded")
 
     @app.post("/defer")  # nosemgrep: useless-inner-function  # FastHTML route handler
     async def _defer(trace_id: str = "") -> Any:  # defer the trace on screen
