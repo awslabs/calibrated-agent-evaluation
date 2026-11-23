@@ -375,11 +375,10 @@ def pull(clients: AwsClients, dataset_id: str, version: str) -> DatasetSlice:
 
 
 def _region(clients: AwsClients) -> str:
+    from calibrated_agent_evaluation.agentcore.aws_messages import no_region
+
     if not clients.region:
-        raise AgentCoreError(
-            "no AWS region configured; pass --region or set AWS_REGION (no default region is "
-            "assumed)"
-        )
+        raise AgentCoreError(no_region())
     return clients.region
 
 

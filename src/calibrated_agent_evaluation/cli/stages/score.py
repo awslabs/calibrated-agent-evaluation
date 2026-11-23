@@ -407,16 +407,14 @@ def _agentcore_sandbox(args: argparse.Namespace, n_traces: int) -> Any:
     ``[agentcore]`` extra this raises ``AgentCoreExtraMissing``.
     """
     from calibrated_agent_evaluation.agentcore import AwsClients, CodeInterpreterSandbox
+    from calibrated_agent_evaluation.agentcore.aws_messages import no_region
 
     clients = AwsClients.from_profile(
         region=getattr(args, "region", None), profile=getattr(args, "profile", None)
     )
     region = clients.region
     if not region:
-        raise CliError(
-            "--sandbox agentcore needs an AWS region; pass --region or set AWS_REGION (or "
-            "configure one on the profile)"
-        )
+        raise CliError(no_region("--sandbox agentcore"))
     return CodeInterpreterSandbox(
         region=region,
         clients=clients,

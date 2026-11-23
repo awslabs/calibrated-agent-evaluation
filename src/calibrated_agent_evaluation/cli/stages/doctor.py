@@ -222,6 +222,7 @@ def agentcore_doctor(args: argparse.Namespace) -> StageOutcome:
     """Run the AgentCore readiness checks; exit 0 only when every one passes."""
     # Each access below raises AgentCoreExtraMissing without the [agentcore] extra.
     import calibrated_agent_evaluation.agentcore as agentcore
+    from calibrated_agent_evaluation.agentcore.aws_messages import no_region
     from calibrated_agent_evaluation.cli.errors import CliError
 
     checks = agentcore.DEFAULT_CHECKS
@@ -230,7 +231,7 @@ def agentcore_doctor(args: argparse.Namespace) -> StageOutcome:
     )
     with clients:
         if clients.region is None:
-            raise CliError("no AWS region configured; pass --region or set AWS_REGION")
+            raise CliError(no_region())
         target = agentcore.DoctorTarget(
             region=clients.region,
             profile=args.profile,

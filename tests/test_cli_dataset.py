@@ -411,7 +411,9 @@ def test_missing_region_is_refused_not_defaulted(aws, slice_file, tmp_path, caps
     assert publish_code != EXIT_OK
     assert pull_code != EXIT_OK
     err = capsys.readouterr().err
-    assert err.count("--region or set AWS_REGION") == 2
+    # botocore reads AWS_DEFAULT_REGION; AWS_REGION would be ignored.
+    assert err.count("pass --region or set AWS_DEFAULT_REGION") == 2
+    assert "AWS_REGION " not in err
     assert not (tmp_path / "p.json").exists()
 
 
