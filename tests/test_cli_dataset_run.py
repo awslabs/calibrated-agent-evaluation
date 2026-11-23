@@ -28,9 +28,11 @@ from _agentcore_runtime_fakes import (
 )
 from _agentcore_runtime_queue import queue_preflight
 from calibrated_agent_evaluation.agentcore import AwsClients
+from calibrated_agent_evaluation.agentcore.judge import judge_from_evaluator
 from calibrated_agent_evaluation.backends.local import LocalBackend
 from calibrated_agent_evaluation.cli import main
 from calibrated_agent_evaluation.cli.dispatch import EXIT_DOMAIN_ERROR, EXIT_OK, EXIT_USAGE
+from calibrated_agent_evaluation.judges import verdict_rater_id
 from calibrated_agent_evaluation.scenarios.slicefile import read_slice, write_slice
 from calibrated_agent_evaluation.scenarios.types import PublishedVersion
 from calibrated_agent_evaluation.schema.types import Trace
@@ -479,6 +481,9 @@ def test_judging_stores_one_advisory_verdict_per_conversation(
         "ORD-1001-sim": [("FAIL", "llm-judge", "goal_not_met")],
         "ORD-1002-sim": [("PASS", "llm-judge", "goal_not_met")],
     }
+    # Each verdict names the judge that made it, as `judge` stamps it, so `run --judge` finds it.
+    judge = judge_from_evaluator("agentcore-goal-success", _GOAL_SUCCESS, level="session")
+    assert {lb.rater_id for found in verdicts.values() for lb in found} == {verdict_rater_id(judge)}
     assert "ORD-1001-sim   FAIL" in out
     assert (
         "1 of 2 scenario(s) had no assertions and were judged on their goal alone: ORD-1002-sim"

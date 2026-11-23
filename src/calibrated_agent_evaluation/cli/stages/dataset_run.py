@@ -354,9 +354,15 @@ def _judge(
     backend: Any,
     executor_flag: str,
 ) -> list[str]:
-    """Judge every stored conversation; store the verdicts once every result has mapped."""
+    """Judge every stored conversation; store the verdicts once every result has mapped.
+
+    Each verdict carries the judge file's failure mode and names the judge that made it
+    (``rater_id``, ``<judge_id>@<fingerprint>``), as ``judge`` stamps its verdicts, so
+    ``run --judge`` reads them as this judge's.
+    """
     from calibrated_agent_evaluation._model import replace
     from calibrated_agent_evaluation.agentcore.evaluate import run_agentcore_judge
+    from calibrated_agent_evaluation.judges import verdict_rater_id
 
     estimate_text: list[str] = []
 
@@ -367,7 +373,10 @@ def _judge(
 
     with _judge_clients(args, budget, executor_flag) as clients:
         labels = run_agentcore_judge(judge, traces, clients=clients, confirm=confirm)
-    verdicts = [replace(label, failure_mode=judge_file.failure_mode) for label in labels]
+    rater = verdict_rater_id(judge)
+    verdicts = [
+        replace(label, failure_mode=judge_file.failure_mode, rater_id=rater) for label in labels
+    ]
     for label in verdicts:
         backend.put_score(label)
     by_trace = {label.trace_id: label for label in verdicts}
