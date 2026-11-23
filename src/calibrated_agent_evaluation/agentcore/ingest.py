@@ -21,7 +21,7 @@ from calibrated_agent_evaluation.agentcore.errors import (
     AgentCoreScoreIncomplete,
 )
 from calibrated_agent_evaluation.agentcore.scores import result_to_label
-from calibrated_agent_evaluation.backends.base import TraceSource
+from calibrated_agent_evaluation.backends.base import SourceTrace, TraceSource
 from calibrated_agent_evaluation.ingest import ingest_langfuse
 from calibrated_agent_evaluation.ingest.core import IngestReport
 from calibrated_agent_evaluation.schema.serde import label_identity
@@ -64,9 +64,15 @@ def ingest_agentcore(
     mapped to advisory ``llm-judge`` labels and persisted, skipping any whose identity is already
     stored (so re-reading the same results adds no duplicate). ``frame`` stamps every pulled trace
     with that sampling frame, as :func:`~calibrated_agent_evaluation.ingest.ingest_langfuse` does.
+
+    Everything is read before anything is written: the traces (after the window settles), then
+    the scores, then the writes. A score read that fails raises with the store untouched, rather
+    than after the traces and some labels were written.
     """
+    pulled = list(source.pull())
+    scores = list(source.read_scores()) if with_scores and not dry_run else []
     report = ingest_langfuse(
-        source,
+        _Pulled(pulled),
         backend=backend,
         dry_run=dry_run,
         require_owned=require_owned,
@@ -79,8 +85,19 @@ def ingest_agentcore(
         ingested_ids = {
             r.trace_id for r in report.results if r.status == "ingested" and r.trace_id is not None
         }
-        _ingest_scores(source, backend=backend, ingested_ids=ingested_ids, rekeyed=rekeyed)
+        _ingest_scores(scores, backend=backend, ingested_ids=ingested_ids, rekeyed=rekeyed)
     return report
+
+
+class _Pulled:
+    """A :class:`TraceSource` over traces already pulled, so the writes can follow every read."""
+
+    def __init__(self, pulled: list[SourceTrace]) -> None:
+        self._pulled = pulled
+
+    def pull(self) -> Iterator[SourceTrace]:
+        """The traces as they were pulled."""
+        yield from self._pulled
 
 
 def _note_rekeys(report: IngestReport, rekeyed: dict[str, str]) -> IngestReport:
@@ -98,7 +115,7 @@ def _note_rekeys(report: IngestReport, rekeyed: dict[str, str]) -> IngestReport:
 
 
 def _ingest_scores(
-    source: AgentCoreReadSource,
+    results: list[dict[str, Any]],
     *,
     backend: TraceStoreBackend,
     ingested_ids: set[str],
@@ -116,7 +133,7 @@ def _ingest_scores(
     """
     stored = dropped = failed = 0
     seen: dict[str, set[str]] = {}
-    for result in source.read_scores():
+    for result in results:
         context = result.setdefault("context", {})
         span_context = context.setdefault("spanContext", {})
         raw_id = span_context.get("traceId") or span_context.get("sessionId")

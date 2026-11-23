@@ -323,6 +323,15 @@ class AgentCoreTraceSource:
         """
         return list(getattr(self._reader, "started_before_window", ()))
 
+    @property
+    def skipped_score_groups(self) -> list[tuple[str, str]]:
+        """The evaluation result groups the score read skipped, each with when it was created.
+
+        A group created after the window ends holds no result for it. Empty for a reader that
+        does not report them.
+        """
+        return list(getattr(self._reader, "skipped_score_groups", ()))
+
     def _to_source_trace(self, raw: RawTrace) -> SourceTrace:
         try:
             trace_id, session_id = self._resolve_session(raw)

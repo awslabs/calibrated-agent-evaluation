@@ -102,6 +102,14 @@ after the first read, the ingest stops and names the trace it was waiting for, o
 had arrived; run it again once the window ended more than 300 seconds ago, when one read is
 final. With `--omni`, each read is two billed queries.
 
+`--with-scores` also stores AgentCore's evaluator results for the window's traces as advisory
+labels. The ingest reads the traces and every result before it writes anything. Through Logs
+Insights it reads each log group under `/aws/bedrock-agentcore/evaluations/`, and skips, on a
+`[scores] skipped` line, a group created after `--until`, since that group holds no result for the
+window. If a group can't be read, the ingest stops with nothing stored and names each such group
+and the reason; grant the role `logs:StartQuery`, `logs:GetQueryResults` and `logs:FilterLogEvents`
+on it, read the scores with `--omni`, or drop `--with-scores` to store the traces alone.
+
 ### Check an account is ready
 
 Install the extra and run the check:

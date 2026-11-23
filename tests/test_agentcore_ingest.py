@@ -203,6 +203,48 @@ def test_a_result_from_an_evaluator_with_no_pass_direction_is_skipped_not_stored
     assert "Builtin.Refusal" not in stored.critique
 
 
+def test_a_failing_score_read_leaves_no_partial_write_behind(tmp_path: Any) -> None:
+    from calibrated_agent_evaluation.agentcore.errors import AgentCoreError
+
+    class _FailingScores(_FakeSource):
+        def read_scores(self) -> Iterator[dict]:
+            # One group read, then the next refused, after the traces were already read.
+            yield _score("t-1")
+            raise AgentCoreError(
+                "could not read evaluator results from 1 group: AccessDeniedException"
+            )
+
+    backend = LocalBackend(root=str(tmp_path / "store"))
+    source = _FailingScores([_trace("t-1"), _trace("t-2")])
+
+    with pytest.raises(AgentCoreError, match="AccessDeniedException"):
+        ingest_agentcore(source, backend=backend, with_scores=True)
+
+    assert backend.query() == []
+    assert backend.get_scores("t-1") == []
+
+
+def test_scores_are_read_after_the_traces_and_before_anything_is_written(tmp_path: Any) -> None:
+    backend = LocalBackend(root=str(tmp_path / "store"))
+    events: list[str] = []
+
+    class _Ordered(_FakeSource):
+        def pull(self) -> Iterator[SourceTrace]:
+            events.append("pull")
+            yield from super().pull()
+
+        def read_scores(self) -> Iterator[dict]:
+            events.append(f"scores, {len(backend.query())} trace(s) stored")
+            yield from super().read_scores()
+
+    ingest_agentcore(
+        _Ordered([_trace("t-1")], scores=[_score()]), backend=backend, with_scores=True
+    )
+
+    assert events == ["pull", "scores, 0 trace(s) stored"]
+    assert len(backend.get_scores("t-1")) == 1
+
+
 def test_a_rekeyed_trace_is_noted_on_its_result(tmp_path: Any) -> None:
     backend = LocalBackend(root=str(tmp_path / "store"))
     source = _FakeSource([_trace("rt-9")], rekeyed=[("t-1", "rt-9")])

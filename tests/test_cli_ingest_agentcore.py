@@ -230,6 +230,22 @@ def test_with_scores_stores_the_advisory_label_alongside_the_trace(
     assert "label='correct'" in labels[0].critique
 
 
+def test_an_evaluation_group_skipped_for_its_creation_time_is_named_in_the_summary(
+    tmp_path: Any, monkeypatch: Any
+) -> None:
+    import calibrated_agent_evaluation.agentcore as agentcore
+
+    group = "/aws/bedrock-agentcore/evaluations/results/cfg-created-later"
+    source = _FakeSource([_SCORE_RESULT])
+    source.skipped_score_groups = [(group, "2026-10-02T00:00:00+00:00")]  # type: ignore[attr-defined]
+    monkeypatch.setattr(agentcore, "agentcore_source", lambda _clients, _config: source)
+
+    outcome = ingest_handler(_scores_args(tmp_path, with_scores=True))
+
+    assert outcome.exit_code == 0
+    assert f"[scores] skipped {group}: created 2026-10-02T00:00:00+00:00" in outcome.summary
+
+
 def test_without_the_scores_flag_no_label_is_stored(tmp_path: Any, monkeypatch: Any) -> None:
     import calibrated_agent_evaluation.agentcore as agentcore
 

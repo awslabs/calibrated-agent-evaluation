@@ -379,6 +379,11 @@ def _ingest_agentcore(
         "window that starts before it to store it whole"
         for trace_id in getattr(source, "started_before_window", ())
     )
+    lines.extend(
+        f"  [scores] skipped {group}: created {created}, after --until, so it holds no evaluator "
+        "result for this window"
+        for group, created in getattr(source, "skipped_score_groups", ())
+    )
     if lines:
         outcome = dataclasses.replace(outcome, summary=outcome.summary + "\n" + "\n".join(lines))
     return outcome

@@ -208,11 +208,11 @@ def _span_nanos(spans: list[dict[str, Any]], key: str) -> list[int]:
     values: list[int] = []
     for span in spans:
         raw = span.get(key)
-        if isinstance(raw, bool):
+        if isinstance(raw, bool) or not isinstance(raw, int | str):
             continue
         try:
-            values.append(int(raw))  # type: ignore[arg-type]
-        except (TypeError, ValueError):
+            values.append(int(raw))
+        except ValueError:
             continue
     return values
 
@@ -779,6 +779,8 @@ class LogsInsightsReader:
         self._config = config
         # The traces the last read left out because they started before the window.
         self.started_before_window: list[str] = []
+        # The evaluation result groups the last score read skipped, with when each was created.
+        self.skipped_score_groups: list[tuple[str, str]] = []
 
     def _client(self) -> Any:
         return self._clients.client(_LOGS_SERVICE)
@@ -854,24 +856,57 @@ class LogsInsightsReader:
         ``/aws/bedrock-agentcore/evaluations/`` (batch and online), NOT the runtime's trace group,
         as ``gen_ai.evaluation.result`` records (verified live). This discovers those groups and
         maps each successful record to an Evaluate-result dict; error events are skipped.
+
+        A group created after the window ends (each online config writes to its own group,
+        created with the config) can hold no result for the window, and Logs Insights refuses a
+        query that starts before a group existed; it is skipped and named in
+        ``skipped_score_groups``. Every other group is read before anything is yielded: a group
+        whose read fails does not stop the others, and when any failed the read is refused with
+        each failed group and its reason, so no caller stores the results of only some groups.
         """
         if not self._config.with_scores:
             return
+        self.skipped_score_groups = []
         client = self._client()
-        for group in self._evaluation_result_groups(client):
+        window_end = _unix_nanos(self._config.window.end) // 1_000_000
+        results: list[dict[str, Any]] = []
+        failed: list[tuple[str, AgentCoreError]] = []
+        groups = self._evaluation_result_groups(client)
+        for group, created in groups:
+            if created is not None and created > window_end:
+                created_at = datetime.fromtimestamp(created / 1000, tz=UTC).isoformat()
+                logger.info("skipped evaluation group %s: created at %s", group, created_at)
+                self.skipped_score_groups.append((group, created_at))
+                continue
             # A batch result's log stream is its job id; carry it only for the batch groups, since
             # an online group's stream is a config id, not a job id (so it stays unstamped).
             is_batch = group.startswith(_BATCH_EVALUATIONS_PREFIX)
-            for record in run_logs_insights(
-                client, group, self._config, cross_check=True, carry_stream=is_batch
-            ):
-                result = eval_record_to_result(record)
-                if result is not None:
-                    yield result
+            try:
+                records = run_logs_insights(
+                    client, group, self._config, cross_check=True, carry_stream=is_batch
+                )
+            except AgentCoreError as exc:
+                failed.append((group, exc))
+                continue
+            results.extend(r for r in map(eval_record_to_result, records) if r is not None)
+        if failed:
+            reasons = "; ".join(f"{group}: {exc}" for group, exc in failed)
+            raise AgentCoreError(
+                f"could not read the evaluator results in {len(failed)} of {len(groups)} "
+                f"evaluation result log group(s), so the score read is refused rather than "
+                f"returned without them: {reasons}. Grant logs:StartQuery, logs:GetQueryResults "
+                "and logs:FilterLogEvents on those groups, read the scores through --omni, or "
+                "drop --with-scores to ingest the traces alone"
+            )
+        yield from results
 
-    def _evaluation_result_groups(self, client: Any) -> list[str]:
-        """The CloudWatch log groups AgentCore writes evaluation results to (documented prefix)."""
-        groups: list[str] = []
+    def _evaluation_result_groups(self, client: Any) -> list[tuple[str, int | None]]:
+        """The log groups AgentCore writes evaluation results to, with each one's creation time.
+
+        Found by the documented prefix. The creation time is in epoch milliseconds, ``None`` when
+        the listing gives none.
+        """
+        groups: list[tuple[str, int | None]] = []
         token: str | None = None
         while True:
             params: dict[str, Any] = {"logGroupNamePrefix": _EVALUATIONS_LOG_GROUP_PREFIX}
@@ -885,7 +920,9 @@ class LogsInsightsReader:
                     f"({_EVALUATIONS_LOG_GROUP_PREFIX}*): {exc}"
                 ) from exc
             groups.extend(
-                g["logGroupName"] for g in resp.get("logGroups", []) if g.get("logGroupName")
+                (g["logGroupName"], g.get("creationTime"))
+                for g in resp.get("logGroups", [])
+                if g.get("logGroupName")
             )
             token = resp.get("nextToken")
             if not token:
