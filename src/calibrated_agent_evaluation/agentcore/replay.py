@@ -462,8 +462,8 @@ def check_replay(
         if before_digests[trace_id] != after_digests[trace_id]:
             raise AgentCoreReplayProvenanceError(
                 f"trace {trace_id!r} asks a different prompt in the two replays (digests "
-                f"{before_digests[trace_id][:12]} and {after_digests[trace_id][:12]}), so its two "
-                "runs are not one input"
+                f"{before_digests[trace_id]} and {after_digests[trace_id]}), so its two runs are "
+                "not one input"
             )
     confirmation = {**after_digests, **before_digests}
     by_digest = {d: t for t, d in dev_digests.items()}

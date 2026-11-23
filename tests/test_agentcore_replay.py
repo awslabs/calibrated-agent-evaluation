@@ -237,8 +237,9 @@ def test_one_trace_id_with_two_prompts_is_refused(h1: dict[str, Path], tmp_path:
 
     message = str(refused.value)
     assert "h1-c03" in message
-    assert prompt_digest(before_text)[:12] in message
-    assert prompt_digest(after_text)[:12] in message
+    # Both digests in full, so each can be matched against the digest its store records.
+    assert prompt_digest(before_text) in message
+    assert prompt_digest(after_text) in message
 
 
 def test_an_input_without_one_prompt_text_cannot_be_compared(
