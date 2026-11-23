@@ -77,6 +77,20 @@ The executor's own calls need `bedrock-agentcore:GetAgentRuntime` on the runtime
 `GetAgentRuntimeEndpoint`, `InvokeAgentRuntime` and `StopRuntimeSession` on the runtime and the
 endpoint, as `infra/agentcore-live-test-role.yaml` in the repository grants them.
 
+### Ingest a time window
+
+```sh
+calibrated-agent-evaluation ingest --source agentcore --runtime orderbot.DEFAULT \
+  --since 2026-11-06T18:00:00+00:00 --until 2026-11-06T19:00:00+00:00
+```
+
+A window holds the traces that started inside it, from `--since` up to but not including
+`--until`, on both readers (Logs Insights, the default, and `--omni`). A span's record is stamped
+when the span ends, so the ingest reads a minute past each end of the window. A trace that started
+before `--since` and ran into the window belongs to the earlier window: it is named on a
+`[left out]` line and not stored, since this window would hold it without its first tool calls.
+Ingest a window that starts before it to store it whole.
+
 ### Check an account is ready
 
 Install the extra and run the check:

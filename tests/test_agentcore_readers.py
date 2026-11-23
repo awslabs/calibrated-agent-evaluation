@@ -1,11 +1,16 @@
 # Copyright Amazon.com, Inc. or its affiliates. All Rights Reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""The Omni reader: query protocol + refusal (via Stubber) and the response decoders."""
+"""The Omni reader: query protocol + refusal (via Stubber) and the response decoders.
+
+Also what both readers agree on: which traces a window holds.
+"""
 
 from __future__ import annotations
 
 import json
+import math
+from datetime import UTC, datetime, timedelta
 from typing import Any
 
 import pytest
@@ -15,6 +20,7 @@ pytest.importorskip("boto3")
 import boto3
 from botocore.stub import Stubber
 
+from _agentcore_capture import captured_run
 from calibrated_agent_evaluation.agentcore.errors import AgentCoreError, AgentCorePartialResult
 from calibrated_agent_evaluation.agentcore.readers import (
     LogsInsightsReader,
@@ -29,6 +35,7 @@ from calibrated_agent_evaluation.agentcore.sources import (
     AgentCoreSourceConfig,
     AgentCoreTraceSource,
     TimeWindow,
+    build_omni_sql,
 )
 
 _WINDOW = TimeWindow(start="2026-10-01T00:00:00+00:00", end="2026-10-01T01:00:00+00:00")
@@ -173,3 +180,159 @@ def test_factory_builds_the_logs_insights_reader_without_omni() -> None:
     source = agentcore_source(_clients(), _config(omni=False))
     assert isinstance(source, AgentCoreTraceSource)
     assert isinstance(source._reader, LogsInsightsReader)
+
+
+# --- which traces a window holds ------------------------------------------------------------
+# A span's record is stamped with the span's end, so a read of [since, until] alone keeps a trace
+# that began before --since while losing the tool spans that ended before it. Both readers read
+# a minute past each end of the window and keep the traces that started inside it.
+
+_PAD = timedelta(seconds=60)
+_EPOCH = datetime(1970, 1, 1, tzinfo=UTC)
+_WINDOW_QUERY = "fields @message, @ptr | filter ispresent(traceId) | limit 10000"
+
+
+def _timed_span(trace_id: str, span_id: str, start: datetime, end: datetime) -> dict[str, Any]:
+    return {
+        "traceId": trace_id,
+        "spanId": span_id,
+        "startTimeUnixNano": (start - _EPOCH) // timedelta(microseconds=1) * 1000,
+        "endTimeUnixNano": (end - _EPOCH) // timedelta(microseconds=1) * 1000,
+        "resource": {"attributes": {"service.name": "nl_sql_agent"}},
+        "attributes": {"gen_ai.operation.name": "invoke_agent"},
+    }
+
+
+def _omni_rows(spans: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    rows = []
+    for span in spans:
+        row = {"traceId": span["traceId"], "spanId": span["spanId"], "@message": json.dumps(span)}
+        session = (span.get("attributes") or {}).get("session.id")
+        if session:
+            row["session_id"] = session
+        rows.append(row)
+    return rows
+
+
+def _content_rows(records: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    return [
+        {"traceId": r["traceId"], "spanId": r["spanId"], "@message": json.dumps(r)} for r in records
+    ]
+
+
+def _insights_results(docs: list[dict[str, Any]]) -> dict[str, Any]:
+    rows = [
+        [{"field": "@message", "value": json.dumps(d)}, {"field": "@ptr", "value": f"p{i}"}]
+        for i, d in enumerate(docs)
+    ]
+    return {
+        "results": rows,
+        "statistics": {"recordsMatched": float(len(rows))},
+        "status": "Complete",
+    }
+
+
+def _padded(window: TimeWindow) -> TimeWindow:
+    return TimeWindow(
+        start=(datetime.fromisoformat(window.start) - _PAD).isoformat(),
+        end=(datetime.fromisoformat(window.end) + _PAD).isoformat(),
+    )
+
+
+def _read_window(
+    kind: str,
+    config: AgentCoreSourceConfig,
+    spans: list[dict[str, Any]],
+    logs: list[dict[str, Any]],
+    *,
+    content_group: str | None = None,
+) -> tuple[list[Any], Any]:
+    """Read one window through ``kind``'s reader, the AWS reads stubbed, checking each bound."""
+    padded = _padded(config.window)
+    clients = _clients()
+    reader: OmniReader | LogsInsightsReader
+    if kind == "omni":
+        stub = Stubber(clients.client("cloudwatchomni"))
+        spans_sql = build_omni_sql(
+            config.model_copy(update={"window": padded}), session_name="spans"
+        )
+        for sql, rows in ((spans_sql, _omni_rows(spans)), (None, _content_rows(logs))):
+            stub.add_response("start_telemetry_query_session", {"sessionId": "sess"})
+            params = {"sessionId": "sess", "queryString": sql} if sql else None
+            stub.add_response(
+                "start_telemetry_query", {"queryId": "q", "sessionId": "sess"}, params
+            )
+            stub.add_response("get_telemetry_query_results", _complete(rows))
+            stub.add_response("stop_telemetry_query_session", {})
+        reader = OmniReader(clients, config.model_copy(update={"omni": True}))
+    else:
+        stub = Stubber(clients.client("logs"))
+        reads = [("aws/spans", spans)] + ([(content_group, logs)] if content_group else [])
+        for group, docs in reads:
+            stub.add_response(
+                "start_query",
+                {"queryId": "q"},
+                {
+                    "logGroupName": group,
+                    "startTime": math.floor(datetime.fromisoformat(padded.start).timestamp()),
+                    "endTime": math.ceil(datetime.fromisoformat(padded.end).timestamp()),
+                    "queryString": _WINDOW_QUERY,
+                },
+            )
+            stub.add_response("get_query_results", _insights_results(docs))
+        reader = LogsInsightsReader(clients, config.model_copy(update={"omni": False}))
+    with stub:
+        traces = list(reader.read_traces())
+    stub.assert_no_pending_responses()
+    return traces, reader
+
+
+@pytest.mark.parametrize("kind", ["omni", "logs-insights"])
+def test_a_trace_whose_tool_spans_ended_before_since_is_not_owned_complete(kind: str) -> None:
+    run = captured_run()
+    spans = run["span_records"]
+    started = min(int(s["startTimeUnixNano"]) for s in spans)
+    # --since falls inside the run, after its first two tool calls ended.
+    first_tools_end = max(
+        int(s["endTimeUnixNano"])
+        for s in spans
+        if s["name"] in ("execute_tool lookup_order", "execute_tool check_refund_policy")
+    )
+    since = datetime.fromtimestamp(first_tools_end // 10**9 + 1, tz=UTC)
+    assert started < (since - _EPOCH) // timedelta(microseconds=1) * 1000
+    runtime = spans[0]["resource"]["attributes"]["service.name"]
+    group = spans[0]["resource"]["attributes"]["aws.log.group.names"]
+    window = TimeWindow(start=since.isoformat(), end=(since + timedelta(minutes=10)).isoformat())
+    config = AgentCoreSourceConfig(runtime=runtime, window=window)
+
+    traces, reader = _read_window(kind, config, spans, run["log_records"], content_group=group)
+
+    # The read reached the spans that ended before --since, so the run is known to have begun
+    # before the window: it is left out and named, never yielded with its first tools missing.
+    assert traces == []
+    assert reader.started_before_window == [run["trace_id"]]
+
+
+@pytest.mark.parametrize("kind", ["omni", "logs-insights"])
+def test_both_readers_bound_until_the_same_way(kind: str) -> None:
+    since = datetime(2026, 10, 1, 0, 0, tzinfo=UTC)
+    until = datetime(2026, 10, 1, 1, 0, tzinfo=UTC)
+    ms = timedelta(milliseconds=1)
+    spans = [
+        # Starts on --since: in the window.
+        _timed_span("a" * 32, "s-a", since, since + timedelta(seconds=5)),
+        # Starts just before --until and ends after it: in the window, and read whole.
+        _timed_span("b" * 32, "s-b", until - ms, until + timedelta(seconds=30)),
+        # Starts on --until: the next window's.
+        _timed_span("c" * 32, "s-c", until, until + timedelta(seconds=10)),
+        # Ended before --since: read only through the padding, and not this window's.
+        _timed_span("d" * 32, "s-d", since - timedelta(seconds=50), since - timedelta(seconds=40)),
+    ]
+    config = AgentCoreSourceConfig(
+        runtime="nl_sql_agent", window=TimeWindow(start=since.isoformat(), end=until.isoformat())
+    )
+
+    traces, reader = _read_window(kind, config, spans, [])
+
+    assert sorted(t.trace_id for t in traces) == ["a" * 32, "b" * 32]
+    assert reader.started_before_window == []

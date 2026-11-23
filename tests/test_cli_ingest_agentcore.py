@@ -182,6 +182,21 @@ def test_a_source_agentcore_dry_run_leaves_nothing_under_the_root(
     assert not (tmp_path / "store").exists()
 
 
+def test_a_trace_that_started_before_the_window_is_named_in_the_summary(
+    tmp_path: Any, monkeypatch: Any
+) -> None:
+    import calibrated_agent_evaluation.agentcore as agentcore
+
+    source = _FakeSource()
+    source.started_before_window = ["6aee1a4550"]  # type: ignore[attr-defined]
+    monkeypatch.setattr(agentcore, "agentcore_source", lambda _clients, _config: source)
+
+    outcome = ingest_handler(_scores_args(tmp_path, with_scores=False))
+
+    assert outcome.exit_code == 0
+    assert "[left out] 6aee1a4550: started before --since" in outcome.summary
+
+
 def _scores_args(tmp_path: Any, *, with_scores: bool) -> Any:
     argv = [
         "--source",

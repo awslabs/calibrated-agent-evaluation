@@ -277,6 +277,15 @@ class AgentCoreTraceSource:
         """The reader's evaluator-result records (mapped to labels by the scores module)."""
         return self._reader.read_scores()
 
+    @property
+    def started_before_window(self) -> list[str]:
+        """The traces the last read left out because they began before the window and ran into it.
+
+        A trace belongs to the window its first span started in, so these are an earlier window's.
+        Empty for a reader that does not report them.
+        """
+        return list(getattr(self._reader, "started_before_window", ()))
+
     def _to_source_trace(self, raw: RawTrace) -> SourceTrace:
         try:
             trace_id, session_id = self._resolve_session(raw)

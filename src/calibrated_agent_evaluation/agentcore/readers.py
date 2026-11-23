@@ -21,10 +21,11 @@ from __future__ import annotations
 
 import json
 import logging
+import math
 import time
 import uuid
-from collections.abc import Iterator
-from datetime import datetime
+from collections.abc import Iterable, Iterator
+from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING, Any
 
 from calibrated_agent_evaluation.agentcore.errors import AgentCoreError, AgentCoreTruncatedResult
@@ -33,6 +34,7 @@ from calibrated_agent_evaluation.agentcore.sources import (
     AgentCoreSourceConfig,
     AgentCoreTraceSource,
     RawTrace,
+    TimeWindow,
     build_omni_sql,
     refuse_partial_result,
     refuse_truncated_result,
@@ -178,23 +180,102 @@ def decode_content_row(row: dict[str, Any]) -> dict[str, Any]:
     return record
 
 
+#: How far past each end of the window the trace readers read. A span's record is stamped with
+#: the span's end, so a read of exactly ``[since, until]`` misses the spans of a trace that ended
+#: before ``--since`` (and so cannot tell that the trace began before the window), and the spans
+#: of a trace that started before ``--until`` and ended after it.
+WINDOW_PAD_SECONDS = 60
+
+_EPOCH = datetime(1970, 1, 1, tzinfo=UTC)
+
+
+def _padded(config: AgentCoreSourceConfig) -> AgentCoreSourceConfig:
+    """``config`` with its window widened by :data:`WINDOW_PAD_SECONDS` on each side."""
+    pad = timedelta(seconds=WINDOW_PAD_SECONDS)
+    window = TimeWindow(
+        start=(datetime.fromisoformat(config.window.start) - pad).isoformat(),
+        end=(datetime.fromisoformat(config.window.end) + pad).isoformat(),
+    )
+    return config.model_copy(update={"window": window})
+
+
+def _unix_nanos(iso: str) -> int:
+    """A tz-aware ISO-8601 bound as integer Unix nanoseconds (exact to the microsecond)."""
+    return (datetime.fromisoformat(iso) - _EPOCH) // timedelta(microseconds=1) * 1000
+
+
+def _span_nanos(spans: list[dict[str, Any]], key: str) -> list[int]:
+    values: list[int] = []
+    for span in spans:
+        raw = span.get(key)
+        if isinstance(raw, bool):
+            continue
+        try:
+            values.append(int(raw))  # type: ignore[arg-type]
+        except (TypeError, ValueError):
+            continue
+    return values
+
+
+def traces_in_window(
+    traces: Iterable[RawTrace], window: TimeWindow, started_before: list[str]
+) -> Iterator[RawTrace]:
+    """The traces that started in ``[window.start, window.end)``, from a read past both ends.
+
+    A trace starts when its earliest span does. Both readers keep a trace by this one rule, so a
+    trace that starts on ``--until`` belongs to the next window on either reader, and a trace that
+    began before ``--since`` is never kept with its first spans missing. One that began before
+    ``--since`` and ran into the window is appended to ``started_before`` so the caller can name
+    it; one that also ended before ``--since`` was read only through the padding and is dropped.
+    A trace none of whose spans carries a start time cannot be placed, and is kept.
+    """
+    since, until = _unix_nanos(window.start), _unix_nanos(window.end)
+    for raw in traces:
+        starts = _span_nanos(raw.span_records, "startTimeUnixNano")
+        if not starts:
+            yield raw
+            continue
+        started = min(starts)
+        if since <= started < until:
+            yield raw
+        elif (
+            started < since
+            and max(_span_nanos(raw.span_records, "endTimeUnixNano") or [0]) >= since
+        ):
+            logger.info("left out trace %s: it started before the window", raw.trace_id)
+            started_before.append(raw.trace_id)
+
+
 class OmniReader:
     """Reads a runtime's traces and evaluator scores through one CloudWatch Omni SQL client."""
 
     def __init__(self, clients: AwsClients, config: AgentCoreSourceConfig) -> None:
         self._clients = clients
         self._config = config
+        # The traces the last read left out because they started before the window.
+        self.started_before_window: list[str] = []
 
     def _client(self) -> Any:
         return self._clients.client(_OMNI_SERVICE)
 
     def read_traces(self) -> Iterator[RawTrace]:
-        """Yield each trace in the window, with its spans and its content log records."""
+        """Yield each trace that started in the window, with its spans and content log records.
+
+        Reads :data:`WINDOW_PAD_SECONDS` past each end of the window and keeps the traces whose
+        first span started inside it (see :func:`traces_in_window`); the traces that started
+        before the window and ran into it are named in ``started_before_window``.
+        """
+        self.started_before_window = []
         client = self._client()
-        span_rows, _ = run_omni_query(client, build_omni_sql(self._config, session_name="spans"))
-        content_rows, _ = run_omni_query(client, _content_sql(self._config))
+        padded = _padded(self._config)
+        span_rows, _ = run_omni_query(client, build_omni_sql(padded, session_name="spans"))
+        content_rows, _ = run_omni_query(client, _content_sql(padded))
         logs_by_trace = _group_content(content_rows)
-        yield from _group_traces(span_rows, logs_by_trace)
+        yield from traces_in_window(
+            _group_traces(span_rows, logs_by_trace),
+            self._config.window,
+            self.started_before_window,
+        )
 
     def read_scores(self) -> Iterator[dict[str, Any]]:
         """Yield each successful evaluator-result record in the window (empty when none).
@@ -358,6 +439,14 @@ def _epoch(iso: str) -> int:
     return int(datetime.fromisoformat(iso).timestamp())
 
 
+def _epoch_ceil(iso: str) -> int:
+    """The first whole Unix second at or after a tz-aware ISO-8601 bound.
+
+    A window's end rounds up, so a whole-second query still covers a fractional end.
+    """
+    return math.ceil(datetime.fromisoformat(iso).timestamp())
+
+
 def _row_field(row: list[dict[str, Any]], name: str) -> str | None:
     """The value of a named field (``@message`` / ``@ptr``) in one Logs Insights result row."""
     for field in row:
@@ -472,7 +561,7 @@ def run_logs_insights(
         client,
         log_group,
         _epoch(config.window.start),
-        _epoch(config.window.end),
+        _epoch_ceil(config.window.end),
         0,
         seen,
         carry_stream=carry_stream,
@@ -519,7 +608,7 @@ def _group_has_events(
     params: dict[str, Any] = {
         "logGroupName": log_group,
         "startTime": _epoch(config.window.start) * 1000,
-        "endTime": _epoch(config.window.end) * 1000,
+        "endTime": _epoch_ceil(config.window.end) * 1000,
     }
     if stream is not None:
         params["logStreamNames"] = [stream]
@@ -559,7 +648,7 @@ def read_trace_events(
     params: dict[str, Any] = {
         "logGroupName": log_group,
         "startTime": _epoch(config.window.start) * 1000,
-        "endTime": _epoch(config.window.end) * 1000,
+        "endTime": _epoch_ceil(config.window.end) * 1000,
         "filterPattern": f'{{ $.traceId = "{trace_filter}" }}',
     }
     records: dict[str, dict[str, Any]] = {}
@@ -608,7 +697,14 @@ def _read_window(
     carry_stream: bool = False,
     trace_id: str | None = None,
 ) -> list[list[dict[str, Any]]]:
-    """Read ``[start, end]`` completely, splitting in time when one query can't hold the match."""
+    """Read ``[start, end]`` completely, splitting in time when one query can't hold the match.
+
+    The halves share their boundary second (``[start, mid]`` and ``[mid, end]``): StartQuery takes
+    whole seconds, and whether its end bound covers the records stamped inside that second is not
+    documented, so halves that met at ``mid`` and ``mid + 1`` could miss the records stamped after
+    ``mid.000``. A record both halves return is kept once (by ``@ptr``). A window of one second
+    that still overflows cannot be split further and is refused.
+    """
     rows, matched = _one_insights_query(
         client, log_group, start, end, carry_stream=carry_stream, trace_id=trace_id
     )
@@ -630,7 +726,7 @@ def _read_window(
         return kept
     # More matched than one query returned: split the window and stitch. A window that can no
     # longer be split (one second) but still overflows is refused, never silently truncated.
-    if depth >= _MAX_SPLIT_DEPTH or end <= start:
+    if depth >= _MAX_SPLIT_DEPTH or end - start <= 1:
         refuse_truncated_result(matched, len(rows))
     mid = start + (end - start) // 2
     left = _read_window(
@@ -639,7 +735,7 @@ def _read_window(
     right = _read_window(
         client,
         log_group,
-        mid + 1,
+        mid,
         end,
         depth + 1,
         seen,
@@ -681,16 +777,25 @@ class LogsInsightsReader:
     def __init__(self, clients: AwsClients, config: AgentCoreSourceConfig) -> None:
         self._clients = clients
         self._config = config
+        # The traces the last read left out because they started before the window.
+        self.started_before_window: list[str] = []
 
     def _client(self) -> Any:
         return self._clients.client(_LOGS_SERVICE)
 
     def read_traces(self) -> Iterator[RawTrace]:
-        """Yield each of the runtime's traces in the window, with its spans and content records."""
+        """Yield each of the runtime's traces that started in the window, with spans and content.
+
+        Reads :data:`WINDOW_PAD_SECONDS` past each end of the window and keeps the traces whose
+        first span started inside it (see :func:`traces_in_window`); the traces that started
+        before the window and ran into it are named in ``started_before_window``.
+        """
+        self.started_before_window = []
         client = self._client()
+        padded = _padded(self._config)
         spans = [
             span
-            for span in run_logs_insights(client, _SPANS_LOG_GROUP, self._config)
+            for span in run_logs_insights(client, _SPANS_LOG_GROUP, padded)
             if _service_name(span) == self._config.runtime
         ]
         if not spans:
@@ -701,13 +806,17 @@ class LogsInsightsReader:
             # Per-runtime content group: cross-check an empty read against the otel-rt-logs stream,
             # since spans without their content would otherwise persist as empty steps.
             content = run_logs_insights(
-                client, group, self._config, cross_check=True, stream="otel-rt-logs"
+                client, group, padded, cross_check=True, stream="otel-rt-logs"
             )
             for record in content:
                 trace_id = record.get("traceId")
                 if isinstance(trace_id, str):
                     logs_by_trace.setdefault(trace_id, []).append(record)
-        yield from self._group_traces(spans, logs_by_trace)
+        yield from traces_in_window(
+            self._group_traces(spans, logs_by_trace),
+            self._config.window,
+            self.started_before_window,
+        )
 
     def _group_traces(
         self, spans: list[dict[str, Any]], logs_by_trace: dict[str, list[dict[str, Any]]]

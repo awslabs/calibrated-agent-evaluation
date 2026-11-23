@@ -224,7 +224,9 @@ def test_a_real_trace_without_a_gateway_carries_no_arm(clients: AwsClients) -> N
     captured = captured_run()
     spans, content = captured["span_records"], captured["log_records"]
     runtime = spans[0]["resource"]["attributes"]["service.name"]
-    config = AgentCoreSourceConfig(runtime=runtime, window=_WINDOW, rekey_sessions=True)
+    # The hour the captured run started in: a window holds the traces that started inside it.
+    window = TimeWindow(start="2026-11-06T18:00:00+00:00", end="2026-11-06T19:00:00+00:00")
+    config = AgentCoreSourceConfig(runtime=runtime, window=window, rekey_sessions=True)
     stub = Stubber(clients.client("logs"))
     stub_insights(stub, spans, content)
     log = RawTraceLog(LogsInsightsReader(clients, config))
@@ -235,7 +237,7 @@ def test_a_real_trace_without_a_gateway_carries_no_arm(clients: AwsClients) -> N
             source,
             ab_test_arn=AB_TEST_ARN,
             runtime=runtime,
-            window=_WINDOW,
+            window=window,
             rekey_sessions=True,
             rekey_collisions=lambda: log.collisions(source.rekeyed),
         )

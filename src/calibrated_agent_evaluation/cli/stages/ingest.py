@@ -368,11 +368,18 @@ def _ingest_agentcore(
             with_scores=config.with_scores,
         )
     outcome = report_outcome("ingest", report)
-    if source.rekeyed:
-        lines = [
-            f"  [re-keyed] {old} → runtime session {new} (mixed-session trace)"
-            for old, new in source.rekeyed
-        ]
+    lines = [
+        f"  [re-keyed] {old} → runtime session {new} (mixed-session trace)"
+        for old, new in source.rekeyed
+    ]
+    # A trace belongs to the window it started in; one that began before --since is the earlier
+    # window's, so it is named here rather than stored without its first spans.
+    lines.extend(
+        f"  [left out] {trace_id}: started before --since and ran into the window; ingest a "
+        "window that starts before it to store it whole"
+        for trace_id in getattr(source, "started_before_window", ())
+    )
+    if lines:
         outcome = dataclasses.replace(outcome, summary=outcome.summary + "\n" + "\n".join(lines))
     return outcome
 

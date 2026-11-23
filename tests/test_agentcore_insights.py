@@ -53,11 +53,16 @@ def _epoch(iso: str) -> int:
     return int(datetime.datetime.fromisoformat(iso).timestamp())
 
 
-def _start_params(group: str) -> dict[str, Any]:
+# The trace reader reads this far past each end of the window (see the readers' window tests).
+_PAD = 60
+
+
+def _start_params(group: str, *, padded: bool = False) -> dict[str, Any]:
+    pad = _PAD if padded else 0
     return {
         "logGroupName": group,
-        "startTime": _epoch(_WINDOW.start),
-        "endTime": _epoch(_WINDOW.end),
+        "startTime": _epoch(_WINDOW.start) - pad,
+        "endTime": _epoch(_WINDOW.end) + pad,
         "queryString": _QUERY,
     }
 
@@ -101,10 +106,18 @@ def _results(rows: list[list[dict[str, str]]], *, matched: int | None = None) ->
 
 
 def _stub_insights(
-    stub: Stubber, group: str, rows: list[list[dict[str, str]]], *, matched: int | None = None
+    stub: Stubber,
+    group: str,
+    rows: list[list[dict[str, str]]],
+    *,
+    matched: int | None = None,
+    padded: bool = True,
 ) -> None:
-    """Queue one full Logs Insights round (start_query + get_query_results) for ``group``."""
-    stub.add_response("start_query", {"queryId": "q"}, _start_params(group))
+    """Queue one full Logs Insights round (start_query + get_query_results) for ``group``.
+
+    ``padded`` is the trace reader's read of the window; without it, the window as given.
+    """
+    stub.add_response("start_query", {"queryId": "q"}, _start_params(group, padded=padded))
     stub.add_response("get_query_results", _results(rows, matched=matched))
 
 
@@ -188,6 +201,56 @@ def test_a_window_matching_more_than_one_query_is_split_and_stitched() -> None:
     stub.assert_no_pending_responses()
 
 
+def test_a_split_window_leaves_no_subsecond_gap() -> None:
+    # StartQuery takes whole seconds, and whether its end bound includes the records stamped
+    # inside that last second is not documented. Halves that share their boundary second cover the
+    # window whichever it is; halves split at [start, mid] and [mid + 1, end] can miss the records
+    # stamped after mid.000 and before mid + 1.
+    clients = _clients()
+    stub = Stubber(clients.client("logs"))
+    start, end = 1_790_000_000, 1_790_000_010
+    window = TimeWindow(
+        start=datetime.datetime.fromtimestamp(start, tz=datetime.UTC).isoformat(),
+        end=datetime.datetime.fromtimestamp(end, tz=datetime.UTC).isoformat(),
+    )
+
+    def _expect(lo: int, hi: int, rows: list[list[dict[str, str]]], matched: int) -> None:
+        params = {
+            "logGroupName": "aws/spans",
+            "startTime": lo,
+            "endTime": hi,
+            "queryString": _QUERY,
+        }
+        stub.add_response("start_query", {"queryId": "q"}, params)
+        stub.add_response("get_query_results", _results(rows, matched=matched))
+
+    _expect(start, end, _rows(_span("cap")), matched=5)
+    _expect(start, start + 5, _rows(_span("sp-1")), matched=1)
+    _expect(start + 5, end, _rows(_span("sp-1"), _span("sp-2")), matched=2)
+    with stub:
+        records = run_logs_insights(clients.client("logs"), "aws/spans", _config(window=window))
+    # The record both halves returned (stamped in the shared second) is kept once.
+    assert sorted(r["spanId"] for r in records) == ["sp-1", "sp-2"]
+    stub.assert_no_pending_responses()
+
+
+def test_a_fractional_window_is_read_out_to_the_second_after_its_end() -> None:
+    clients = _clients()
+    stub = Stubber(clients.client("logs"))
+    window = TimeWindow(start="2026-10-01T00:00:00.400+00:00", end="2026-10-01T00:10:00.400+00:00")
+    params = {
+        "logGroupName": "aws/spans",
+        "startTime": _epoch("2026-10-01T00:00:00+00:00"),
+        "endTime": _epoch("2026-10-01T00:10:01+00:00"),
+        "queryString": _QUERY,
+    }
+    stub.add_response("start_query", {"queryId": "q"}, params)
+    stub.add_response("get_query_results", _results(_rows(_span("sp-1"))))
+    with stub:
+        run_logs_insights(clients.client("logs"), "aws/spans", _config(window=window))
+    stub.assert_no_pending_responses()
+
+
 def test_an_empty_read_that_filter_log_events_contradicts_is_a_lag_error() -> None:
     clients = _clients()
     stub = Stubber(clients.client("logs"))
@@ -267,7 +330,7 @@ def test_a_single_second_window_that_still_overflows_is_refused() -> None:
 def test_a_non_complete_query_status_is_a_typed_error() -> None:
     clients = _clients()
     stub = Stubber(clients.client("logs"))
-    stub.add_response("start_query", {"queryId": "q"}, _start_params("aws/spans"))
+    stub.add_response("start_query", {"queryId": "q"}, _start_params("aws/spans", padded=True))
     stub.add_response("get_query_results", {"results": [], "status": "Failed"})
     with stub, pytest.raises(AgentCoreError, match="not Complete"):
         list(LogsInsightsReader(clients, _config()).read_traces())
@@ -279,7 +342,7 @@ def test_an_unparseable_message_is_a_typed_refusal_not_a_dropped_record() -> Non
     clients = _clients()
     stub = Stubber(clients.client("logs"))
     bad = [[{"field": "@message", "value": "{not json"}, {"field": "@ptr", "value": "p1"}]]
-    stub.add_response("start_query", {"queryId": "q"}, _start_params("aws/spans"))
+    stub.add_response("start_query", {"queryId": "q"}, _start_params("aws/spans", padded=True))
     stub.add_response("get_query_results", _results(bad))
     with stub, pytest.raises(AgentCoreError, match="unparseable"):
         list(LogsInsightsReader(clients, _config()).read_traces())
@@ -300,7 +363,7 @@ def test_without_a_trace_id_the_window_query_is_unchanged() -> None:
     # The window readers pass no trace id, so the query they send stays exactly what it was.
     clients = _clients()
     stub = Stubber(clients.client("logs"))
-    _stub_insights(stub, "aws/spans", _rows(_span("sp-1")))
+    _stub_insights(stub, "aws/spans", _rows(_span("sp-1")), padded=False)
     with stub:
         records = run_logs_insights(clients.client("logs"), "aws/spans", _config())
     assert [r["spanId"] for r in records] == ["sp-1"]
