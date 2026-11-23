@@ -70,27 +70,45 @@ class SettlePolicy:
         current = now or self._now()
         return (current - _parse_end(window)).total_seconds() >= self.lag_seconds
 
+    def settles_at(self, window: TimeWindow) -> datetime:
+        """When the window has settled: its end plus the lag."""
+        return _parse_end(window) + timedelta(seconds=self.lag_seconds)
+
     def refuse_if_unsettled(self, window: TimeWindow, *, now: datetime | None = None) -> None:
         """Raise :class:`AgentCoreSettlingLag` when the window ends inside the lag."""
         if not self.is_settled(window, now=now):
             raise AgentCoreSettlingLag(
-                f"the window ends at {window.end}, inside the {self.lag_seconds:g}s settling lag; "
-                f"reading now would return a partial trace. Retry after the lag, or raise "
-                f"{SETTLE_ENV_VAR} if the account settles faster"
+                f"the window ends at {window.end}, inside the {self.lag_seconds:g}s settling lag, "
+                f"so it settles at {self.settles_at(window).isoformat()}; reading it sooner could "
+                f"return a partial trace. {self._advice()}"
             )
 
     def wait_for_window(self, window: TimeWindow) -> None:
         """Wait up to ``max_wait_seconds`` for the window to settle, else refuse.
 
-        Returns as soon as the window has settled. Raises :class:`AgentCoreSettlingLag` if it
-        cannot settle within the bounded wait, so a window too recent to ever settle in time is a
-        loud refusal, not a silent partial read.
+        Returns as soon as the window has settled. Raises :class:`AgentCoreSettlingLag` before
+        sleeping at all when the window cannot settle within the bounded wait (its end plus the lag
+        falls after the wait's deadline), so a window too recent to settle in time is refused at
+        once rather than after the whole wait.
         """
         deadline = self._now() + timedelta(seconds=self.max_wait_seconds)
-        while True:
-            if self.is_settled(window):
-                return
+        settles_at = self.settles_at(window)
+        if settles_at > deadline:
+            raise AgentCoreSettlingLag(
+                f"the window ends at {window.end} and, with the {self.lag_seconds:g}s settling "
+                f"lag, settles at {settles_at.isoformat()}, after the {self.max_wait_seconds:g}s "
+                f"this read may wait; refused now rather than after waiting. {self._advice()}"
+            )
+        while not self.is_settled(window):
             if self._now() >= deadline:
                 self.refuse_if_unsettled(window)
-                return
             self._sleep(_POLL_SECONDS)
+
+    def _advice(self) -> str:
+        """What to do about a window that has not settled, naming the setting and its risk."""
+        return (
+            f"Retry once it has settled, or, if this account's telemetry lands sooner, lower "
+            f"{SETTLE_ENV_VAR} (now {SETTLE_ENV_VAR}={self.lag_seconds:g}); a value shorter than "
+            "the account's real lag reads a window before all its spans and content records have "
+            "landed, which can return a partial trace"
+        )
