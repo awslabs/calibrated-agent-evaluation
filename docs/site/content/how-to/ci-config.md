@@ -194,7 +194,8 @@ name, whatever `--backend` is. The run is recorded before the publish starts. If
 the job exits 1 and prints `Run recorded as <id>; publish failed: ...`.
 
 `calibrated-agent-evaluation results --out FILE` writes every stored estimate (bounds, rates, drift,
-and each refusal with its reason) to one CSV, a row each:
+the pass-rate bound and bar of each mode a run gated, and each refusal with its reason) to one CSV,
+a row each:
 
 ```text
 --8<-- "fixtures/expected/docs/guide-results.txt"
