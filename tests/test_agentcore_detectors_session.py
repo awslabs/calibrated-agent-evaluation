@@ -499,3 +499,18 @@ def test_bad_span_times_and_colliding_tool_ids_are_refused() -> None:
         spans=[_span("X", tool_calls=[]), _span("X#tool0", seq=1, parent="X", tool_calls=[])],
     )
     assert list(trace_to_session(apart).locations) == ["X", "X#tool0"]
+
+
+def test_two_spans_with_one_span_id_are_refused_naming_the_id() -> None:
+    # A detection names its location by span id, so the second span would take the first one's
+    # place in the location map and a failure found in either would point at the same span.
+    first = _span("run-a/step")
+    second = _span("run-a/step", seq=1, agent="helper", tool_calls=[])
+
+    refused = _refusal(first, second)
+
+    assert str(refused) == (
+        "trace run-a: two spans have the span id 'run-a/step', and a detection names its "
+        "location by span id, so a failure found in either would point at the same span; give "
+        "each span its own id"
+    )

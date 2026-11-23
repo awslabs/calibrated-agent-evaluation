@@ -15,9 +15,10 @@ first-call order and every JSON payload is rebuilt with sorted keys.
 
 A trace the converter cannot represent faithfully is refused with
 :class:`~calibrated_agent_evaluation.agentcore.SessionConversionError`, before any model call: a
-probed or span-less trace, a span time that is unparseable, naive or reversed, a tool span id that
-another span already has, and a span payload (input, output, tool arguments or result) that is not
-JSON, which a trace built in code rather than read from a store can hold.
+probed or span-less trace, a span time that is unparseable, naive or reversed, two spans with one
+span id, a tool span id that another span already has, and a span payload (input, output, tool
+arguments or result) that is not JSON, which a trace built in code rather than read from a store
+can hold.
 """
 
 from __future__ import annotations
@@ -119,13 +120,14 @@ def trace_to_session(trace: Trace) -> ConvertedSession:
     Raises:
         SessionConversionError: The trace is probed or has no spans; a span's time does not
             parse as ISO-8601 or has no timezone (checked even when another span's missing time
-            would send the trace to placeholders); a span ends before it starts; a tool span
-            id the converter would build is already the id of another span; or a span's input,
-            output, tool arguments or tool result is not JSON, or the detector's span types
-            refuse it.
+            would send the trace to placeholders); a span ends before it starts; two spans
+            have one span id; a tool span id the converter would build is already the id of
+            another span; or a span's input, output, tool arguments or tool result is not JSON,
+            or the detector's span types refuse it.
     """
     _require_owned_spans(trace)
     spans = sorted(trace.spans, key=lambda span: span.seq)
+    _require_distinct_span_ids(trace.trace_id, spans)
     _require_distinct_tool_span_ids(trace.trace_id, spans)
     times, intervals = _span_times(trace.trace_id, spans)
     vendor_spans: list[SpanUnion] = []
@@ -176,6 +178,23 @@ def _require_owned_spans(trace: Trace) -> None:
 
 def _tool_span_id(span_id: str, index: int) -> str:
     return f"{span_id}#tool{index}"
+
+
+def _require_distinct_span_ids(trace_id: str, spans: Sequence[Span]) -> None:
+    """Refuse two spans with one span id.
+
+    A detection names its location by span id, so the location map would keep only one of them
+    and a failure found in either would point at that one.
+    """
+    seen: set[str] = set()
+    for span in spans:
+        if span.span_id in seen:
+            raise SessionConversionError(
+                f"trace {trace_id}: two spans have the span id {span.span_id!r}, and a detection "
+                "names its location by span id, so a failure found in either would point at the "
+                "same span; give each span its own id"
+            )
+        seen.add(span.span_id)
 
 
 def _require_distinct_tool_span_ids(trace_id: str, spans: Sequence[Span]) -> None:
