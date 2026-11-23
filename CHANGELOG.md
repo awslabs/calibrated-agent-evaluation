@@ -24,6 +24,11 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   integers, so a trace read from Langfuse gave the failure detector another prompt and cassette
   key, and gave `Evaluate` another request and a dataset slice another digest, than the local copy.
   Envelopes stored before still read; a damaged prefixed envelope raises `BackendError`.
+- The failure detector refuses, with `SessionConversionError`, a trace with two spans under one
+  span id, which pointed a failure in either at the same span, and a span payload holding NaN or
+  an infinity, which reached the model as text that is not JSON. `detector_bedrock_model` refuses
+  a `region` that is not a lower-case region name with `DetectorConfigError` when it builds the
+  model; an empty one used the default region and the others failed only at the first call.
 
 ## [0.1.0] - 2026-11-24
 
