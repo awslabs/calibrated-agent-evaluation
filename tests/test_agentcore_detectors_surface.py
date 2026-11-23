@@ -31,11 +31,7 @@ import botocore.loaders
 import strands.models.model as strands_model_module
 from strands.models.bedrock import BedrockModel
 from strands.models.model import Model
-from strands_evals.detectors import (
-    ConfidenceLevel,
-    FailureDetectionStructuredOutput,
-    detect_failures,
-)
+from strands_evals.detectors import FailureDetectionStructuredOutput, detect_failures
 from strands_evals.detectors.chunking import estimate_tokens, would_exceed_context
 from strands_evals.detectors.prompt_templates.failure_detection import get_template
 from strands_evals.detectors.utils import _is_context_exceeded, _serialize_session
@@ -191,6 +187,90 @@ def _shown(value: str | None) -> str:
     return "nothing" if value is None else repr(value)
 
 
+_BY_POSITION = (inspect.Parameter.POSITIONAL_ONLY, inspect.Parameter.POSITIONAL_OR_KEYWORD)
+_BY_KEYWORD = (inspect.Parameter.POSITIONAL_OR_KEYWORD, inspect.Parameter.KEYWORD_ONLY)
+
+# The calls the adapter makes: ``detect_failures(session, confidence_threshold=..., model=...)``
+# in detect.py, and ``BedrockModel(boto_client_config=..., region_name=..., model_id=...,
+# temperature=...)`` in models.py, where model_id and temperature belong in ``**model_config``.
+_DETECT_FAILURES_CALL: dict[str, tuple[str, ...]] = {
+    "positional": ("session",),
+    "named": ("confidence_threshold", "model"),
+}
+_BEDROCK_MODEL_CALL: dict[str, tuple[str, ...]] = {
+    "named": ("boto_client_config", "region_name"),
+    "through_kwargs": ("model_id", "temperature"),
+}
+
+
+def call_problems(
+    function: Callable[..., object],
+    *,
+    positional: Sequence[str] = (),
+    named: Sequence[str] = (),
+    through_kwargs: Sequence[str] = (),
+) -> list[str]:
+    """Each way ``function`` no longer takes the call the adapter makes, as a message.
+
+    Only the parameters the adapter passes are checked, so a release that adds an optional
+    parameter passes, and one that drops, renames or re-kinds a parameter the adapter passes, or
+    adds a required one, fails.
+
+    Args:
+        function: The vendor callable; for a class, its constructor without ``self``.
+        positional: The parameters the adapter passes by position, in order.
+        named: The parameters the adapter passes by keyword that must be the function's own. One
+            the function no longer names would fall into its ``**kwargs`` and be ignored or used
+            for something else, so a ``**kwargs`` does not stand in for it.
+        through_kwargs: The keywords the adapter passes that the function may take by name or
+            through its ``**kwargs``.
+
+    Returns:
+        One plain message per problem; empty when the adapter's call still binds as verified.
+    """
+    name = getattr(function, "__qualname__", repr(function))
+    parameters = inspect.signature(function).parameters
+    by_position = [p for p in parameters.values() if p.kind in _BY_POSITION]
+    has_kwargs = any(p.kind is inspect.Parameter.VAR_KEYWORD for p in parameters.values())
+    problems: list[str] = []
+    for index, wanted in enumerate(positional):
+        have = by_position[index].name if index < len(by_position) else None
+        if have != wanted:
+            problems.append(
+                f"{name} takes {_shown(have)} at position {index + 1}, where the adapter passes "
+                f"{wanted!r}"
+            )
+    for wanted in named:
+        parameter = parameters.get(wanted)
+        if parameter is None:
+            problems.append(
+                f"{name} has no parameter {wanted!r}, which the adapter passes by keyword"
+            )
+        elif parameter.kind not in _BY_KEYWORD:
+            problems.append(
+                f"{name} takes {wanted!r} as {parameter.kind.description}, not by keyword as the "
+                "adapter passes it"
+            )
+    for wanted in through_kwargs:
+        parameter = parameters.get(wanted)
+        if not (has_kwargs or (parameter is not None and parameter.kind in _BY_KEYWORD)):
+            problems.append(
+                f"{name} takes neither {wanted!r} nor **kwargs, and the adapter passes {wanted!r}"
+            )
+    # A positional argument fills whatever parameter stands at its position, whatever its name;
+    # one with no parameter left to fill is reported above, as the position it is passed at.
+    passed = {p.name for p in by_position[: len(positional)]}
+    passed |= {*positional, *named, *through_kwargs}
+    problems.extend(
+        f"{name} requires {p.name!r}, which the adapter does not pass"
+        for p in parameters.values()
+        if p.default is inspect.Parameter.empty
+        and p.kind not in (inspect.Parameter.VAR_POSITIONAL, inspect.Parameter.VAR_KEYWORD)
+        and p.name not in passed
+    )
+    return problems
+
+
 def _parameters(function: Callable[..., object]) -> list[tuple[str, object, object]]:
     return [
         (parameter.name, parameter.kind, parameter.default)
@@ -219,12 +299,10 @@ def test_the_installed_detector_matches_the_verified_surface() -> None:
 
     empty = inspect.Parameter.empty
     positional = inspect.Parameter.POSITIONAL_OR_KEYWORD
-    keyword = inspect.Parameter.KEYWORD_ONLY
-    assert _parameters(detect_failures) == [
-        ("session", positional, empty),
-        ("confidence_threshold", keyword, ConfidenceLevel.LOW),
-        ("model", keyword, None),
-    ]
+    # Only the parameters the adapter passes are checked: a release may add optional ones.
+    assert call_problems(detect_failures, **_DETECT_FAILURES_CALL) == []
+    assert call_problems(BedrockModel, **_BEDROCK_MODEL_CALL) == []
+    # The adapter relies on this one's default size limit, so the whole signature is pinned.
     assert _parameters(would_exceed_context) == [
         ("prompt_text", positional, empty),
         ("max_input_tokens", positional, 200_000),
@@ -249,20 +327,96 @@ def test_the_installed_detector_matches_the_verified_surface() -> None:
     assert Model.__abstractmethods__ == frozenset(
         {"get_config", "stream", "structured_output", "update_config"}
     )
-    assert _parameters(BedrockModel.__init__) == [
-        ("self", positional, empty),
-        ("boto_session", keyword, None),
-        ("boto_client_config", keyword, None),
-        ("region_name", keyword, None),
-        ("endpoint_url", keyword, None),
-        # Added in strands 1.65 for bearer-token auth; left unset, requests stay SigV4-signed.
-        ("api_key", keyword, None),
-        ("model_config", inspect.Parameter.VAR_KEYWORD, empty),
-    ]
     # Without this helper the token estimate is characters / 3 and loads nothing; a strands
     # release that adds it would make the estimate fetch tiktoken's encoding over the network.
     assert not hasattr(strands_model_module, "_get_encoding")
     assert estimate_tokens("x" * 30) == 10
+
+
+def _with_parameters(
+    function: Callable[..., object], change: Callable[[list[inspect.Parameter]], None]
+) -> Callable[..., object]:
+    """A stand-in named like ``function`` whose signature is the installed one after ``change``."""
+    parameters = list(inspect.signature(function).parameters.values())
+    change(parameters)
+
+    def stand_in(*_args: object, **_kwargs: object) -> None:
+        return None
+
+    stand_in.__qualname__ = getattr(function, "__qualname__", "stand_in")
+    stand_in.__signature__ = inspect.Signature(parameters)  # type: ignore[attr-defined]
+    return stand_in
+
+
+def _keyword(name: str, default: object = None) -> inspect.Parameter:
+    return inspect.Parameter(name, inspect.Parameter.KEYWORD_ONLY, default=default)
+
+
+def _add_before_kwargs(parameter: inspect.Parameter) -> Callable[[list[inspect.Parameter]], None]:
+    def change(parameters: list[inspect.Parameter]) -> None:
+        parameters.insert(len(parameters) - 1, parameter)
+
+    return change
+
+
+def _drop(name: str) -> Callable[[list[inspect.Parameter]], None]:
+    def change(parameters: list[inspect.Parameter]) -> None:
+        parameters[:] = [p for p in parameters if p.name != name]
+
+    return change
+
+
+def _region_by_position(parameters: list[inspect.Parameter]) -> None:
+    region = next(p for p in parameters if p.name == "region_name")
+    rest = [p for p in parameters if p.name != "region_name"]
+    parameters[:] = [region.replace(kind=inspect.Parameter.POSITIONAL_ONLY), *rest]
+
+
+def _drop_kwargs(parameters: list[inspect.Parameter]) -> None:
+    parameters[:] = [p for p in parameters if p.kind is not inspect.Parameter.VAR_KEYWORD]
+
+
+def test_the_surface_check_ignores_an_added_bedrockmodel_keyword_and_reports_a_dropped_one() -> (
+    None
+):
+    def bedrock_problems(change: Callable[[list[inspect.Parameter]], None]) -> list[str]:
+        return call_problems(_with_parameters(BedrockModel, change), **_BEDROCK_MODEL_CALL)
+
+    # A new optional keyword, as strands 1.65 added api_key, is not a call the adapter makes.
+    assert bedrock_problems(_add_before_kwargs(_keyword("bearer_token"))) == []
+    # Without region_name the region would fall into **model_config and never reach the client.
+    assert bedrock_problems(_drop("region_name")) == [
+        "BedrockModel has no parameter 'region_name', which the adapter passes by keyword"
+    ]
+    assert bedrock_problems(
+        _add_before_kwargs(_keyword("credentials", inspect.Parameter.empty))
+    ) == ["BedrockModel requires 'credentials', which the adapter does not pass"]
+    assert bedrock_problems(_region_by_position) == [
+        "BedrockModel takes 'region_name' as positional-only, not by keyword as the adapter "
+        "passes it"
+    ]
+    assert bedrock_problems(_drop_kwargs) == [
+        "BedrockModel takes neither 'model_id' nor **kwargs, and the adapter passes 'model_id'",
+        "BedrockModel takes neither 'temperature' nor **kwargs, and the adapter passes "
+        "'temperature'",
+    ]
+
+
+def test_the_surface_check_reports_a_detect_failures_call_that_no_longer_binds() -> None:
+    def detect_problems(change: Callable[[list[inspect.Parameter]], None]) -> list[str]:
+        return call_problems(_with_parameters(detect_failures, change), **_DETECT_FAILURES_CALL)
+
+    def session_by_keyword(parameters: list[inspect.Parameter]) -> None:
+        parameters[0] = parameters[0].replace(kind=inspect.Parameter.KEYWORD_ONLY)
+
+    assert detect_problems(lambda parameters: parameters.append(_keyword("max_chunks"))) == []
+    assert detect_problems(session_by_keyword) == [
+        "detect_failures takes nothing at position 1, where the adapter passes 'session'"
+    ]
+    assert detect_problems(_drop("confidence_threshold")) == [
+        "detect_failures has no parameter 'confidence_threshold', which the adapter passes by "
+        "keyword"
+    ]
 
 
 def test_a_changed_category_name_is_reported() -> None:
