@@ -17,8 +17,8 @@ A trace the converter cannot represent faithfully is refused with
 :class:`~calibrated_agent_evaluation.agentcore.SessionConversionError`, before any model call: a
 probed or span-less trace, a span time that is unparseable, naive or reversed, two spans with one
 span id, a tool span id that another span already has, and a span payload (input, output, tool
-arguments or result) that is not JSON, which a trace built in code rather than read from a store
-can hold.
+arguments or result) that is not JSON, NaN and infinities included, which a trace built in code
+rather than read from a store can hold.
 """
 
 from __future__ import annotations
@@ -67,8 +67,15 @@ def canonical_json(value: Any) -> str:
 
     Returns:
         The same text for equal values, whatever order their keys were built in.
+
+    Raises:
+        TypeError: ``value`` holds something JSON has no type for, such as a datetime or a set.
+        ValueError: ``value`` holds NaN or an infinity, which Python's ``json`` would otherwise
+            write as the bare tokens ``NaN`` and ``Infinity``, which are not JSON.
     """
-    return json.dumps(value, sort_keys=True, ensure_ascii=False, separators=(",", ":"))
+    return json.dumps(
+        value, sort_keys=True, ensure_ascii=False, separators=(",", ":"), allow_nan=False
+    )
 
 
 @dataclass(frozen=True)
@@ -335,7 +342,7 @@ def _payload_json(trace_id: str, span_id: str, field: str, value: Any) -> str:
     try:
         return canonical_json(value)
     except (TypeError, ValueError, RecursionError) as exc:
-        # json's messages name the offending type, never the payload's content.
+        # json's messages name the offending type or non-finite number, never the payload's content.
         raise SessionConversionError(
             f"trace {trace_id}: span {span_id!r} cannot be converted: its {field} is not JSON "
             f"({type(exc).__name__}: {exc}); the detector reads each payload as JSON text"

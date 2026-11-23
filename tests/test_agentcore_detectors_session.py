@@ -406,6 +406,28 @@ def test_a_span_payload_that_is_not_json_is_refused_with_the_span_named(
     assert isinstance(refused.__cause__, TypeError)
 
 
+@pytest.mark.parametrize("number", [float("nan"), float("inf"), float("-inf")])
+@pytest.mark.parametrize(
+    ("span", "field"),
+    [
+        (lambda n: {"input": {"score": n}}, "input"),
+        (lambda n: {"output": {"score": n}}, "output"),
+        (lambda n: {"tool_calls": [make_tool_call(args={"limit": n})]}, "tool call 0 arguments"),
+        (lambda n: {"tool_calls": [make_tool_call(result={"total": n})]}, "tool call 0 result"),
+    ],
+    ids=["input", "output", "tool arguments", "tool result"],
+)
+def test_a_nan_or_infinity_payload_is_refused_naming_the_span_and_field(
+    span: Any, field: str, number: float
+) -> None:
+    # Python's json writes these as the bare tokens NaN and Infinity, which are not JSON.
+    refused = _refusal(_span(**span(number)))
+
+    expected = f"trace run-a: span 'run-a/root' cannot be converted: its {field} is not JSON"
+    assert str(refused).startswith(expected)
+    assert isinstance(refused.__cause__, ValueError)
+
+
 def test_a_span_the_detectors_span_types_refuse_is_refused_with_the_span_named() -> None:
     # A trace built in code can skip validation, so a tool name that is not text reaches the
     # detector's span types, which refuse it.
