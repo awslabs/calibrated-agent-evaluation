@@ -174,11 +174,7 @@ def score_handler(args: argparse.Namespace) -> StageOutcome:
         )
     if warning is not None:
         summary.append(f"Warning: {warning.message} {warning.nudge or ''}".rstrip())
-    summary.append(
-        "Next: gate these verdicts with `calibrated-agent-evaluation run --verdicts scorer` (they "
-        "are code verdicts, "
-        "not a judge's, so no calibration is involved)."
-    )
+    summary.append(_next_step(traces, verdicts))
     detail = [
         f"wrote {len(verdicts)} code verdict(s) as rater {rater_id!r} (parameters "
         f"{json.dumps(params, sort_keys=True)}) for mode {mode!r} on {scope}",
@@ -193,6 +189,39 @@ def score_handler(args: argparse.Namespace) -> StageOutcome:
     return StageOutcome(
         stage="score", exit_code=EXIT_OK, summary="\n".join(summary), detail="\n".join(detail)
     )
+
+
+_GATED_FRAME = "production-representative"
+
+
+def _next_step(traces: list[Trace], verdicts: list[Label]) -> str:
+    """The gate hint, offered only when the gate will read some of these verdicts.
+
+    ``run --verdicts scorer`` reads production-representative traces only (a discovery trace was
+    hunted, so it is not a random draw); suggesting it for discovery verdicts sends the user to
+    a refusal.
+    """
+    frames = {t.trace_id: t.frame for t in traces}
+    gated = sum(1 for lb in verdicts if frames.get(lb.trace_id) == _GATED_FRAME)
+    skipped = len(verdicts) - gated
+    if not gated:
+        return (
+            f"Not gated: the {len(verdicts)} scored trace(s) are all in the discovery frame, and "
+            "the gate reads only production-representative traces (a random draw from "
+            "production). To gate code verdicts, score a production-representative sample, "
+            "for example one ingested with `calibrated-agent-evaluation ingest --frame "
+            "production-representative`."
+        )
+    hint = (
+        "Next: gate these verdicts with `calibrated-agent-evaluation run --verdicts scorer` (they "
+        "are code verdicts, not a judge's, so no calibration is involved)."
+    )
+    if skipped:
+        hint += (
+            f" It reads the {gated} production-representative verdict(s) and skips the {skipped} "
+            "discovery-frame one(s)."
+        )
+    return hint
 
 
 def _scorer(name: str, key: str | None, threshold: float | None) -> tuple[Any, dict[str, Any]]:

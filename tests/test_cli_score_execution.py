@@ -555,3 +555,47 @@ def test_agentcore_only_flags_are_refused_for_the_sql_scorer(tmp_path, capsys, f
     assert f"{flag} applies only to --sandbox agentcore" in err
     assert "--scorer sql runs locally" in err
     assert _code_scores(root, "q1") == []
+
+
+def _discovery(trace_id: str, output: dict) -> Trace:
+    return Trace(
+        trace_id=trace_id,
+        frame="discovery",
+        ownership="probed",
+        input={"task": trace_id},
+        output=output,
+        taxonomy_cell={},
+    )
+
+
+_GATE_HINT = "Next: gate these verdicts with `calibrated-agent-evaluation run --verdicts scorer`"
+
+
+def test_score_on_discovery_frame_traces_does_not_suggest_the_gate(tmp_path, capsys):
+    """The run gate reads only production-representative traces, so on discovery-frame traces the
+    verdicts are written but the gate is not offered as the next step; the output says why."""
+    root = tmp_path / "store"
+    _seed(root, _discovery("d1", {"code": _GOOD}), _discovery("d2", {"code": _BAD}))
+    spec = _expected_file(
+        tmp_path / "e.jsonl",
+        [{"trace_id": t, "expected": {"tests": _TESTS}} for t in ("d1", "d2")],
+    )
+    assert _score_code(root, spec) == EXIT_OK
+    out = capsys.readouterr().out
+    assert [lb.outcome for lb in _code_scores(root, "d1")] == ["PASS"]
+    assert _GATE_HINT not in out
+    assert "the 2 scored trace(s) are all in the discovery frame" in out
+    assert "the gate reads only production-representative traces" in out
+
+
+def test_score_on_a_mix_of_frames_suggests_the_gate_and_counts_what_it_skips(tmp_path, capsys):
+    root = tmp_path / "store"
+    _seed(root, _trace("p1", {"code": _GOOD}), _discovery("d1", {"code": _GOOD}))
+    spec = _expected_file(
+        tmp_path / "e.jsonl",
+        [{"trace_id": t, "expected": {"tests": _TESTS}} for t in ("p1", "d1")],
+    )
+    assert _score_code(root, spec) == EXIT_OK
+    out = capsys.readouterr().out
+    assert _GATE_HINT in out
+    assert "reads the 1 production-representative verdict(s) and skips the 1 discovery" in out
