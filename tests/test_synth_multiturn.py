@@ -351,6 +351,33 @@ def test_an_empty_turn_result_is_refused_naming_the_turn() -> None:
     assert (exc_info.value.side, exc_info.value.turn) == ("agent", 2)
 
 
+def test_a_failed_generated_conversation_says_how_its_session_was_stopped() -> None:
+    from calibrated_agent_evaluation.synth.conversation import ConversationHooks
+    from calibrated_agent_evaluation.synth.errors import ConversationError
+
+    ended: list[str] = []
+
+    def end(conversation_id: str) -> str:
+        # What the Runtime executor's end_conversation returns for a session it stopped.
+        ended.append(conversation_id)
+        return "stopped"
+
+    with pytest.raises(ConversationError, match="produced no trace") as exc_info:
+        generate_and_run(
+            _frame([{"feature": "returns"}]),
+            FakeRenderer(),
+            _EmptyOnSecondTurnExecutor(),
+            None,
+            multi_turn=True,
+            turn_task=_turn_task,
+            actor_profile_for=lambda _i: None,
+            simulator_cls=lambda **kw: FakeActorSimulator(n_turns=5),
+            conversation_hooks=ConversationHooks(end=end),
+        )
+    assert len(ended) == 1
+    assert str(exc_info.value).endswith("The conversation's runtime session was stopped.")
+
+
 class _Structured:
     def __init__(self, message: str | None, *, stop: bool, stop_reason: str | None) -> None:
         self.message = message

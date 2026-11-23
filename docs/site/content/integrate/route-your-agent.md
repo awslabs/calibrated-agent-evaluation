@@ -284,7 +284,8 @@ so a labeler or a judge reads the conversation rather than its opening line.
 - `--multi-turn` works with `--executor strands` and `--executor agentcore`. On an AgentCore
   Runtime agent, every turn of a conversation is sent on one runtime session, so the deployed
   agent keeps its own memory of the earlier turns, and the session is stopped once the
-  conversation ends. The Inspect route evaluates one input per sample, so it has no turns.
+  conversation ends. When a conversation fails, its error says whether the session was stopped.
+  The Inspect route evaluates one input per sample, so it has no turns.
 
 ```json
 {

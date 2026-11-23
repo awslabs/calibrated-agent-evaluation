@@ -287,6 +287,33 @@ def test_a_failing_end_hook_does_not_hide_the_conversations_own_failure(
     assert "StopRuntimeSession timed out" in caplog.text
 
 
+@pytest.mark.parametrize(
+    ("stop", "said"),
+    [
+        ("stopped", "The conversation's runtime session was stopped."),
+        ("already_gone", "The conversation's runtime session had already ended"),
+        ("failed", "Stopping the conversation's runtime session failed, so it may stay billed"),
+    ],
+)
+def test_a_failed_conversations_error_says_how_its_runtime_session_was_stopped(
+    stop: str, said: str
+) -> None:
+    with pytest.raises(ConversationError, match="InvokeAgentRuntime returned 500") as failed:
+        _run(ScriptedUser([]), SpanAgent(fail_on=2), on_end=lambda: stop)
+    message = str(failed.value)
+    assert message.startswith("agent run failed on turn 2 of conversation 'ORD-1001-sim'")
+    assert said in message
+    assert (failed.value.side, failed.value.turn) == ("agent", 2)
+
+
+def test_a_failed_conversation_with_no_session_to_stop_adds_nothing_to_its_error() -> None:
+    # The Runtime executor's hook returns None when no session was open, as in a replay.
+    with pytest.raises(ConversationError) as failed:
+        _run(ScriptedUser([]), SpanAgent(fail_on=2), on_end=lambda: None)
+    assert "runtime session" not in str(failed.value)
+    assert getattr(failed.value, "__notes__", []) == []
+
+
 def test_a_failing_end_hook_after_a_finished_conversation_keeps_the_conversation() -> None:
     ended: list[str] = []
 

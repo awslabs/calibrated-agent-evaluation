@@ -62,6 +62,17 @@ Simulator = Literal["strands", "agentcore"]
 _USER = "user"
 _AGENT = "assistant"
 
+# How a runtime session's stop ended, as the Runtime executor's ``end_conversation`` returns it,
+# and the sentence a failed conversation's error ends with. Any other return adds nothing.
+_SESSION_ENDS: Mapping[str, str] = {
+    "stopped": "The conversation's runtime session was stopped.",
+    "already_gone": "The conversation's runtime session had already ended, so none was stopped.",
+    "failed": (
+        "Stopping the conversation's runtime session failed, so it may stay billed until its idle "
+        "timeout; the stop is tried once more when the run closes."
+    ),
+}
+
 _log = logging.getLogger(__name__)
 
 
@@ -123,9 +134,12 @@ def drive_conversation(
         opening: The first customer message.
         max_turns: The most agent turns, at least 1.
         on_end: Called once when the conversation ends, fails or is interrupted. When the
-            conversation failed, an error from the hook is logged and added to the failure's
-            notes, and the failure is raised; after a finished conversation the hook's error
-            is raised.
+            conversation failed, the failure is raised: an error from the hook is logged and
+            added to the failure's notes, and a hook that returns how a runtime session's stop
+            ended (``"stopped"``, ``"already_gone"`` or ``"failed"``, as the Runtime executor's
+            ``end_conversation`` does) has the failure's message say so. After a finished
+            conversation, an error from the hook is logged as a warning and the conversation is
+            kept.
 
     Returns:
         The history (both sides, in order) and the stop reason. A user who stops with a last
@@ -179,12 +193,14 @@ def _end_after_failure(
     """Run the end hook while ``primary`` propagates, without letting the hook's error replace it.
 
     The conversation's own failure is what the user must see; a hook that also fails (a session
-    stop that cannot reach AWS) is logged and attached to it as a note.
+    stop that cannot reach AWS) is logged and attached to it as a note. A hook that returns how
+    the conversation's runtime session was stopped has the failure's message end with it, so the
+    user knows whether the session was left open.
     """
     if on_end is None:
         return
     try:
-        on_end()
+        ended = on_end()
     except Exception as hook_exc:  # noqa: BLE001 - reported on the primary error, which is re-raised
         note = (
             f"ending conversation {conversation_id!r} after the failure also failed: "
@@ -192,6 +208,22 @@ def _end_after_failure(
         )
         _log.warning("%s", note)
         primary.add_note(note)
+        return
+    sentence = _SESSION_ENDS.get(ended) if isinstance(ended, str) else None
+    if sentence is not None:
+        _end_message_with(primary, sentence)
+
+
+def _end_message_with(primary: BaseException, sentence: str) -> None:
+    """End a conversation failure's message with ``sentence``; any other error gets it as a note.
+
+    The message is what the CLI prints, so what happened to the session is said there.
+    """
+    if isinstance(primary, ConversationError) and len(primary.args) == 1:
+        message = str(primary.args[0]).rstrip().rstrip(".")
+        primary.args = (f"{message}. {sentence}",)
+        return
+    primary.add_note(sentence)
 
 
 def _end_after_success(on_end: Callable[[], object] | None, conversation_id: str) -> None:
@@ -233,7 +265,8 @@ def run_simulated_conversation(
         conversation_id: Names the conversation.
         opening: The first customer message.
         max_turns: The most agent turns, at least 1.
-        on_end: Called once when the conversation ends, fails or is interrupted.
+        on_end: Called once when the conversation ends, fails or is interrupted, as for
+            :func:`drive_conversation`.
 
     Returns:
         The finished run.

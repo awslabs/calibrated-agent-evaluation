@@ -72,14 +72,21 @@ def _no_ambient_aws(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
 class _Runtime:
     """Stands in for ``AwsClients.from_profile``: answers ``turns`` per conversation, each with a
     span read (through Omni with ``omni``), and stops each conversation's session once.
-    ``fail_on`` fails that invocation."""
+    ``fail_on`` fails that invocation; with ``stop_error``, the stop of the conversation that
+    failed is answered with that error code, and so is the one more try the run makes on close."""
 
     def __init__(
-        self, conversations: list[int], *, fail_on: int | None = None, omni: bool = False
+        self,
+        conversations: list[int],
+        *,
+        fail_on: int | None = None,
+        omni: bool = False,
+        stop_error: str | None = None,
     ) -> None:
         self.conversations = conversations
         self.fail_on = fail_on
         self.omni = omni
+        self.stop_error = stop_error
         self.built: list[StubbedAwsClients] = []
         self.readers: list[FakeAgentCoreSpanReader] = []
 
@@ -109,10 +116,20 @@ class _Runtime:
                     },
                 )
                 add_reader_response(clients, omni=self.omni)
-            clients.stub("bedrock-agentcore").add_response(
-                "stop_runtime_session", {"statusCode": 200}, stop_params()
-            )
-            if self.fail_on is not None and sent >= self.fail_on:
+            failed = self.fail_on is not None and sent >= self.fail_on
+            stops = clients.stub("bedrock-agentcore")
+            if failed and self.stop_error is not None:
+                for _ in range(2):
+                    stops.add_client_error(
+                        "stop_runtime_session",
+                        service_error_code=self.stop_error,
+                        http_status_code=404
+                        if self.stop_error.startswith("ResourceNotFound")
+                        else 400,
+                    )
+            else:
+                stops.add_response("stop_runtime_session", {"statusCode": 200}, stop_params())
+            if failed:
                 break
         self.built.append(clients)
         return clients
@@ -349,6 +366,39 @@ def test_a_failed_conversation_stores_none_of_the_run(
     # Both sessions were stopped, the failed one included.
     [clients] = runtime.built
     assert len(clients.calls_to("StopRuntimeSession")) == 2
+
+
+@pytest.mark.parametrize(
+    ("stop_error", "said", "stops"),
+    [
+        (None, "The conversation's runtime session was stopped.", 2),
+        ("ResourceNotFoundException", "The conversation's runtime session had already ended", 2),
+        # A stop that failed is tried once more when the run closes.
+        ("ValidationException", "Stopping the conversation's runtime session failed", 3),
+    ],
+    ids=["stopped", "already-gone", "stop-failed"],
+)
+def test_a_failed_runtime_conversation_says_whether_its_session_was_stopped(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    stop_error: str | None,
+    said: str,
+    stops: int,
+) -> None:
+    runtime = _runtime(monkeypatch, _Runtime([2, 2], fail_on=3, stop_error=stop_error))
+    _actor(monkeypatch, follow_ups=1)
+    root = tmp_path / "store"
+
+    rc = _run(root, _SLICE, *_AGENTCORE, "--yes")
+
+    err = capsys.readouterr().err
+    assert rc == EXIT_DOMAIN_ERROR
+    assert "turn 1 of conversation 'ORD-1002-sim'" in err
+    assert said in err
+    assert _stored(root) == []
+    [clients] = runtime.built
+    assert len(clients.calls_to("StopRuntimeSession")) == stops
 
 
 # --- judging the conversations ------------------------------------------------------------------
