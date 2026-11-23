@@ -599,3 +599,25 @@ def test_score_on_a_mix_of_frames_suggests_the_gate_and_counts_what_it_skips(tmp
     out = capsys.readouterr().out
     assert _GATE_HINT in out
     assert "reads the 1 production-representative verdict(s) and skips the 1 discovery" in out
+
+
+@pytest.mark.parametrize("scorer", ["code", "sql"])
+def test_the_error_analysis_warning_does_not_call_a_code_scorer_a_judge(tmp_path, capsys, scorer):
+    """With no human labels in the store, score warns that error analysis comes first, naming the
+    scorer that ran by its rater id; no judge ran, so the warning does not say one did."""
+    root = tmp_path / "store"
+    if scorer == "code":
+        _seed(root, _trace("t1", {"code": _GOOD}))
+        expected = {"tests": _TESTS}
+    else:
+        _seed(root, _trace("t1", {"sql": _GOLD}))
+        expected = {"sql": _GOLD, "schema_sql": _SCHEMA, "seed_sql": _SEED}
+    spec = _expected_file(tmp_path / "e.jsonl", [{"trace_id": "t1", "expected": expected}])
+    argv = ["--root", str(root), "score", "--scorer", scorer, "--mode", "m", "--expected", spec]
+    assert main(argv) == EXIT_OK
+    (label,) = _code_scores(root, "t1")
+    warning = next(
+        line for line in capsys.readouterr().out.splitlines() if line.startswith("Warning:")
+    )
+    assert f"scoring with {label.rater_id!r} before any human labels exist" in warning
+    assert "judge" not in warning
