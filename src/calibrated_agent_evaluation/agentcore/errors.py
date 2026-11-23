@@ -120,7 +120,17 @@ class BilledCallBudgetExceeded(AgentCoreError):
 
 
 class AwsCredentialsMissing(AgentCoreError):
-    """No AWS credentials could be resolved for the requested profile."""
+    """No usable AWS credentials: the profile named doesn't exist, none were found, or they expired.
+
+    ``reason`` says what went wrong and ``next_step`` how to fix it; the message is both, joined
+    by ``"; "``. Build one through :mod:`calibrated_agent_evaluation.agentcore.aws_messages`, so
+    every command words it the same way.
+    """
+
+    def __init__(self, reason: str, *, next_step: str | None = None) -> None:
+        super().__init__(f"{reason}; {next_step}" if next_step else reason)
+        self.reason = reason
+        self.next_step = next_step
 
 
 class WrongAwsIdentity(AgentCoreError):

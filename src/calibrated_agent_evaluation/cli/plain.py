@@ -445,6 +445,16 @@ def _said(next_step: str) -> ErrorExplainer:
     return explain
 
 
+def _aws_credentials(exc: BaseException) -> PlainError:
+    """The error's own reason, which names the profile or the call, and its own next step."""
+    reason = str(getattr(exc, "reason", None) or exc)
+    next_step = getattr(exc, "next_step", None)
+    headline = reason[:1].upper() + reason[1:]
+    if not headline.endswith("."):
+        headline += "."
+    return PlainError(headline, f"{next_step}." if next_step else None)
+
+
 def _dataset_input(exc: BaseException) -> PlainError:
     if "version" in str(exc):
         step = (
@@ -460,10 +470,7 @@ def default_error_explainers() -> dict[str, ErrorExplainer]:
     """Plain phrasings for the refusals an engineer is most likely to hit."""
     return {
         "MissingExtraError": _missing_extra,
-        "AwsCredentialsMissing": _const(
-            "No AWS credentials were found for this command.",
-            "set AWS_PROFILE to a profile that can reach the account, or pass --profile.",
-        ),
+        "AwsCredentialsMissing": _aws_credentials,
         "DatasetInputError": _dataset_input,
         "DatasetVersionNotFound": _said(
             "list the dataset's versions (`aws bedrock-agentcore-control list-dataset-versions "

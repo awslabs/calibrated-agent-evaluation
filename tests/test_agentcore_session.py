@@ -13,6 +13,7 @@ pytest.importorskip("boto3")
 
 import boto3
 from botocore.config import Config
+from botocore.exceptions import NoCredentialsError
 from botocore.stub import Stubber
 
 from calibrated_agent_evaluation.agentcore import (
@@ -99,11 +100,61 @@ def test_an_invalid_region_name_is_a_typed_error() -> None:
         AwsClients(_session(region="us west 2")).client("xray")
 
 
-def test_a_missing_profile_is_a_typed_error() -> None:
-    with pytest.raises(AgentCoreError, match="calibrated-agent-evaluation-no-such-profile"):
+@pytest.fixture
+def no_aws_config(monkeypatch: pytest.MonkeyPatch, tmp_path: Any) -> None:
+    for var in ("AWS_PROFILE", "AWS_DEFAULT_PROFILE"):
+        monkeypatch.delenv(var, raising=False)
+    monkeypatch.setenv("AWS_CONFIG_FILE", str(tmp_path / "config"))
+    monkeypatch.setenv("AWS_SHARED_CREDENTIALS_FILE", str(tmp_path / "credentials"))
+
+
+def test_a_missing_profile_is_a_typed_error(no_aws_config: None) -> None:
+    with pytest.raises(AwsCredentialsMissing) as refused:
         AwsClients.from_profile(
             region="us-west-2", profile="calibrated-agent-evaluation-no-such-profile"
         )
+
+    message = str(refused.value)
+    assert "'calibrated-agent-evaluation-no-such-profile' given with --profile" in message
+    assert "doesn't exist in your AWS config" in message
+    assert "no AWS credentials" not in message
+
+
+@pytest.mark.parametrize("variable", ["AWS_PROFILE", "AWS_DEFAULT_PROFILE"])
+def test_a_missing_profile_from_the_environment_names_it_and_its_variable(
+    no_aws_config: None, monkeypatch: pytest.MonkeyPatch, variable: str
+) -> None:
+    monkeypatch.setenv(variable, "calibrated-agent-evaluation-no-such-profile")
+
+    with pytest.raises(AwsCredentialsMissing) as refused:
+        AwsClients.from_profile(region="us-west-2")
+
+    message = str(refused.value)
+    assert f"'calibrated-agent-evaluation-no-such-profile' named by {variable}" in message
+    assert "doesn't exist in your AWS config" in message
+    assert "None" not in message
+    assert refused.value.next_step is not None
+    assert f"set {variable} to a profile that exists" in refused.value.next_step
+
+
+def test_no_credentials_at_all_says_none_were_found_and_how_to_give_them(
+    no_aws_config: None,
+) -> None:
+    clients = AwsClients(boto3.Session(region_name="us-west-2"))
+
+    def no_credentials(**_kwargs: Any) -> None:
+        raise NoCredentialsError()
+
+    clients.client("sts").meta.events.register_first("before-call.*.*", no_credentials)
+
+    with pytest.raises(AwsCredentialsMissing) as refused:
+        clients.caller_identity()
+
+    assert "no AWS credentials were found" in str(refused.value)
+    assert refused.value.next_step is not None
+    assert "AWS_PROFILE" in refused.value.next_step
+    assert "--profile" in refused.value.next_step
+    assert isinstance(refused.value.__cause__, NoCredentialsError)
 
 
 def test_clients_get_explicit_timeouts_and_standard_retries() -> None:

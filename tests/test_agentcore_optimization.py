@@ -16,11 +16,15 @@ import pytest
 
 pytest.importorskip("boto3")
 
-from botocore.exceptions import EndpointConnectionError
+from botocore.exceptions import EndpointConnectionError, NoCredentialsError
 from botocore.stub import Stubber
 
 from calibrated_agent_evaluation.agentcore.audit_types import dump_abtest_claims
-from calibrated_agent_evaluation.agentcore.errors import AgentCoreError, ReadOnlyViolation
+from calibrated_agent_evaluation.agentcore.errors import (
+    AgentCoreError,
+    AwsCredentialsMissing,
+    ReadOnlyViolation,
+)
 from calibrated_agent_evaluation.agentcore.optimization import (
     AUDIT_READ_OPERATIONS,
     INGEST_READ_OPERATIONS,
@@ -271,6 +275,28 @@ def test_a_connection_failure_is_a_typed_error(
 
     assert "GetABTest" in str(refused.value)
     assert isinstance(refused.value.__cause__, EndpointConnectionError)
+
+
+def test_an_audit_read_with_no_credentials_says_none_were_found_and_how_to_give_them(
+    clients: AwsClients, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def fail(**_kwargs: Any) -> Any:
+        raise NoCredentialsError()
+
+    monkeypatch.setattr(clients.client("bedrock-agentcore"), "get_ab_test", fail)
+
+    with pytest.raises(AgentCoreError) as refused:
+        read_ab_test(clients, "fixture-abtest-stopped")
+
+    message = str(refused.value)
+    assert "GetABTest" in message
+    assert "fixture-abtest-stopped" in message
+    assert "no AWS credentials were found" in message
+    assert "AWS_PROFILE" in message
+    assert "--profile" in message
+    assert "NoCredentialsError" not in message
+    assert isinstance(refused.value, AwsCredentialsMissing)
+    assert isinstance(refused.value.__cause__, NoCredentialsError)
 
 
 def test_no_prompt_text_reaches_a_stored_record(clients: AwsClients, tmp_path: Path) -> None:

@@ -142,13 +142,28 @@ def _shaped(operation: str) -> Callable[[Callable[_P, _R]], Callable[_P, _R]]:
 
 
 def _call(operation: str, resource: str, call: Any, **params: Any) -> dict[str, Any]:
-    from botocore.exceptions import BotoCoreError, ClientError
+    from botocore.exceptions import (
+        BotoCoreError,
+        ClientError,
+        NoCredentialsError,
+        SSOError,
+        TokenRetrievalError,
+    )
+
+    from calibrated_agent_evaluation.agentcore.aws_messages import (
+        expired_credentials,
+        no_credentials,
+    )
 
     try:
         response = call(**params)
     except ClientError as exc:
         code = exc.response.get("Error", {}).get("Code") or type(exc).__name__
         raise AgentCoreError(f"{operation} failed for {resource!r}: {code}") from exc
+    except NoCredentialsError as exc:
+        raise no_credentials(operation, resource) from exc
+    except (SSOError, TokenRetrievalError) as exc:
+        raise expired_credentials(exc, operation, resource) from exc
     except BotoCoreError as exc:
         raise AgentCoreError(f"{operation} failed for {resource!r}: {type(exc).__name__}") from exc
     return dict(response)
