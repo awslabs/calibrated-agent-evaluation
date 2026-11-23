@@ -75,9 +75,16 @@ def pass_at_k(
     bootstrap percentile bound over a nested resample (tasks, then samples within task).
 
     Raises:
-        ScorerError: there are no tasks, a task is empty, or ``k`` is outside ``1..n`` for any task
-            (``k`` samples cannot be drawn from fewer than ``k``).
+        ScorerError: there are no tasks, a task is empty, ``k`` is outside ``1..n`` for any task
+            (``k`` samples cannot be drawn from fewer than ``k``), or ``resamples`` is below 1 (the
+            interval needs at least one bootstrap replicate).
     """
+    if resamples < 1:
+        raise ScorerError(
+            f"pass_at_k: resamples={resamples} must be at least 1; the interval is a bootstrap "
+            "over that many replicates (the default is "
+            f"{_DEFAULT_RESAMPLES})"
+        )
     if not samples:
         raise ScorerError("pass_at_k: need at least one task")
     tasks: list[list[bool]] = []
