@@ -717,10 +717,16 @@ class RawTraceLog:
         self._stripped: dict[str, dict[str, Any]] = {}
 
     def read_traces(self) -> Iterator[RawTrace]:
-        """Yield the wrapped reader's traces unchanged, keeping what the arm read needs."""
+        """Yield the wrapped reader's traces unchanged, keeping what the arm read needs.
+
+        A window read soon after it ends is read more than once, so each read starts afresh and
+        what is kept is the last read's.
+        """
         from calibrated_agent_evaluation.agentcore.adot import adot_to_otlp
         from calibrated_agent_evaluation.agentcore.errors import AgentCoreContentMissing
 
+        self.kept = []
+        self._stripped = {}
         for raw in self._reader.read_traces():
             kept = self._keep(raw)
             try:

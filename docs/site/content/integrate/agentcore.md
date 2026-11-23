@@ -91,6 +91,17 @@ before `--since` and ran into the window belongs to the earlier window: it is na
 `[left out]` line and not stored, since this window would hold it without its first tool calls.
 Ingest a window that starts before it to store it whole.
 
+The ingest reads the window once its telemetry has settled:
+`CALIBRATED_AGENT_EVALUATION_AGENTCORE_SETTLE_SECONDS` after `--until`, 300 by default. It waits
+for a window that ended less than that long ago, and refuses at once a window that cannot settle
+within the wait, such as one that ends in the future. If your account's telemetry lands sooner,
+lower the setting. A read less than 300 seconds after the window ended can find traces still
+arriving, or none yet, so the ingest reads the window again every 10 seconds until two reads in a
+row agree and every trace has its agent span and its content. If that has not happened 5 minutes
+after the first read, the ingest stops and names the trace it was waiting for, or says no trace
+had arrived; run it again once the window ended more than 300 seconds ago, when one read is
+final. With `--omni`, each read is two billed queries.
+
 ### Check an account is ready
 
 Install the extra and run the check:

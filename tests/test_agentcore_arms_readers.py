@@ -37,6 +37,7 @@ from calibrated_agent_evaluation.agentcore.session import AwsClients
 from calibrated_agent_evaluation.agentcore.sources import (
     AgentCoreSourceConfig,
     AgentCoreTraceSource,
+    RawTrace,
     TimeWindow,
 )
 
@@ -218,6 +219,29 @@ def test_a_half_stamped_collision_counts_both_turns_whichever_was_delivered(
     assert shared[0].shared_id == "rekey-collision"
     assert shared[0].spans_half_stamped == 1
     assert shared[0].spans_total == sum(len(span_records([s])) for s in (hc1, hc2))
+
+
+def test_a_window_read_again_keeps_each_trace_once() -> None:
+    # A window read soon after it ends is read more than once; the log keeps the last read only.
+    captured = captured_run()
+
+    class _Same:
+        def read_traces(self) -> Any:
+            yield RawTrace(
+                trace_id=captured["trace_id"],
+                span_records=captured["span_records"],
+                log_records=captured["log_records"],
+                session_ids=tuple(captured["session_ids"]),
+            )
+
+        def read_scores(self) -> Any:
+            return iter(())
+
+    log = RawTraceLog(_Same())
+    for _ in range(3):
+        list(log.read_traces())
+
+    assert [k.trace_id for k in log.kept] == [captured["trace_id"]]
 
 
 def test_a_real_trace_without_a_gateway_carries_no_arm(clients: AwsClients) -> None:

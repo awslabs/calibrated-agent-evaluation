@@ -224,6 +224,7 @@ uses only as the name of an auth token (`CALIBRATED_AGENT_EVALUATION_TOKEN`, `CA
 | `CALIBRATED_AGENT_EVALUATION_READ_WAIT_SECONDS` | CLI | How long a command waits for earlier Langfuse writes to become readable (default 30). |
 | `CALIBRATED_AGENT_EVALUATION_CASSETTE_MODE` | package, corpus | `replay`, `record` or `auto` for model-call cassettes. |
 | `CALIBRATED_AGENT_EVALUATION_AGENTCORE_MAX_BILLED_CALLS` | package | Cap on billed AgentCore calls in one process. |
+| `CALIBRATED_AGENT_EVALUATION_AGENTCORE_SETTLE_SECONDS` | package | Seconds after a window's end before an AgentCore window read (default 300); a read sooner than 300 seconds after the end is read again until it settles. |
 | `CALIBRATED_AGENT_EVALUATION_BEDROCK_MODEL_ID` | corpus, flagship script, live tests | Bare Bedrock model id for live runs (default `global.anthropic.claude-sonnet-4-6`). Inspect callers add the `bedrock/` prefix themselves; an id that already has it is refused, and the retired `CALIBRATED_AGENT_EVALUATION_BEDROCK_MODEL` is refused rather than ignored. |
 | `CALIBRATED_AGENT_EVALUATION_JUDGE_LIVE` | live tests | `1` runs the live judge test. |
 | `CALIBRATED_AGENT_EVALUATION_DETECTOR_LIVE` | live tests | `1` runs the live failure-detector test, one billed Bedrock call through `AWS_PROFILE` (`tests/integration/test_detectors_live.py`). |

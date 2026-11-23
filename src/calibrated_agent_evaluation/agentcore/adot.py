@@ -225,6 +225,15 @@ def _has_payload(value: Any) -> bool:
     return decoded not in (None, [], {})
 
 
+def agent_spans_missing(span_records: list[dict[str, Any]]) -> bool:
+    """Whether a run's spans hold no agent (``invoke_agent``) span to root its tree.
+
+    The runtime's HTTP span, and the model and tool spans that end first, can land before the
+    agent span, and a run cut off before its last spans were exported never gets one.
+    """
+    return not any(_op(span) == "invoke_agent" for span in span_records)
+
+
 def _op(span: dict[str, Any]) -> str | None:
     return otlp_json.attributes(span).get(ATTR_OP)
 

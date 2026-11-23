@@ -7,23 +7,35 @@ AgentCore telemetry is written asynchronously: a trace that finished moments ago
 readable, so a window whose end is too recent returns a partial trace. This mirrors the pattern in
 ``calibrated_agent_evaluation.cli.consistency``: wait a bounded interval for the window to settle,
 and refuse when it cannot settle in time rather than return a mid-write trace.
+
+A fixed lag cannot tell a complete window from an incomplete one, so a read that comes sooner than
+:data:`DEFAULT_LAG_SECONDS` after the window ended (the lag was lowered) is not trusted on its own:
+:meth:`SettlePolicy.read_until_settled` reads it again until two reads agree and every trace is
+whole, and refuses at a deadline.
 """
 
 from __future__ import annotations
 
 import os
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Hashable
 from datetime import UTC, datetime, timedelta
+from typing import TypeVar
 
 from calibrated_agent_evaluation.agentcore.errors import AgentCoreSettlingLag
 from calibrated_agent_evaluation.agentcore.sources import TimeWindow
 
 SETTLE_ENV_VAR = "CALIBRATED_AGENT_EVALUATION_AGENTCORE_SETTLE_SECONDS"
 # On a live account a trace became fully readable within about five minutes; that is the default
-# lag.
+# lag, and the age at which one read of a window is taken as final.
 DEFAULT_LAG_SECONDS = 300.0
 _POLL_SECONDS = 5.0
+# A read sooner than that is read again every ten seconds for up to five minutes, as the per-run
+# span reader polls (span_reader.py).
+_REREAD_SECONDS = 300.0
+_REREAD_POLL_SECONDS = 10.0
+
+_Read = TypeVar("_Read")
 
 
 def _parse_end(window: TimeWindow) -> datetime:
@@ -38,13 +50,22 @@ class SettlePolicy:
         lag_seconds: float = DEFAULT_LAG_SECONDS,
         *,
         max_wait_seconds: float | None = None,
+        reread_seconds: float = _REREAD_SECONDS,
+        reread_poll_seconds: float = _REREAD_POLL_SECONDS,
         now: Callable[[], datetime] | None = None,
         sleep: Callable[[float], None] | None = None,
     ) -> None:
+        if reread_poll_seconds <= 0 or reread_seconds < reread_poll_seconds:
+            raise AgentCoreSettlingLag(
+                f"reread_poll_seconds must be > 0 and reread_seconds at least that long (got "
+                f"{reread_poll_seconds:g}s and {reread_seconds:g}s): two reads in a row must fit"
+            )
         self.lag_seconds = lag_seconds
         # Without an explicit bound, wait at most one full lag — long enough for a window that just
         # entered the lag to clear it, bounded so a far-future window cannot block forever.
         self.max_wait_seconds = lag_seconds if max_wait_seconds is None else max_wait_seconds
+        self.reread_seconds = reread_seconds
+        self.reread_poll_seconds = reread_poll_seconds
         self._now = now or (lambda: datetime.now(tz=UTC))
         self._sleep = sleep or time.sleep
 
@@ -108,7 +129,61 @@ class SettlePolicy:
         """What to do about a window that has not settled, naming the setting and its risk."""
         return (
             f"Retry once it has settled, or, if this account's telemetry lands sooner, lower "
-            f"{SETTLE_ENV_VAR} (now {SETTLE_ENV_VAR}={self.lag_seconds:g}); a value shorter than "
-            "the account's real lag reads a window before all its spans and content records have "
-            "landed, which can return a partial trace"
+            f"{SETTLE_ENV_VAR} (now {SETTLE_ENV_VAR}={self.lag_seconds:g}). A value shorter than "
+            "the account's real lag reads the window before all its spans and content records "
+            "have landed, which can return a partial trace, so a read sooner than "
+            f"{DEFAULT_LAG_SECONDS:g}s after the window ends is read again until it settles, and "
+            "refused if it does not"
         )
+
+    def final_at(self, window: TimeWindow) -> datetime:
+        """When one read of the window is taken as final: its end plus the default lag."""
+        return _parse_end(window) + timedelta(seconds=max(self.lag_seconds, DEFAULT_LAG_SECONDS))
+
+    def is_young(self, window: TimeWindow, *, now: datetime | None = None) -> bool:
+        """Whether a read now comes before :meth:`final_at`, so it must settle on its own."""
+        return (now or self._now()) < self.final_at(window)
+
+    def read_until_settled(
+        self,
+        window: TimeWindow,
+        read: Callable[[], _Read],
+        check: Callable[[_Read], tuple[Hashable, str | None]],
+    ) -> _Read:
+        """Read the window; read it again until it settles when the first read is young.
+
+        ``check`` gives a read's signature (what two reads must agree on) and why it is not yet
+        whole, or ``None`` when it is. A read of a window past :meth:`final_at` is returned as it
+        is. A young read is returned once a whole read has the same signature as the read before
+        it; until then the window is read again every ``reread_poll_seconds``. If it has not
+        settled ``reread_seconds`` after the first read, :class:`AgentCoreSettlingLag` is raised
+        with the last read's reason, so a read too early to trust never passes as a smaller or an
+        empty window.
+        """
+        first_read_at = self._now()
+        result = read()
+        if not self.is_young(window, now=first_read_at):
+            return result
+        deadline = first_read_at + timedelta(seconds=self.reread_seconds)
+        previous: Hashable | None = None
+        reads = 0
+        while True:
+            reads += 1
+            signature, pending = check(result)
+            if pending is None and reads > 1 and signature == previous:
+                return result
+            if self._now() >= deadline:
+                reason = pending or "the window's traces were still changing between reads"
+                age = (first_read_at - _parse_end(window)).total_seconds()
+                raise AgentCoreSettlingLag(
+                    f"the window {window.start}..{window.end} was first read {age:g}s after it "
+                    f"ended, sooner than the {DEFAULT_LAG_SECONDS:g}s after which one read of it "
+                    f"is taken as final, so it was read again every {self.reread_poll_seconds:g}s "
+                    f"until two reads agreed and every trace was whole. It had not settled "
+                    f"{self.reread_seconds:g}s later ({reads} reads): {reason}. Refused rather "
+                    f"than returned; re-run after {self.final_at(window).isoformat()}, when one "
+                    "read of the window is final"
+                )
+            previous = signature
+            self._sleep(self.reread_poll_seconds)
+            result = read()

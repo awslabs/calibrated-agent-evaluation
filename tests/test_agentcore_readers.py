@@ -336,3 +336,73 @@ def test_both_readers_bound_until_the_same_way(kind: str) -> None:
 
     assert sorted(t.trace_id for t in traces) == ["a" * 32, "b" * 32]
     assert reader.started_before_window == []
+
+
+# --- a window read soon after it ends, through either reader ----------------------------------
+
+
+class _Clock:
+    def __init__(self, start: datetime) -> None:
+        self.t = start
+
+    def now(self) -> datetime:
+        return self.t
+
+    def sleep(self, seconds: float) -> None:
+        self.t += timedelta(seconds=seconds)
+
+
+def _stub_reads(kind: str, clients: AwsClients, reads: list[tuple[list[Any], list[Any]]]) -> Any:
+    """Queue each read's span and content responses on ``kind``'s client, in order."""
+    if kind == "omni":
+        stub = Stubber(clients.client("cloudwatchomni"))
+        for spans, logs in reads:
+            for rows in (_omni_rows(spans), _content_rows(logs)):
+                _stub_query(stub, rows)
+        return stub
+    stub = Stubber(clients.client("logs"))
+    for spans, logs in reads:
+        stub.add_response("start_query", {"queryId": "q"})
+        stub.add_response("get_query_results", _insights_results(spans))
+        if spans:  # an empty span read sends no content query
+            stub.add_response("start_query", {"queryId": "q"})
+            stub.add_response("get_query_results", _insights_results(logs))
+    return stub
+
+
+@pytest.mark.parametrize("kind", ["omni", "logs-insights"])
+def test_a_young_window_whose_first_read_is_empty_is_read_again(kind: str, tmp_path: Any) -> None:
+    from calibrated_agent_evaluation.agentcore.ingest import ingest_agentcore
+    from calibrated_agent_evaluation.agentcore.settle import SettlePolicy
+    from calibrated_agent_evaluation.backends.local import LocalBackend
+
+    run = captured_run()
+    spans, logs = run["span_records"], run["log_records"]
+    started = min(int(s["startTimeUnixNano"]) for s in spans) // 10**9
+    ended = max(int(s["endTimeUnixNano"]) for s in spans) // 10**9 + 1
+    window = TimeWindow(
+        start=datetime.fromtimestamp(started - 10, tz=UTC).isoformat(),
+        end=datetime.fromtimestamp(ended + 10, tz=UTC).isoformat(),
+    )
+    config = AgentCoreSourceConfig(
+        runtime=spans[0]["resource"]["attributes"]["service.name"],
+        window=window,
+        omni=kind == "omni",
+    )
+    # The settle lag is lowered to 30 s, and the window ended 30 s ago: its first read is empty.
+    clock = _Clock(datetime.fromisoformat(window.end) + timedelta(seconds=30))
+    settle = SettlePolicy(lag_seconds=30, now=clock.now, sleep=clock.sleep)
+    clients = _clients()
+    stub = _stub_reads(kind, clients, [([], []), (spans, logs), (spans, logs)])
+    reader = OmniReader(clients, config) if kind == "omni" else LogsInsightsReader(clients, config)
+    backend = LocalBackend(":memory:")
+
+    with stub:
+        report = ingest_agentcore(
+            AgentCoreTraceSource(reader, config, settle=settle), backend=backend
+        )
+
+    stub.assert_no_pending_responses()
+    assert report.ingested == 1
+    assert report.exit_code == 0
+    assert backend.get_trace(run["trace_id"]).spans

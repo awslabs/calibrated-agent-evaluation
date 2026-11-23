@@ -40,7 +40,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from calibrated_agent_evaluation._errors import CalibratedAgentEvaluationDataError
-from calibrated_agent_evaluation.agentcore.adot import adot_to_otlp
+from calibrated_agent_evaluation.agentcore.adot import adot_to_otlp, agent_spans_missing
 from calibrated_agent_evaluation.agentcore.errors import (
     AgentCoreContentMissing,
     AgentCoreError,
@@ -345,10 +345,7 @@ class AgentCoreSpanReader:
         self, spans: list[dict[str, Any]], content: list[dict[str, Any]], trace_id: str, w3c: str
     ) -> list[Span]:
         """Join, normalize and check one stable read; raise when it is not yet a whole tree."""
-        if not any(
-            _mapping(span.get("attributes")).get("gen_ai.operation.name") == "invoke_agent"
-            for span in spans
-        ):
+        if agent_spans_missing(spans):
             # Only the runtime's HTTP span, or model and tool spans, so far: no agent roots a tree.
             raise _NoAgentTree(
                 f"run {trace_id!r} (w3c {w3c!r}) has no agent span yet ({len(spans)} span(s) "

@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 from collections.abc import Iterator
+from datetime import datetime, timedelta
 from typing import Any
 
 import pytest
@@ -174,6 +175,142 @@ def test_a_trace_missing_its_content_is_refused_not_emptied() -> None:
     (pulled,) = list(_source(_FakeReader([no_content])).pull())
     assert pulled.otlp is None
     assert pulled.error is not None
+
+
+# --- a window read soon after it ends ---------------------------------------------------------
+# With the settle lag lowered, the first read comes before the window's telemetry has all landed,
+# so one read cannot tell an empty window from one whose traces are still arriving.
+
+_ENDED = datetime.fromisoformat(_PAST.end)
+
+
+class _Clock:
+    """A fake wall clock whose ``sleep`` advances time, so a re-read loop makes progress."""
+
+    def __init__(self, start: datetime) -> None:
+        self.t = start
+        self.slept: list[float] = []
+
+    def now(self) -> datetime:
+        return self.t
+
+    def sleep(self, seconds: float) -> None:
+        self.slept.append(seconds)
+        self.t += timedelta(seconds=seconds)
+
+
+class _Reads:
+    """A reader whose reads return each given result in turn, then the last one again."""
+
+    def __init__(self, *reads: list[RawTrace]) -> None:
+        self._reads = list(reads)
+        self.count = 0
+
+    def read_traces(self) -> Iterator[RawTrace]:
+        result = self._reads[min(self.count, len(self._reads) - 1)]
+        self.count += 1
+        yield from result
+
+    def read_scores(self) -> Iterator[dict]:
+        return iter(())
+
+
+def _young(lag: float = 30) -> tuple[_Clock, SettlePolicy]:
+    """A clock at the window's end plus a lowered lag, and the policy that reads on it."""
+    clock = _Clock(_ENDED + timedelta(seconds=lag))
+    return clock, SettlePolicy(lag_seconds=lag, now=clock.now, sleep=clock.sleep)
+
+
+def test_a_young_window_whose_first_read_is_empty_is_read_again_until_its_traces_arrive() -> None:
+    clock, settle = _young()
+    reader = _Reads([], [_raw("t-1")])
+
+    pulled = list(_source(reader, settle=settle).pull())
+
+    assert [p.source_id for p in pulled] == ["t-1"]
+    assert pulled[0].otlp is not None
+    # Empty, then the trace on two reads in a row, which says it has stopped arriving.
+    assert reader.count == 3
+    assert clock.slept
+
+
+def test_a_young_window_that_stays_empty_is_refused_at_the_deadline() -> None:
+    clock, settle = _young()
+    reader = _Reads([])
+
+    with pytest.raises(AgentCoreSettlingLag, match="no trace") as refused:
+        list(_source(reader, settle=settle).pull())
+
+    assert sum(clock.slept) >= 300
+    assert reader.count > 2
+    # The refusal says when one read of this window is taken as final, and what else to check.
+    advice = str(refused.value)
+    assert (_ENDED + timedelta(seconds=300)).isoformat() in advice
+    assert "--runtime" in advice
+
+
+def test_a_young_window_still_changing_at_the_deadline_is_refused() -> None:
+    _, settle = _young()
+
+    class _Growing(_Reads):
+        def read_traces(self) -> Iterator[RawTrace]:
+            self.count += 1
+            yield from (_raw(f"t-{n}") for n in range(self.count))
+
+    with pytest.raises(AgentCoreSettlingLag, match="still changing"):
+        list(_source(_Growing(), settle=settle).pull())
+
+
+def test_a_young_trace_whose_content_has_not_landed_is_read_again() -> None:
+    _, settle = _young()
+    without_content = RawTrace(
+        trace_id="t-1",
+        span_records=_raw("t-1").span_records,
+        log_records=[],
+        session_ids=("s-1",),
+    )
+    reader = _Reads([without_content], [_raw("t-1")])
+
+    (pulled,) = list(_source(reader, settle=settle).pull())
+
+    assert pulled.otlp is not None
+    assert reader.count == 3
+
+
+def test_a_young_trace_with_no_agent_span_yet_is_read_again() -> None:
+    _, settle = _young()
+    no_agent_yet = RawTrace(
+        trace_id="t-1",
+        span_records=[_chat_span("sp-c", "sp-1")],
+        log_records=_raw("t-1").log_records,
+        session_ids=("s-1",),
+    )
+    reader = _Reads([no_agent_yet], [_raw("t-1")])
+
+    (pulled,) = list(_source(reader, settle=settle).pull())
+
+    assert pulled.otlp is not None
+    assert reader.count == 3
+
+
+def test_a_young_trace_still_incomplete_at_the_deadline_is_refused_naming_it() -> None:
+    _, settle = _young()
+    without_content = RawTrace(
+        trace_id="t-1", span_records=_raw("t-1").span_records, log_records=[], session_ids=()
+    )
+
+    with pytest.raises(AgentCoreSettlingLag, match="'t-1'"):
+        list(_source(_Reads([without_content]), settle=settle).pull())
+
+
+def test_a_window_old_enough_to_be_final_is_read_once_even_when_empty() -> None:
+    clock = _Clock(_ENDED + timedelta(seconds=301))
+    reader = _Reads([], [_raw("t-1")])
+    settle = SettlePolicy(lag_seconds=30, now=clock.now, sleep=clock.sleep)
+
+    assert list(_source(reader, settle=settle).pull()) == []
+    assert reader.count == 1
+    assert clock.slept == []
 
 
 def test_a_window_too_recent_to_settle_is_refused() -> None:

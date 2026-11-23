@@ -20,7 +20,7 @@ from typing import TYPE_CHECKING, Any, ClassVar, Protocol, runtime_checkable
 from pydantic import ConfigDict, field_validator, model_validator
 
 from calibrated_agent_evaluation._model import CalibratedAgentEvaluationModel
-from calibrated_agent_evaluation.agentcore.adot import adot_to_otlp
+from calibrated_agent_evaluation.agentcore.adot import adot_to_otlp, agent_spans_missing
 from calibrated_agent_evaluation.agentcore.errors import (
     AgentCoreContentMissing,
     AgentCoreError,
@@ -264,14 +264,51 @@ class AgentCoreTraceSource:
         self.rekeyed: list[tuple[str, str]] = []
 
     def pull(self) -> Iterator[SourceTrace]:
-        """Yield each AgentCore trace as a :class:`SourceTrace` carrying canonical OTLP-JSON."""
+        """Yield each AgentCore trace as a :class:`SourceTrace` carrying canonical OTLP-JSON.
+
+        The window is read once its writes have settled. A read that comes sooner than the
+        settle policy takes as final (the lag was lowered) is read again until two reads agree and
+        every trace is whole, or refused (:class:`AgentCoreSettlingLag`) before any trace is
+        yielded; see :meth:`SettlePolicy.read_until_settled`.
+        """
         # Wait for the window's writes to settle (bounded); a window too recent to settle in time
         # raises before any trace is yielded, so a partial trace is never ingested.
-        self._settle.wait_for_window(self._config.window)
+        window = self._config.window
+        self._settle.wait_for_window(window)
         # The reader raises before its first yield when the account is unreachable or the read is
         # incomplete (partial/truncated/indexing), so those propagate out of pull untouched.
-        for raw in self._reader.read_traces():
+        raws = self._settle.read_until_settled(
+            window, lambda: list(self._reader.read_traces()), self._check_read
+        )
+        for raw in raws:
             yield self._to_source_trace(raw)
+
+    def _check_read(self, raws: list[RawTrace]) -> tuple[tuple[Any, ...], str | None]:
+        """A read's signature, and why it is not yet whole (``None`` when it is).
+
+        The signature is each trace's id with its span and content-record counts, so a trace still
+        arriving changes it. A read is not whole while it holds no trace (a window read this soon
+        cannot tell no traffic from telemetry that has not landed), while a trace has no agent
+        span (the runtime's HTTP span, or model and tool spans, can land first), or while a
+        trace's agent comes back without its content.
+        """
+        signature = tuple(
+            sorted((raw.trace_id, len(raw.span_records), len(raw.log_records)) for raw in raws)
+        )
+        if not raws:
+            return signature, (
+                f"no trace of runtime {self._config.runtime!r} has been read yet; check that "
+                "--runtime is the agent's service.name (<agent>.<endpoint>) and that the agent ran "
+                "in the window"
+            )
+        for raw in raws:
+            if agent_spans_missing(raw.span_records):
+                return signature, f"trace {raw.trace_id!r} has no agent (invoke_agent) span yet"
+            try:
+                adot_to_otlp(raw.span_records, raw.log_records)
+            except AgentCoreContentMissing as exc:
+                return signature, f"trace {raw.trace_id!r} came back without its content ({exc})"
+        return signature, None
 
     def read_scores(self) -> Iterator[dict[str, Any]]:
         """The reader's evaluator-result records (mapped to labels by the scores module)."""

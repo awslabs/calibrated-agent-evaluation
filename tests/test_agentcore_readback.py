@@ -309,6 +309,20 @@ def test_calibration_and_bias_sessions_are_skipped_and_the_rest_are_stored_as_ju
     assert backend.get_scores(_T2) == []
 
 
+def test_a_window_read_again_counts_each_held_back_trace_once() -> None:
+    # A window read soon after it ends is read more than once; the counts are the last read's.
+    from calibrated_agent_evaluation.agentcore.readback import _SessionRecorder
+
+    recorder = _SessionRecorder(_Reader([_raw(_T1, "c1"), _raw(_T2, "s-agent")]), {"c1"})
+    kept: list[RawTrace] = []
+    for _ in range(3):
+        kept = list(recorder.read_traces())
+
+    assert [raw.trace_id for raw in kept] == [_T2]
+    assert recorder.held_back == 1
+    assert set(recorder.sessions) == {_T2}
+
+
 def test_the_stored_verdicts_are_the_ones_publish_accepts(tmp_path: Path) -> None:
     import boto3
 

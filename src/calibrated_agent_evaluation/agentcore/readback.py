@@ -132,6 +132,10 @@ class _SessionRecorder:
         self.held_back = 0
 
     def read_traces(self) -> Iterator[RawTrace]:
+        # A window read soon after it ends is read more than once; what is noted is the last read.
+        self.sessions = {}
+        self.ended = {}
+        self.held_back = 0
         for raw in self._reader.read_traces():
             sessions = {s for s in raw.session_ids if s.strip()}
             if sessions & self._excluded:
