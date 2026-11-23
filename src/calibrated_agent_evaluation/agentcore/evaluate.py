@@ -184,8 +184,12 @@ def run_agentcore_judge_with_sessions(
     ``confirm`` receives the run's :class:`RunEstimate` (calls, approximate tokens, and the cost
     at the AWS Price List rates, or why there is none) and returns whether to go ahead; a declined
     run raises :class:`AgentCoreRunDeclined` and makes no call. A non-interactive approval is a
-    ``confirm`` that returns true. Once a billed call has been made, the tokens AgentCore reported
-    are logged when the run ends, whether it completed or was refused part-way.
+    ``confirm`` that returns true. Once a call has been sent, the usage is logged when the run
+    ends, whether it completed or was refused part-way: the tokens AgentCore reported over the
+    calls answered with results, with their cost, and, on a line of its own, how many calls failed
+    with no result (denied, a server error, a connection error or a read timeout), with no cost
+    figure, since AgentCore reported no tokens for them. The billed-call budget counts every call
+    sent, failed ones included.
 
     The estimate's cost is read from the AWS Price List API at the Tier1 rates. A built-in
     evaluator is priced per estimated token, model cost included; a custom evaluator is priced per
@@ -296,7 +300,7 @@ def run_agentcore_judge_with_sessions(
                 progress=progress,
             )
         finally:
-            if usage.calls:
+            if usage.any:
                 _log_usage(judge, usage, rates)
     # Store only once every call has mapped cleanly, so a run that raises (an unreachable account,
     # or a flagged, incomplete or off-scale result on a later call) leaves the store as it found
@@ -400,18 +404,35 @@ def _one_attempt(clients: AwsClients) -> Iterator[AwsClients]:
 
 
 class _Usage:
-    """The billed calls made so far and the tokens AgentCore reported for their results."""
+    """The calls made so far, answered or failed, and the tokens reported for the answered ones.
+
+    A failed call returned no result: the service answered with an error, the connection failed,
+    or the response timed out.
+    """
 
     def __init__(self) -> None:
         self.calls = 0
         self.input_tokens = 0
         self.output_tokens = 0
+        self.failed = 0
+        # Of the failed calls, those whose response timed out after the request was sent.
+        self.timed_out = 0
         # Calls run on several threads at once, and each updates these counts.
         self._lock = threading.Lock()
 
     def count_call(self) -> None:
         with self._lock:
             self.calls += 1
+
+    def count_failed(self, *, timed_out: bool) -> None:
+        with self._lock:
+            self.failed += 1
+            self.timed_out += timed_out
+
+    @property
+    def any(self) -> bool:
+        """Whether any call was sent, answered or not."""
+        return bool(self.calls or self.failed)
 
     def add(self, result: dict[str, Any]) -> None:
         # A count the service did not report as a whole number is left out, never guessed.
@@ -454,24 +475,45 @@ def _rates_for(
 
 
 def _log_usage(judge: AgentCoreJudge, usage: _Usage, rates: EvaluationRates | None) -> None:
-    cost = None
-    if rates is not None:
-        cost, _ = usage_cost(
-            judge.evaluator_type,
-            rates,
+    """Log the tokens and cost of the calls answered with results, then the calls that failed.
+
+    A failed call returned no result, so AgentCore reported no tokens for it and it gets no cost
+    figure, whatever the evaluator's rates; the billed-call budget still counts it.
+    """
+    if usage.calls:
+        cost = None
+        if rates is not None:
+            cost, _ = usage_cost(
+                judge.evaluator_type,
+                rates,
+                usage.input_tokens,
+                usage.output_tokens,
+                evaluations=usage.calls,
+            )
+        priced = f", ${cost:.4f} at the {rates.region} rates" if cost is not None and rates else ""
+        logger.info(
+            "AgentCore reported %d input and %d output tokens over %d billed call(s) for judge "
+            "%s%s",
             usage.input_tokens,
             usage.output_tokens,
-            evaluations=usage.calls,
+            usage.calls,
+            judge.judge_id,
+            priced,
         )
-    priced = f", ${cost:.4f} at the {rates.region} rates" if cost is not None and rates else ""
-    logger.info(
-        "AgentCore reported %d input and %d output tokens over %d billed call(s) for judge %s%s",
-        usage.input_tokens,
-        usage.output_tokens,
-        usage.calls,
-        judge.judge_id,
-        priced,
-    )
+    if usage.failed:
+        timed_out = (
+            f"; {usage.timed_out} of them timed out after the request was sent, so it may have "
+            "been billed"
+            if usage.timed_out
+            else ""
+        )
+        logger.info(
+            "%d failed Evaluate call(s) for judge %s: no result came back, so AgentCore reported "
+            "no tokens for them and no cost is given%s",
+            usage.failed,
+            judge.judge_id,
+            timed_out,
+        )
 
 
 def _score_all(
@@ -554,9 +596,10 @@ def _score_one(
         response = client.evaluate(**call)
         usage.count_call()
     except (ClientError, ReadTimeoutError) as exc:
-        # The request reached the service (it answered with an error, or its response timed
-        # out), so the call may have been billed; it counts in the usage log.
-        usage.count_call()
+        # The request reached the service: it answered with an error, or its response timed out
+        # (so it may have been billed). Either way no result came back, and the usage log names a
+        # failed call; the budget counted it before it was sent.
+        usage.count_failed(timed_out=isinstance(exc, ReadTimeoutError))
         code = exc.response.get("Error", {}).get("Code") if isinstance(exc, ClientError) else None
         if code == "ThrottlingException":
             if limit == 1:
@@ -575,6 +618,9 @@ def _score_one(
             f"verdict was produced: {exc}"
         ) from exc
     except BotoCoreError as exc:
+        # Cut off before an answer (a connection error, say): logged as a failed call, as one the
+        # service answered with an error is; the budget counted it before it was sent.
+        usage.count_failed(timed_out=False)
         raise AgentCoreError(
             f"the AgentCore Evaluate call for judge {judge.judge_id!r} failed before any "
             f"verdict was produced: {exc}"

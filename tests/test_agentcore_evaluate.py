@@ -1107,24 +1107,72 @@ def test_a_span_time_without_a_utc_offset_refuses_the_run_with_no_billed_call() 
     stub.assert_no_pending_responses()
 
 
-def test_a_call_the_service_answered_with_an_error_is_counted_in_the_usage_log(
-    caplog: pytest.LogCaptureFixture,
+def _failed_call_lines(caplog: pytest.LogCaptureFixture) -> list[str]:
+    return [r.getMessage() for r in caplog.records if "failed Evaluate call" in r.getMessage()]
+
+
+@pytest.mark.parametrize(
+    "judge", [_judge(), replace(_judge(), evaluator_type="Builtin")], ids=["custom", "builtin"]
+)
+@pytest.mark.parametrize(
+    ("code", "status"),
+    [("InternalServerException", 500), ("AccessDeniedException", 403)],
+    ids=["server-error", "denied"],
+)
+def test_a_call_the_service_answered_with_an_error_is_logged_as_a_failed_call_with_no_cost(
+    caplog: pytest.LogCaptureFixture, judge: AgentCoreJudge, code: str, status: int
 ) -> None:
-    clients = _clients()
+    budget = BilledCallBudget()
+    clients = _budgeted_clients(budget)
     stub = Stubber(clients.client("bedrock-agentcore"))
-    stub.add_client_error(
-        "evaluate", service_error_code="InternalServerException", http_status_code=500
-    )
+    stub.add_client_error("evaluate", service_error_code=code, http_status_code=status)
     with (
         caplog.at_level("INFO", logger="calibrated_agent_evaluation.agentcore.evaluate"),
         stub,
-        pytest.raises(AgentCoreError),
+        pytest.raises(AgentCoreError, match=code),
+    ):
+        run_agentcore_judge(judge, [_trace("t-1")], clients=clients, confirm=_approve)
+    [line] = _failed_call_lines(caplog)
+    assert line.startswith("1 failed Evaluate call(s) for judge correctness")
+    assert "may have been billed" not in line
+    # A custom judge's per-evaluation rate is not charged for a call that returned no result.
+    usage = [r.getMessage() for r in caplog.records if "Evaluate call" in r.getMessage()]
+    assert usage == [line]
+    assert not any("billed call" in r.getMessage() for r in caplog.records)
+    assert "$" not in caplog.text
+    # The budget still counts the call: it was sent.
+    assert budget.used == 1
+
+
+def test_a_connection_error_on_evaluate_is_logged_as_a_failed_call(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    from botocore.exceptions import EndpointConnectionError
+
+    budget = BilledCallBudget()
+    clients = _budgeted_clients(budget)
+
+    def cut_off(**_kwargs: Any) -> None:
+        raise EndpointConnectionError(
+            endpoint_url="https://bedrock-agentcore.us-east-1.amazonaws.com"
+        )
+
+    clients.client("bedrock-agentcore").meta.events.register("before-send.*.*", cut_off)
+    with (
+        caplog.at_level("INFO", logger="calibrated_agent_evaluation.agentcore.evaluate"),
+        pytest.raises(AgentCoreError, match="Could not connect"),
     ):
         run_agentcore_judge(_judge(), [_trace("t-1")], clients=clients, confirm=_approve)
-    assert any("over 1 billed call" in record.getMessage() for record in caplog.records)
+    # Worded as a call the service answered with an error is, with no cost figure.
+    [line] = _failed_call_lines(caplog)
+    assert line.startswith("1 failed Evaluate call(s) for judge correctness")
+    assert "may have been billed" not in line
+    assert not any("billed call" in r.getMessage() for r in caplog.records)
+    assert "$" not in caplog.text
+    assert budget.used == 1
 
 
-def test_a_call_whose_response_timed_out_is_counted_in_the_usage_log(
+def test_a_call_whose_response_timed_out_is_logged_as_failed_and_maybe_billed(
     caplog: pytest.LogCaptureFixture,
 ) -> None:
     from botocore.exceptions import ReadTimeoutError
@@ -1141,7 +1189,10 @@ def test_a_call_whose_response_timed_out_is_counted_in_the_usage_log(
         pytest.raises(AgentCoreError),
     ):
         run_agentcore_judge(_judge(), [_trace("t-1")], clients=clients, confirm=_approve)
-    assert any("over 1 billed call" in record.getMessage() for record in caplog.records)
+    [line] = _failed_call_lines(caplog)
+    assert line.startswith("1 failed Evaluate call(s) for judge correctness")
+    assert "1 of them timed out after the request was sent, so it may have been billed" in line
+    assert "$" not in caplog.text
 
 
 # --- several calls at a time, a failure or throttle mid-run ---------------------------------------
@@ -1325,7 +1376,12 @@ def test_a_failed_call_stops_new_calls_counts_the_ones_in_flight_and_stores_noth
 
     # The first two calls were in flight together; nothing started after the failure was seen.
     assert sorted(gate.started) == ["t-0", "t-1"]
-    assert any("over 2 billed call" in record.getMessage() for record in caplog.records)
+    # The one answered is logged with its usage, and the one that failed as failed.
+    assert any("over 1 billed call" in record.getMessage() for record in caplog.records)
+    assert _failed_call_lines(caplog) == [
+        "1 failed Evaluate call(s) for judge correctness: no result came back, so AgentCore "
+        "reported no tokens for them and no cost is given"
+    ]
     assert all(backend.get_scores(t.trace_id) == [] for t in traces)
 
 
