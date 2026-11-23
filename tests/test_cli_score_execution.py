@@ -517,3 +517,41 @@ def test_a_well_formed_role_arn_and_budget_reach_the_sandbox(tmp_path, monkeypat
     )
     assert rc == EXIT_OK
     assert seen == {"role_arn": role, "max_billed_calls": 0}
+
+
+_AGENTCORE_ONLY = [
+    ("--role-arn", "arn:aws:iam::111122223333:role/Scoped"),
+    ("--max-billed-calls", "5"),
+    ("--region", "us-east-1"),
+    ("--profile", "some-profile"),
+]
+
+
+@pytest.mark.parametrize(("flag", "value"), _AGENTCORE_ONLY)
+def test_agentcore_only_flags_are_refused_without_sandbox_agentcore(
+    tmp_path, monkeypatch, capsys, flag, value
+):
+    """A Code Interpreter flag on a local run would be ignored, so a user who forgot
+    --sandbox agentcore would get a local run with no identity check. It is refused instead,
+    naming the flag, before any sandbox is built and with nothing stored."""
+    _no_sandbox(monkeypatch)
+    root, spec = _one_code_trace(tmp_path)
+    assert _score_code(root, spec, flag, value) == EXIT_USAGE
+    err = capsys.readouterr().err
+    assert f"{flag} applies only to --sandbox agentcore" in err
+    assert "add --sandbox agentcore" in err
+    assert _code_scores(root, "c1") == []
+
+
+@pytest.mark.parametrize(("flag", "value"), _AGENTCORE_ONLY)
+def test_agentcore_only_flags_are_refused_for_the_sql_scorer(tmp_path, capsys, flag, value):
+    root = tmp_path / "store"
+    _seed(root, _trace("q1", {"sql": _GOLD}))
+    oracle = {"sql": _GOLD, "schema_sql": _SCHEMA, "seed_sql": _SEED}
+    spec = _expected_file(tmp_path / "e.jsonl", [{"trace_id": "q1", "expected": oracle}])
+    argv = ["--root", str(root), "score", "--scorer", "sql", "--mode", "m", "--expected", spec]
+    assert main([*argv, flag, value]) == EXIT_USAGE
+    err = capsys.readouterr().err
+    assert f"{flag} applies only to --sandbox agentcore" in err
+    assert "--scorer sql runs locally" in err
+    assert _code_scores(root, "q1") == []

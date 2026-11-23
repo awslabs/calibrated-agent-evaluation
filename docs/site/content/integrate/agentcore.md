@@ -193,10 +193,12 @@ The candidate code is read from each trace's output; the tests come from the `--
 `InvokeCodeInterpreter` call, so the run is bounded: a billed-call budget (`--max-billed-calls`,
 else `CALIBRATED_AGENT_EVALUATION_AGENTCORE_MAX_BILLED_CALLS`, else one call per trace) refuses the
 call past the cap before it is sent, and `--role-arn` requires the run to execute as a named IAM
-role. Without the `agentcore` extra, asking for the backend prints the command that installs it. SQL
-scoring (`--scorer sql`) always runs locally on SQLite, so it does not take `--sandbox`. The
-verdicts are `kind="code"` labels that `calibrated-agent-evaluation run --verdicts scorer` gates,
-with no calibration.
+role. `--region`, `--profile`, `--role-arn` and `--max-billed-calls` apply only with
+`--sandbox agentcore`; on a local run the command stops and asks you to add `--sandbox agentcore`
+or drop the flag. Without the `agentcore` extra, asking for the backend prints the command that
+installs it. SQL scoring (`--scorer sql`) always runs locally on SQLite, so it takes none of these
+flags and no `--sandbox`. The verdicts are `kind="code"` labels that
+`calibrated-agent-evaluation run --verdicts scorer` gates, with no calibration.
 
 ### Probe a deployed agent
 

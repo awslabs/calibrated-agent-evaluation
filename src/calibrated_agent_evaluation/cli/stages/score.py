@@ -64,6 +64,13 @@ _THRESHOLDED = frozenset({"levenshtein", "numeric", "json-diff"})
 _NEEDS_EXPECTED = frozenset(SCORERS) - {"valid-json"}
 _SHOW = 5
 _TIMEOUT_S = 30.0
+# The options only the Code Interpreter run reads, by parsed name; anywhere else they'd be ignored.
+_AGENTCORE_ONLY_FLAGS = {
+    "role_arn": "--role-arn",
+    "max_billed_calls": "--max-billed-calls",
+    "region": "--region",
+    "profile": "--profile",
+}
 
 NO_EXPECTED = "trace(s) with no expected value for this mode"
 CONFLICTING = "trace(s) whose raters recorded different expected values (adjudicate them first)"
@@ -312,6 +319,18 @@ def _check_execution_flags(args: argparse.Namespace, name: str) -> None:
             "locally, so drop --sandbox"
             + ("" if name != "sql" else " (SQL executes on in-process SQLite in v1)")
         )
+    if sandbox != "agentcore":
+        for dest, flag in _AGENTCORE_ONLY_FLAGS.items():
+            if getattr(args, dest, None) is None:
+                continue
+            if name == "code":
+                why = "this run scores on the local sandbox; add --sandbox agentcore to run there"
+            else:
+                why = f"--scorer {name} runs locally and never calls AWS"
+            raise UsageError(
+                f"{flag} applies only to --sandbox agentcore (the Code Interpreter run), and "
+                f"{why}, or drop {flag}"
+            )
     if name in _EXECUTION_SCORERS:
         if getattr(args, "key", None) is not None:
             raise UsageError(f"--scorer {name} compares by executing, not by field; drop --key")
