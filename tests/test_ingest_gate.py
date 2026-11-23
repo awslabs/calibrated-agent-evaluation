@@ -18,6 +18,7 @@ from calibrated_agent_evaluation.ingest import (
     IngestResult,
     contentless_node_count,
     run_ingest,
+    source_agent_span_count,
     source_content_span_count,
     source_signals,
     verify_no_silent_loss,
@@ -110,6 +111,31 @@ def test_refuses_when_source_has_tool_spans_but_trace_recovered_none() -> None:
     trace = _trace(tool_calls=[])
     with pytest.raises(IngestError, match="0 tool calls"):
         verify_no_silent_loss(source_tool_span_count=3, dup_span_names=[], trace=trace)
+
+
+def test_a_tool_loss_with_no_agent_span_in_the_source_names_the_missing_agent_spans() -> None:
+    """Tool spans with no agent span to hang them on is a cut-off run, not an adapter mismatch."""
+    trace = _trace(tool_calls=[])
+    with pytest.raises(IngestError) as refused:
+        verify_no_silent_loss(
+            source_tool_span_count=3, dup_span_names=[], trace=trace, source_agent_spans=0
+        )
+    reason = str(refused.value)
+    assert "no agent span" in reason
+    assert "cut off" in reason
+    assert "adapter/parent-linking mismatch" not in reason
+
+
+def test_source_agent_span_count_counts_agent_spans_not_tools_or_chats() -> None:
+    otlp = _otlp(
+        [
+            _span("a", "invoke_agent", agent="orchestrator"),
+            _span("b", "execute_tool", tool="lookup"),
+            _span("c", "chat"),
+        ]
+    )
+    assert source_agent_span_count(otlp) == 1
+    assert source_agent_span_count(_otlp([_span("b", "execute_tool", tool="lookup")])) == 0
 
 
 def test_allows_genuine_zero_tool_agent() -> None:

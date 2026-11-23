@@ -329,6 +329,27 @@ def test_a_mixed_session_trace_is_still_refused_without_rekeying(tmp_path: Path)
     assert backend.query() == []
 
 
+def test_a_cut_off_run_is_refused_naming_missing_agent_spans(tmp_path: Path) -> None:
+    # A session stopped right after the reply loses the run's last spans for good: only the ones
+    # that ended first reach CloudWatch. Those are the first turn's model calls and tools, so the
+    # tools arrive with no agent span to belong to.
+    raw = _capture()
+    first_to_end = sorted(raw.span_records, key=lambda s: int(s["endTimeUnixNano"]))[:5]
+    assert not any(
+        s["attributes"].get("gen_ai.operation.name") == "invoke_agent" for s in first_to_end
+    )
+    assert any(s["attributes"].get("gen_ai.operation.name") == "execute_tool" for s in first_to_end)
+    cut_off = dataclasses.replace(raw, span_records=first_to_end)
+
+    report, backend = _pull([cut_off], tmp_path)
+
+    [result] = report.results
+    assert result.status == "refused"
+    assert "no agent span" in (result.reason or "")
+    assert "adapter/parent-linking mismatch" not in (result.reason or "")
+    assert backend.query() == []
+
+
 def test_a_sampled_ingest_given_a_frame_is_refused_before_the_source_is_read(
     tmp_path: Any,
 ) -> None:

@@ -32,6 +32,7 @@ from calibrated_agent_evaluation.normalize import (
     OTelSpans,
     Recovery,
     StrandsSession,
+    agent_boundaries,
     content_placements,
     normalize_all,
     normalize_with_recovery,
@@ -227,8 +228,38 @@ def duplicate_span_error(dup_span_names: list[str]) -> IngestError:
     )
 
 
-def tool_loss_error(source_tool_span_count: int) -> IngestError:
-    """Build the refusal for tool spans present in the source but none recovered."""
+def source_agent_span_count(otlp: dict[str, Any]) -> int:
+    """Count the source's agent spans: ``invoke_agent``, or a span a convention marks as an agent.
+
+    Computed on the source, like :func:`source_signals`, so a tool loss can be told apart: tools
+    with no agent span at all to belong to is a run whose agent spans never arrived, not tools the
+    adapter failed to link to an agent that is there.
+    """
+    return sum(
+        1
+        for span in iter_spans(otlp)
+        if attributes(span).get(ATTR_OP) == "invoke_agent"
+        or agent_boundaries.boundary_name(span) is not None
+    )
+
+
+def tool_loss_error(
+    source_tool_span_count: int, *, agent_spans_missing: bool = False
+) -> IngestError:
+    """Build the refusal for tool spans present in the source but none recovered.
+
+    With ``agent_spans_missing`` the source carried no agent span at all, so the refusal names
+    that cause rather than an adapter mismatch.
+    """
+    if agent_spans_missing:
+        return IngestError(
+            f"source carried {source_tool_span_count} tool-execution span(s) but no agent span "
+            "for them to belong to, so the normalized trace recovered 0 tool calls; the run's "
+            "agent spans are missing, which is what a run cut off before its last spans were "
+            "exported looks like (a session stopped right after the reply, or a read that ended "
+            "before the run did). Refusing rather than persisting an incomplete trace; read or "
+            "capture the run again once all its spans have landed"
+        )
     return IngestError(
         f"source carried {source_tool_span_count} tool-execution span(s) but the normalized "
         "trace recovered 0 tool calls; an adapter/parent-linking mismatch (use the Strands "
@@ -395,6 +426,7 @@ def verify_no_silent_loss(
     *,
     source_content_spans: int = 0,
     recovery: Recovery | None = None,
+    source_agent_spans: int | None = None,
 ) -> None:
     """Refuse a trace that would silently lose data; no-op on a faithful one.
 
@@ -425,6 +457,10 @@ def verify_no_silent_loss(
     refuse); and the finished Trace cannot tell them apart, because both look identical once the
     spans are gone. Without ``recovery`` the gate falls back to the post-collapse count, which is
     the conservative reading for a caller that did not measure.
+
+    ``source_agent_spans`` is the source's agent-span count (:func:`source_agent_span_count`),
+    ``None`` when the caller did not measure it. A tool loss whose source has no agent span at all
+    is refused as a run whose agent spans are missing, not as an adapter mismatch.
     """
     if dup_span_names:
         raise duplicate_span_error(dup_span_names)
@@ -434,7 +470,7 @@ def verify_no_silent_loss(
         else sum(len(span.tool_calls) for span in trace.spans)
     )
     if source_tool_span_count > 0 and recovered == 0:
-        raise tool_loss_error(source_tool_span_count)
+        raise tool_loss_error(source_tool_span_count, agent_spans_missing=source_agent_spans == 0)
     if source_content_spans > 0 and not _recovered_any_content(trace, source_content_spans):
         raise content_loss_error(source_content_spans)
 
@@ -598,6 +634,7 @@ def _ingest_path(
 
     tool_spans = 0
     content_spans = 0
+    agent_spans: int | None = None
     dup_names: list[str] = []
     if isinstance(descriptor, OTelSpans | StrandsSession):
         try:
@@ -617,6 +654,7 @@ def _ingest_path(
             trace_ids = source_trace_ids(loaded)
             tool_spans, dup_names = source_signals(loaded)
             content_spans = source_content_span_count(loaded)
+            agent_spans = source_agent_span_count(loaded)
         except _UNHANDLED_CONTENT as exc:
             reason = unreadable_source_error(exc)
             return [IngestResult(source=src, status="skipped", adapter=adapter, reason=reason)]
@@ -648,6 +686,7 @@ def _ingest_path(
             recovery,
             tool_spans=tool_spans if source_tools is None else source_tools,
             content_spans=content_spans,
+            agent_spans=agent_spans,
             backend=backend,
             dry_run=dry_run,
             require_owned=require_owned,
@@ -742,6 +781,7 @@ def _ingest_dataset(
                     recovery,
                     tool_spans=tool_spans,
                     content_spans=source_content_span_count(otlp),
+                    agent_spans=source_agent_span_count(otlp),
                     backend=backend,
                     dry_run=dry_run,
                     require_owned=require_owned,
@@ -800,6 +840,7 @@ def _gate_and_persist(
     allow_partial_tools: bool = False,
     stamp_frame: Frame | None = None,
     session_id: str | None = None,
+    agent_spans: int | None = None,
 ) -> IngestResult:
     """Run the gates on one normalized trace and persist it unless refused or a dry run.
 
@@ -819,7 +860,12 @@ def _gate_and_persist(
         # linking failure. Per trace, not per source: one bad sample in an eval must not discard
         # the good ones, and each gets its own reported reason.
         verify_no_silent_loss(
-            tool_spans, [], trace, source_content_spans=content_spans, recovery=recovery
+            tool_spans,
+            [],
+            trace,
+            source_content_spans=content_spans,
+            recovery=recovery,
+            source_agent_spans=agent_spans,
         )
     except IngestError as exc:
         return IngestResult(
