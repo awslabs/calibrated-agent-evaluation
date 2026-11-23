@@ -153,6 +153,35 @@ def test_source_agentcore_ingests_the_pulled_trace(tmp_path: Any, monkeypatch: A
     assert LocalBackend(root=str(tmp_path / "store")).get_trace("t-1").trace_id == "t-1"
 
 
+def test_a_source_agentcore_dry_run_leaves_nothing_under_the_root(
+    tmp_path: Any, monkeypatch: Any
+) -> None:
+    import calibrated_agent_evaluation.agentcore as agentcore
+
+    monkeypatch.setattr(
+        agentcore, "agentcore_source", lambda _clients, _config: _FakeSource([_SCORE_RESULT])
+    )
+    args = _args(
+        tmp_path,
+        [
+            "--source",
+            "agentcore",
+            "--runtime",
+            "nl_sql_agent",
+            "--since",
+            "2026-10-01T00:00:00+00:00",
+            "--until",
+            "2026-10-01T01:00:00+00:00",
+            "--with-scores",
+            "--dry-run",
+        ],
+    )
+    outcome = ingest_handler(args)
+    assert outcome.exit_code == 0
+    assert "1 would ingest" in outcome.summary
+    assert not (tmp_path / "store").exists()
+
+
 def _scores_args(tmp_path: Any, *, with_scores: bool) -> Any:
     argv = [
         "--source",

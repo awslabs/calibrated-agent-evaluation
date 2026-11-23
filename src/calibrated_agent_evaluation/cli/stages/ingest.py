@@ -16,6 +16,8 @@ handler, so importing ``calibrated_agent_evaluation.cli`` never pulls it); compu
 from __future__ import annotations
 
 import argparse
+from collections.abc import Iterator
+from contextlib import contextmanager
 from pathlib import Path
 
 from calibrated_agent_evaluation.backends.base import TraceStoreBackend
@@ -118,11 +120,29 @@ def ingest_handler(args: argparse.Namespace) -> StageOutcome:
     ``--backend`` selection (default local); the two are decoupled. Exit code
     follows the ingest report.
     """
-    from calibrated_agent_evaluation.cli.backends import open_backend
-
     sample_size, seed, cell = _sample_args(args)
-    with open_backend(args) as dest:
+    with _destination(args) as dest:
         return _ingest_into(args, dest, sample_size, seed, cell)
+
+
+@contextmanager
+def _destination(args: argparse.Namespace) -> Iterator[TraceStoreBackend]:
+    """The store to ingest into: the ``--backend`` one, or an empty one held in memory.
+
+    Opening the local store creates its directory and database file, so a dry run against a root
+    with no store yet reads an empty in-memory store instead, and leaves nothing on disk. A dry run
+    against a store that exists reads it, so it still reports the traces a real run would refuse.
+    """
+    from calibrated_agent_evaluation.backends.local import LocalBackend, store_file
+    from calibrated_agent_evaluation.cli.backends import local_root, open_backend
+
+    dry_local = getattr(args, "dry_run", False) and getattr(args, "backend", "local") != "langfuse"
+    if dry_local and not store_file(local_root(args)).exists():
+        with LocalBackend(":memory:") as empty:
+            yield empty
+        return
+    with open_backend(args) as dest:
+        yield dest
 
 
 def _ingest_into(
