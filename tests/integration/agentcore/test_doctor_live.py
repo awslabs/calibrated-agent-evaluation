@@ -19,6 +19,7 @@ def test_doctor_checks_run_read_only_against_the_live_account(
     from calibrated_agent_evaluation.agentcore import (
         AwsClients,
         DoctorTarget,
+        caller_is_role,
         read_only_guard,
         run_checks,
     )
@@ -36,7 +37,10 @@ def test_doctor_checks_run_read_only_against_the_live_account(
         report = run_checks(DEFAULT_CHECKS, clients, target)
 
     results = {r.name: r for r in report.results}
-    assert report.identity == live_identity
+    # Each profile load assumes the role again under a fresh session name, so the doctor's caller
+    # is another session of the role the harness confirmed, not the same ARN.
+    role = os.environ["CALIBRATED_AGENT_EVALUATION_AGENTCORE_LIVE_ROLE_ARN"]
+    assert caller_is_role(report.identity, role), (report.identity, live_identity)
     assert results["region"].status == "pass", results["region"]
     assert all(r.status == "pass" or r.next_step for r in report.results)
     assert live_budget.used == used_before, "doctor must make no billed call"
