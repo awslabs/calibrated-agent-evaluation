@@ -606,6 +606,9 @@ def _retest(args: argparse.Namespace) -> StageOutcome:
     verdict_source = str(getattr(args, "verdicts", None) or "judge")
     args.verdicts = verdict_source
     root = _root(args)
+    # Ahead of every check: a later one opens the stores, and a mistyped path would surface as a
+    # pairing problem.
+    before_root, after_root = _replay_root(args, "before"), _replay_root(args, "after")
     read: list[Any] | None = None
     if getattr(args, "ab_test_id", None):
         claim, before_arm, after_arm, read, development = _ab_subject(args, root)
@@ -613,7 +616,6 @@ def _retest(args: argparse.Namespace) -> StageOutcome:
     else:
         claim, before_arm, after_arm, development = _recommendation_subject(args, root, metric)
         subject, subject_arn = "recommendation", claim.recommendation_arn
-    before_root, after_root = Path(str(args.before_root)), Path(str(args.after_root))
     check = check_replay(
         before_root,
         after_root,
@@ -681,6 +683,17 @@ def _retest(args: argparse.Namespace) -> StageOutcome:
             f"be written ({type(exc).__name__}: {exc}); the held-out slice now counts as decided, "
             f"and the development ids it was checked against are in {dev_file}"
         ) from exc
+
+
+def _replay_root(args: argparse.Namespace, side: Literal["before", "after"]) -> Path:
+    """The ``--before-root`` or ``--after-root`` store, refused unless it is a directory."""
+    path = Path(str(getattr(args, f"{side}_root")))
+    if not path.is_dir():
+        raise CliError(
+            f"--{side}-root {path} is not a directory; pass the local store root the {side} arm "
+            "was replayed into"
+        )
+    return path
 
 
 def _record_audit(

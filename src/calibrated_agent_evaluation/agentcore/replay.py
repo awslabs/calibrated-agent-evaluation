@@ -173,6 +173,9 @@ def _labels_of(root: Path) -> dict[str, list[Label]]:
     from calibrated_agent_evaluation.backends.local import LocalBackend
     from calibrated_agent_evaluation.schema.serde import latest_verdicts
 
+    # Opening a store root that does not exist would create it; a root with no store has no label.
+    if not (root / "store.sqlite3").exists():
+        return {}
     with LocalBackend(root=root) as backend:
         return {
             t.trace_id: latest_verdicts(backend.get_scores(t.trace_id)) for t in backend.query()

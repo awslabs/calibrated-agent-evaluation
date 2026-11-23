@@ -224,6 +224,18 @@ def test_a_held_out_slice_that_shares_a_question_in_another_shape_is_refused(
     assert "h1-d-overlap" in str(refused.value)
 
 
+def test_the_judge_check_does_not_create_a_replay_root_that_does_not_exist(
+    h1: dict[str, Path], tmp_path: Path
+) -> None:
+    missing = tmp_path / "no-such-root"
+
+    _check(
+        missing, h1["treatment"], h1["development"], verdict_source="judge", judge_records=((), ())
+    )
+
+    assert not missing.exists()
+
+
 def test_one_trace_id_with_two_prompts_is_refused(h1: dict[str, Path], tmp_path: Path) -> None:
     def reword(doc: dict[str, Any]) -> None:
         doc["traces"][3]["input"] = {"prompt": "How many orders did store 03 ship this week?"}
