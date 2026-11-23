@@ -9,22 +9,26 @@ methods that exist on the real client (``create_trace_id``, ``start_span``,
 ``start_observation``, ``flush``, and the ``api.trace`` / ``api.score`` / ``api.score_v_2``
 REST resources). Because the stub mirrors the real surface, these tests exercise the real
 mapping code, not a fiction — and the binding to the live SDK is the opt-in integration
-test against the reusable Docker stack.
+test against the reusable Docker stack. Metadata goes through what the SDK and the server do to
+it, so a value the server hands back changed (a whole-number float as an integer) comes back
+changed from the stub too.
 
-Tests assert observable behavior — round-trip equality vs. a LocalBackend, recovered tags /
-seq / metadata fields, raised BackendError — never mock call counts (rubric rule 2).
+Tests assert observable behavior — round-trip parity with a LocalBackend, compared by the hash of
+the canonical JSON because ``==`` cannot tell ``149`` from ``149.0``, recovered tags / seq /
+metadata fields, raised BackendError — never mock call counts (rubric rule 2).
 """
 
 from __future__ import annotations
 
 import hashlib
+import json
 import threading
 import time
 from typing import Any, cast
 
 import pytest
 
-from _helpers import make_label, make_span, make_trace
+from _helpers import load_corpus_trace, make_label, make_span, make_trace, parity_sha256
 from calibrated_agent_evaluation.backends.langfuse import (
     EE_GATED_METHODS,
     LangfuseBackend,
@@ -41,6 +45,50 @@ def _backend(client: object) -> LangfuseBackend:
     return LangfuseBackend(cast("LangfuseLike", client))
 
 
+# --- what metadata goes through on its way to the server and back ------------------------
+
+
+def _js_number(text: str) -> int | float:
+    """A JSON number as the server holds it: JavaScript has one number type, so 149.0 is 149."""
+    value = float(text)
+    return int(value) if value.is_integer() else value
+
+
+def _server_json(text: str) -> Any:
+    return json.loads(text, parse_float=_js_number, parse_int=_js_number)
+
+
+def _exported(metadata: Any) -> dict[str, Any]:
+    """Trace or observation metadata as the SDK exports it, one span attribute per key.
+
+    Mirrors ``_flatten_and_serialize_metadata`` (``langfuse/_client/attributes.py``,
+    langfuse==3.15.0): a ``str`` or ``int`` value is sent as it is, any other as its JSON text.
+    """
+    return {
+        key: value if isinstance(value, str | int) else json.dumps(value)
+        for key, value in (metadata or {}).items()
+    }
+
+
+def _as_read_back(metadata: dict[str, Any]) -> dict[str, Any]:
+    """Metadata as the server returns it: it keeps each value as text and parses it on read.
+
+    A value string that is valid JSON comes back parsed, in the server's one number type, so a
+    dict sent as its JSON text returns as a dict with ``149`` where it held ``149.0``. Any other
+    string, such as a prefixed one, returns exactly as sent.
+    """
+
+    def read_back(value: Any) -> Any:
+        if not isinstance(value, str):
+            return value
+        try:
+            return _server_json(value)
+        except json.JSONDecodeError:
+            return value
+
+    return {key: read_back(value) for key, value in metadata.items()}
+
+
 # --- a stub mirroring the real langfuse v3 client surface --------------------------------
 
 
@@ -50,7 +98,7 @@ class _StubObservation:
     def __init__(self, store: _StoredTrace, obs_id: str, metadata: dict[str, Any]) -> None:
         self._store = store
         self.id = obs_id
-        self.metadata = metadata
+        self.metadata = _as_read_back(_exported(metadata))
 
     def update_trace(
         self,
@@ -69,7 +117,7 @@ class _StubObservation:
         if tags is not None:
             self._store.tags = list(dict.fromkeys([*self._store.tags, *tags]))
         if metadata is not None:
-            self._store.metadata = {**self._store.metadata, **metadata}
+            self._store.metadata = {**self._store.metadata, **_as_read_back(_exported(metadata))}
         return self
 
     def end(self) -> Any:
@@ -126,11 +174,14 @@ class _ScoreApi:
 
     def create(self, *, request: Any, request_options: Any = None) -> Any:
         # The real REST create answers synchronously with the new score's id and raises on a
-        # non-2xx (verified langfuse==3.15.0 against server 3.202.1).
-        doc = request.dict()
+        # non-2xx (verified langfuse==3.15.0 against server 3.202.1). The request goes as a JSON
+        # body, which the server parses with its one number type before it stores the metadata.
+        doc = _server_json(json.dumps(request.dict(), default=str))
         self._scores.setdefault(str(doc["traceId"]), []).append(
             _StoredScore(
-                str(doc["value"]), str(doc.get("comment") or ""), doc.get("metadata") or {}
+                str(doc["value"]),
+                str(doc.get("comment") or ""),
+                _as_read_back(doc.get("metadata") or {}),
             )
         )
         self.created += 1
@@ -235,46 +286,207 @@ def lf() -> LangfuseBackend:
 # --- both-worlds parity: Langfuse round-trip == Local round-trip ----------
 
 
-def test_trace_and_label_roundtrip_matches_local_backend(
-    lf: LangfuseBackend, corpus_clm: Trace, corpus_labels: list[Label], tmp_path
-) -> None:
-    crew_label = next(
-        lbl for lbl in corpus_labels if lbl.trace_id == "CLM-4471" and lbl.span_id is None
+# ORD-1002 holds amount_usd 149.0, a whole-number float, in a tool call and two tool results.
+_ROUND_TRIP_TRACES = ["CLM-4471", "ORD-1002"]
+
+
+def _label_on(trace_id: str, corpus_labels: list[Label]) -> Label:
+    """The gold trace-level label, or one expecting a whole-number float where gold has none."""
+    gold = next(lbl for lbl in corpus_labels if lbl.trace_id == trace_id and lbl.span_id is None)
+    if gold.expected is not None:
+        return gold
+    return make_label(
+        trace_id=trace_id,
+        critique="the refund went through for the wrong amount",
+        expected={"action": "REFUND_ISSUED", "amount_usd": 149.0},
     )
+
+
+@pytest.mark.parametrize("trace_id", _ROUND_TRIP_TRACES)
+def test_trace_and_label_roundtrip_matches_local_backend(
+    lf: LangfuseBackend, corpus_labels: list[Label], tmp_path, trace_id: str
+) -> None:
+    trace = load_corpus_trace(trace_id)
+    label = _label_on(trace_id, corpus_labels)
     # Langfuse world
-    lf.put_trace(corpus_clm)
-    lf.put_score(crew_label)
-    lf_trace = lf.get_trace("CLM-4471")
-    [lf_label] = lf.get_scores("CLM-4471")
+    lf.put_trace(trace)
+    lf.put_score(label)
+    lf_trace = lf.get_trace(trace_id)
+    [lf_label] = lf.get_scores(trace_id)
     # Local world
     local = LocalBackend(root=tmp_path / "store")
-    local.put_trace(corpus_clm)
-    local.put_score(crew_label)
-    local_trace = local.get_trace("CLM-4471")
-    [local_label] = local.get_scores("CLM-4471")
-    # parity: both worlds reconstruct the SAME normalized artifact as the original.
-    assert lf_trace == corpus_clm == local_trace
-    assert lf_label == crew_label == local_label
+    local.put_trace(trace)
+    local.put_score(label)
+    local_trace = local.get_trace(trace_id)
+    [local_label] = local.get_scores(trace_id)
+    # parity: both worlds reconstruct the SAME normalized artifact as the original, number types
+    # included, which only the hash of the canonical JSON tells apart.
+    assert parity_sha256(lf_trace) == parity_sha256(trace) == parity_sha256(local_trace)
+    assert parity_sha256(lf_label) == parity_sha256(label) == parity_sha256(local_label)
 
 
-def test_re_put_trace_is_idempotent_on_read(
-    lf: LangfuseBackend, corpus_clm: Trace, tmp_path
-) -> None:
+@pytest.mark.parametrize("trace_id", _ROUND_TRIP_TRACES)
+def test_re_put_trace_is_idempotent_on_read(lf: LangfuseBackend, tmp_path, trace_id: str) -> None:
     # The v3 OTel write path is append-only: re-putting the same trace_id mints fresh observation
     # ids for our deterministic span ids, so the server accumulates duplicate observations. And
     # api.trace.delete is async across two stores, so a delete-then-rewrite can't fix it (verified
     # live). get_trace therefore dedupes reconstructed spans by span_id — so a re-put stays
     # idempotent on read, matching LocalBackend's DELETE+INSERT upsert (both-worlds parity).
-    lf.put_trace(corpus_clm)
-    lf.put_trace(corpus_clm)  # duplicate write — the append-only hazard
-    lf.put_trace(corpus_clm)  # and again
-    got = lf.get_trace("CLM-4471")
-    assert len(got.spans) == len(corpus_clm.spans)  # deduped: not 3x the spans
+    trace = load_corpus_trace(trace_id)
+    lf.put_trace(trace)
+    lf.put_trace(trace)  # duplicate write — the append-only hazard
+    lf.put_trace(trace)  # and again
+    got = lf.get_trace(trace_id)
+    assert len(got.spans) == len(trace.spans)  # deduped: not 3x the spans
 
     local = LocalBackend(root=tmp_path / "store")
-    local.put_trace(corpus_clm)
-    local.put_trace(corpus_clm)
-    assert got == corpus_clm == local.get_trace("CLM-4471")  # parity holds after re-puts
+    local.put_trace(trace)
+    local.put_trace(trace)
+    # parity holds after re-puts
+    assert parity_sha256(got) == parity_sha256(trace) == parity_sha256(local.get_trace(trace_id))
+
+
+_PREFIX = "calibrated-agent-evaluation-json:"
+_SCORE_ENVELOPE_KEYS = (
+    "calibrated_agent_evaluation_label",
+    "calibrated_agent_evaluation_retraction",
+)
+
+
+def _amounts(trace: Trace) -> list[object]:
+    """Every amount_usd in the trace's tool calls, as the type it reads back as."""
+    return [
+        payload["amount_usd"]
+        for span in trace.spans
+        for call in span.tool_calls
+        for payload in (call.args, call.result)
+        if isinstance(payload, dict) and "amount_usd" in payload
+    ]
+
+
+def test_a_whole_number_float_survives_the_langfuse_round_trip(lf: LangfuseBackend) -> None:
+    trace = load_corpus_trace("ORD-1002")
+    kept = make_label(trace_id="ORD-1002", critique="kept", expected={"amount_usd": 149.0})
+    undone = make_label(trace_id="ORD-1002", critique="undone", expected={"amount_usd": 149.0})
+    lf.put_trace(trace)
+    lf.put_score(kept)
+    lf.put_score(undone)
+    lf.retract_score(undone)
+
+    got = lf.get_trace("ORD-1002")
+    [label] = lf.get_scores("ORD-1002")
+
+    assert _amounts(got) == [149.0, 149.0, 149.0]
+    assert all(type(amount) is float for amount in _amounts(got))
+    assert parity_sha256(got) == parity_sha256(trace)
+    assert label.expected is not None
+    assert type(label.expected["amount_usd"]) is float
+    # The retraction matched the label it was written for, so its tombstone hid exactly that one.
+    assert parity_sha256(label) == parity_sha256(kept)
+
+
+def _as_stored_before_the_prefix(client: StubLangfuseClient) -> None:
+    """Rewrite every stored envelope as the object the server made of an unprefixed write."""
+
+    def unprefixed(metadata: dict[str, Any]) -> dict[str, Any]:
+        return {
+            key: _server_json(value.removeprefix(_PREFIX))
+            if isinstance(value, str) and value.startswith(_PREFIX)
+            else value
+            for key, value in metadata.items()
+        }
+
+    for stored in client._traces.values():
+        stored.metadata = unprefixed(stored.metadata)
+        for obs in stored.observations:
+            obs.metadata = unprefixed(obs.metadata)
+    for scores in client._scores.values():
+        for score in scores:
+            score.metadata = unprefixed(score.metadata)
+
+
+def test_envelopes_stored_as_objects_before_the_prefix_still_read(
+    lf: LangfuseBackend, corpus_clm: Trace
+) -> None:
+    keep = make_label(trace_id="CLM-4471", outcome="FAIL", critique="kept")
+    gone = make_label(trace_id="CLM-4471", outcome="PASS", critique="retracted")
+    lf.put_trace(corpus_clm)
+    lf.put_score(keep)
+    lf.put_score(gone)
+    lf.retract_score(gone)
+    client = cast("StubLangfuseClient", lf._client)  # type: ignore[attr-defined]
+    [stored] = client._traces.values()
+    assert stored.metadata["calibrated_agent_evaluation_trace"].startswith(_PREFIX)
+
+    _as_stored_before_the_prefix(client)
+
+    assert isinstance(stored.metadata["calibrated_agent_evaluation_trace"], dict)
+    assert parity_sha256(lf.get_trace("CLM-4471")) == parity_sha256(corpus_clm)
+    assert lf.get_scores("CLM-4471") == [keep]
+    assert [t.trace_id for t in lf.scan().traces] == ["CLM-4471"]
+
+
+def _stored_metadata(client: StubLangfuseClient, key: str) -> list[dict[str, Any]]:
+    """Every stored metadata dict that holds ``key``: on traces, observations and scores."""
+    [stored] = client._traces.values()
+    holders = [stored.metadata, *(obs.metadata for obs in stored.observations)]
+    holders.extend(score.metadata for scores in client._scores.values() for score in scores)
+    return [metadata for metadata in holders if key in metadata]
+
+
+@pytest.mark.parametrize(
+    ("damage", "problem"),
+    [
+        ('{"trace_id": "P-7", ', "is not valid JSON"),
+        ('["not", "an", "object"]', "holds a JSON array, not an object"),
+    ],
+    ids=["truncated", "not-an-object"],
+)
+@pytest.mark.parametrize(
+    ("key", "remedy"),
+    [
+        ("calibrated_agent_evaluation_trace", "re-put the trace"),
+        ("calibrated_agent_evaluation_span", "re-put the trace"),
+        ("calibrated_agent_evaluation_label", "then put the label again"),
+        ("calibrated_agent_evaluation_retraction", "then retract the label again"),
+    ],
+    ids=["trace", "span", "label", "retraction"],
+)
+def test_a_prefixed_envelope_that_is_corrupt_is_a_backend_error(
+    lf: LangfuseBackend, key: str, remedy: str, damage: str, problem: str
+) -> None:
+    lf.put_trace(make_trace(trace_id="P-7", spans=[make_span(trace_id="P-7", span_id="P-7/r")]))
+    label = make_label(trace_id="P-7")
+    lf.put_score(label)
+    lf.retract_score(make_label(trace_id="P-7", critique="retracted"))
+    client = cast("StubLangfuseClient", lf._client)  # type: ignore[attr-defined]
+    for metadata in _stored_metadata(client, key):
+        metadata[key] = _PREFIX + damage
+
+    read = lf.get_scores if key in _SCORE_ENVELOPE_KEYS else lf.get_trace
+    with pytest.raises(BackendError) as refused:
+        read("P-7")
+
+    message = str(refused.value)
+    assert f"{key!r} is damaged" in message
+    assert f"the text after its {_PREFIX!r} prefix {problem}" in message
+    assert remedy in message
+
+
+def test_a_span_envelope_damaged_in_an_earlier_write_does_not_block_the_re_put(
+    lf: LangfuseBackend,
+) -> None:
+    trace = make_trace(trace_id="P-7", spans=[make_span(trace_id="P-7", span_id="P-7/r")])
+    lf.put_trace(trace)
+    client = cast("StubLangfuseClient", lf._client)  # type: ignore[attr-defined]
+    [earlier] = _stored_metadata(client, "calibrated_agent_evaluation_span")
+    earlier["calibrated_agent_evaluation_span"] = _PREFIX + "{"
+    with pytest.raises(BackendError, match="re-put the trace"):
+        lf.get_trace("P-7")
+
+    lf.put_trace(trace)
+
+    assert parity_sha256(lf.get_trace("P-7")) == parity_sha256(trace)
 
 
 def _two_span_trace(**over: object) -> Trace:

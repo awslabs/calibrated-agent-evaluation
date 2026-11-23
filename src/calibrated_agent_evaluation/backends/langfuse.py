@@ -27,8 +27,11 @@ The three locked adapter conventions:
 
 To guarantee the field-for-field round-trip on top of those *query* conventions, the
 full normalized artifact also rides in ``metadata``; tags are how you *find* a trace,
-metadata is how it is *reconstructed losslessly*. Nothing here leaks a Langfuse type up to
-the methodology plane: the surface is ``Trace`` / ``Label`` only.
+metadata is how it is *reconstructed losslessly*. Each such envelope is the text
+``calibrated-agent-evaluation-json:`` followed by the artifact's JSON, because Langfuse parses a
+metadata value that is plain JSON and hands back a whole-number float such as ``149.0`` as ``149``.
+Envelopes stored as objects, before the prefix, still read. Nothing here leaks a Langfuse type up
+to the methodology plane: the surface is ``Trace`` / ``Label`` only.
 
 The Langfuse client is taken by **injection** so unit tests run against a stub that mirrors
 the real surface; :meth:`LangfuseBackend.from_credentials` is the production path that builds
@@ -129,6 +132,71 @@ _WRITTEN_AT = "calibrated_agent_evaluation_written_at"
 # many spans it wrote; a read keeps only the latest generation's spans and refuses a short set.
 _GENERATION = "calibrated_agent_evaluation_generation"
 _SPAN_COUNT = "calibrated_agent_evaluation_span_count"
+# Each envelope is written as this prefix followed by its JSON. Langfuse keeps a metadata value as
+# text and parses one that is valid JSON when it is read back, in JavaScript's single number type,
+# so an envelope written as an object came back with 149 where the trace held 149.0, and the copy
+# read from Langfuse hashed, prompted and replayed differently from the local one. The prefixed
+# text is not JSON, so Langfuse hands it back exactly as written.
+_ENVELOPE_PREFIX = "calibrated-agent-evaluation-json:"
+# What to do about an envelope that cannot be read, by key. Only a trace's latest put is read, so a
+# re-put replaces a damaged trace or span envelope; scores are append-only, so a damaged one stays
+# until it is deleted in Langfuse.
+_DAMAGED_ENVELOPE_REMEDY = {
+    _TRACE_ENVELOPE: "re-put the trace to replace it",
+    _SPAN_ENVELOPE: "re-put the trace to replace it",
+    _LABEL_ENVELOPE: "delete that score in Langfuse, then put the label again",
+    _RETRACTION_ENVELOPE: "delete that score in Langfuse, then retract the label again",
+}
+_JSON_TYPE_NAMES = {list: "array", str: "string", int: "number", float: "number", bool: "boolean"}
+
+
+def _encoded_envelope(doc: dict[str, Any]) -> str:
+    """``doc`` as the metadata text Langfuse hands back exactly as it was written."""
+    return _ENVELOPE_PREFIX + json.dumps(doc, separators=(",", ":"))
+
+
+def _envelope(meta: dict[str, Any], key: str, where: str) -> Any:
+    """The envelope stored under ``key``, decoded; ``None`` when ``meta`` holds none.
+
+    Reads the prefixed text written now, and the object written before the prefix, which traces
+    and labels stored earlier still hold, with any whole-number float already read as an integer.
+
+    Args:
+        meta: The metadata of one Langfuse trace, observation or score.
+        key: The envelope key.
+        where: What the metadata belongs to, for the error message.
+
+    Raises:
+        BackendError: The value is prefixed text whose JSON is damaged or is not an object, or is
+            neither prefixed text nor an object.
+    """
+    value = meta.get(key)
+    if value is None or isinstance(value, dict):
+        return value
+    remedy = _DAMAGED_ENVELOPE_REMEDY[key]
+    if not (isinstance(value, str) and value.startswith(_ENVELOPE_PREFIX)):
+        raise BackendError(
+            f"Langfuse {where}: metadata {key!r} holds a {type(value).__name__}, not an envelope "
+            f"this library wrote; {remedy}"
+        )
+    try:
+        doc = json.loads(value.removeprefix(_ENVELOPE_PREFIX))
+    except json.JSONDecodeError as exc:
+        problem = f"is not valid JSON ({exc})"
+    else:
+        if isinstance(doc, dict):
+            return doc
+        problem = f"holds a JSON {_JSON_TYPE_NAMES.get(type(doc), 'null')}, not an object"
+    raise BackendError(
+        f"Langfuse {where}: metadata {key!r} is damaged: the text after its {_ENVELOPE_PREFIX!r} "
+        f"prefix {problem}; {remedy}"
+    )
+
+
+def _raw_id(raw: Any) -> str:
+    """The Langfuse id of a trace or observation read from the API."""
+    value = raw.get("id") if isinstance(raw, dict) else getattr(raw, "id", None)
+    return str(value)
 
 
 _stamp_lock = threading.Lock()  # guards _last_stamp, the only mutable state here
@@ -553,7 +621,7 @@ class LangfuseBackend:
         failures_before = self._export_tap.failures if self._export_tap is not None else 0
         doc = to_dict(trace)
         tags = self._dimension_tags(trace)
-        trace_envelope = {k: v for k, v in doc.items() if k != "spans"}
+        trace_envelope = _encoded_envelope({k: v for k, v in doc.items() if k != "spans"})
         generation = uuid.uuid4().hex
         trace_metadata = {
             _TRACE_ENVELOPE: trace_envelope,
@@ -593,7 +661,7 @@ class LangfuseBackend:
                     # seq persisted explicitly; full span (incl. tool_calls) in metadata.
                     metadata={
                         "seq": span.seq,
-                        _SPAN_ENVELOPE: to_dict(span),
+                        _SPAN_ENVELOPE: _encoded_envelope(to_dict(span)),
                         _GENERATION: generation,
                     },
                 )
@@ -627,7 +695,10 @@ class LangfuseBackend:
             value=label.outcome,
             comment=label.critique,
             # Bespoke Label fields (attribution, expected, …) ride in Score.metadata.
-            metadata={_LABEL_ENVELOPE: to_dict(label), _WRITTEN_AT: _written_at()},
+            metadata={
+                _LABEL_ENVELOPE: _encoded_envelope(to_dict(label)),
+                _WRITTEN_AT: _written_at(),
+            },
         )
 
     def retract_score(self, label: Label) -> None:
@@ -645,7 +716,10 @@ class LangfuseBackend:
             name=_RETRACTION_SCORE_NAME,
             value="RETRACTED",
             comment=f"retracts a {label.outcome} label",
-            metadata={_RETRACTION_ENVELOPE: to_dict(label), _WRITTEN_AT: _written_at()},
+            metadata={
+                _RETRACTION_ENVELOPE: _encoded_envelope(to_dict(label)),
+                _WRITTEN_AT: _written_at(),
+            },
         )
 
     def _create_score(
@@ -908,13 +982,15 @@ class LangfuseBackend:
             # family.
             puts: list[tuple[Label, str]] = []
             retracted_at: dict[str, str] = {}
+            where = f"score on trace {trace_id!r}"
             for score in self._list_all_scores(lf_trace_id):
                 meta = self._read_metadata(score)
                 written = str(meta.get(_WRITTEN_AT) or "")
                 if meta.get(_LABEL_ENVELOPE) is not None:
-                    puts.append((self._reconstruct_label(score), written))
+                    puts.append((self._reconstruct_label(score, where), written))
                 elif meta.get(_RETRACTION_ENVELOPE) is not None:
-                    key = label_identity(label_from_dict(meta[_RETRACTION_ENVELOPE]))
+                    retracted = _envelope(meta, _RETRACTION_ENVELOPE, where)
+                    key = label_identity(label_from_dict(retracted))
                     retracted_at[key] = max(retracted_at.get(key, ""), written)
         except Exception as exc:
             raise self._as_backend_error(exc, f"get_scores({trace_id!r})") from exc
@@ -988,7 +1064,7 @@ class LangfuseBackend:
 
     def _reconstruct_trace(self, raw: Any) -> Trace:
         meta = self._read_metadata(raw)
-        trace_doc = dict(meta.get(_TRACE_ENVELOPE, {}))
+        trace_doc = dict(_envelope(meta, _TRACE_ENVELOPE, f"trace {_raw_id(raw)}") or {})
         if not trace_doc:
             raise BackendError(
                 "Langfuse trace is missing the calibrated_agent_evaluation_trace metadata envelope"
@@ -1008,12 +1084,14 @@ class LangfuseBackend:
         unenveloped = 0
         for obs in observations or []:
             obs_meta = self._read_metadata(obs)
-            span_doc = obs_meta.get(_SPAN_ENVELOPE)
-            if span_doc is None:
+            if obs_meta.get(_SPAN_ENVELOPE) is None:
                 unenveloped += 1
                 continue
             if generation is not None and str(obs_meta.get(_GENERATION)) != str(generation):
-                continue  # an earlier put's span
+                # An earlier put's span, left unread, so a damaged one cannot block a re-put.
+                continue
+            where = f"trace {trace_doc.get('trace_id')!r}, observation {_raw_id(obs)}"
+            span_doc = _envelope(obs_meta, _SPAN_ENVELOPE, where)
             by_span_id[span_doc["span_id"]] = span_doc
         skipped = (
             f"; {unenveloped} observation(s) carried no {_SPAN_ENVELOPE} envelope"
@@ -1044,8 +1122,8 @@ class LangfuseBackend:
             ) from exc
         return trace
 
-    def _reconstruct_label(self, raw: Any) -> Label:
-        label_doc = self._read_metadata(raw).get(_LABEL_ENVELOPE)
+    def _reconstruct_label(self, raw: Any, where: str) -> Label:
+        label_doc = _envelope(self._read_metadata(raw), _LABEL_ENVELOPE, where)
         if label_doc is None:
             raise BackendError(
                 "Langfuse score is missing the calibrated_agent_evaluation_label metadata envelope"

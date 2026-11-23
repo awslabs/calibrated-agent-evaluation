@@ -9,6 +9,8 @@ from typing import Any
 
 import pytest
 
+from calibrated_agent_evaluation.agentcore.datasets_codec import content_digest
+from calibrated_agent_evaluation.backends.base import TraceStoreBackend
 from calibrated_agent_evaluation.scenarios.build import (
     CONFLICTING_EXPECTED,
     LABELED_PASSING,
@@ -256,3 +258,27 @@ def test_expected_comes_from_each_raters_newest_label_that_records_one() -> None
 
     assert scenario.calibrated_agent_evaluation.expected == DENIED
     assert scenario.turns[0].expected_response == expected_text(DENIED)
+
+
+def test_a_whole_number_float_in_expected_builds_the_same_slice_and_digest_from_either_store(
+    either_store: TraceStoreBackend,
+) -> None:
+    # A store that hands 149.0 back as 149 changes the expected response text, so the slice it
+    # builds gets another content digest and would publish as another dataset.
+    refunded = {"action": "REFUND_ISSUED", "amount_usd": 149.0}
+    source = trace("ORD-149")
+    label = _label("ORD-149", "FAIL", expected=refunded)
+    either_store.put_trace(source)
+    either_store.put_score(label)
+
+    from_store = build_slice(
+        [either_store.get_trace("ORD-149")], {"ORD-149": either_store.get_scores("ORD-149")}
+    )
+    from_source = build_slice([source], {"ORD-149": [label]})
+
+    assert _scenario(from_store, "ORD-149").turns[0].expected_response == (
+        '{"action":"REFUND_ISSUED","amount_usd":149.0}'
+    )
+    assert from_store.slice is not None
+    assert from_source.slice is not None
+    assert content_digest(from_store.slice) == content_digest(from_source.slice)

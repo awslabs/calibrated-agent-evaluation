@@ -62,6 +62,14 @@ An unreachable host fails at once with an error that names the host, before any 
 empty result from it. Langfuse writes are asynchronous; a command waits for each write to become readable before the
 next command depends on it.
 
+The library keeps each trace, span and label in Langfuse metadata as one string,
+`calibrated-agent-evaluation-json:` followed by its JSON, and the Langfuse UI shows it as that
+string. Langfuse parses a metadata value that is plain JSON and returns a whole-number float, such
+as an `amount_usd` of `149.0`, as `149`. The prefix keeps the value as written, so a trace read
+from Langfuse hashes, prompts and replays the same as the local copy. Traces and labels that an
+earlier version stored still read, with such numbers as integers. Put a trace again to store it
+exactly.
+
 From Python:
 
 ```python

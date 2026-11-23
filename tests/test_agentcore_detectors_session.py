@@ -272,15 +272,19 @@ import sys
 sys.path.insert(0, sys.argv[1])
 from _helpers import load_corpus_trace
 from calibrated_agent_evaluation.agentcore.detectors.session import session_json, trace_to_session
-for trace_id in ("ORD-1001", "CLM-4471"):
+for trace_id in sys.argv[2:]:
     sys.stdout.buffer.write(session_json(trace_to_session(load_corpus_trace(trace_id))).encode())
     sys.stdout.buffer.write(b"\\n")
 """
 
 
+# ORD-1002 holds a whole-number float (amount_usd 149.0), which the session keeps as written.
+_SESSION_TRACE_IDS = ("ORD-1001", "ORD-1002", "CLM-4471")
+
+
 def _sessions_printed_under_hash_seed(seed: str) -> bytes:
     done = subprocess.run(
-        [sys.executable, "-c", _PRINT_SESSIONS, str(TESTS_DIR)],
+        [sys.executable, "-c", _PRINT_SESSIONS, str(TESTS_DIR), *_SESSION_TRACE_IDS],
         env={**os.environ, "PYTHONHASHSEED": seed},
         capture_output=True,
         check=True,
@@ -291,7 +295,7 @@ def _sessions_printed_under_hash_seed(seed: str) -> bytes:
 def test_a_converted_session_serializes_the_same_in_every_process() -> None:
     in_process = b"".join(
         session_json(trace_to_session(load_corpus_trace(trace_id))).encode() + b"\n"
-        for trace_id in ("ORD-1001", "CLM-4471")
+        for trace_id in _SESSION_TRACE_IDS
     )
 
     seed_one = _sessions_printed_under_hash_seed("1")

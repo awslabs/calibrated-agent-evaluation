@@ -31,7 +31,7 @@ from strands_evals.detectors.chunking import would_exceed_context
 from strands_evals.detectors.prompt_templates.failure_detection import failure_detection_v0
 
 from _detector_fakes import ScriptedModel, spy_connections
-from _helpers import FIXTURES, make_span, make_tool_call, make_trace
+from _helpers import FIXTURES, load_corpus_trace, make_span, make_tool_call, make_trace
 from calibrated_agent_evaluation.agentcore.detectors import detect
 from calibrated_agent_evaluation.agentcore.detectors.detect import FailureDetector
 from calibrated_agent_evaluation.agentcore.detectors.session import (
@@ -49,6 +49,7 @@ from calibrated_agent_evaluation.agentcore.errors import (
     DetectorSessionTooLarge,
     SessionConversionError,
 )
+from calibrated_agent_evaluation.backends.base import TraceStoreBackend
 from calibrated_agent_evaluation.execute import CassetteMiss, CassetteModelMismatch, Mode
 from calibrated_agent_evaluation.normalize import OTelSpans, normalize
 from calibrated_agent_evaluation.schema.types import Trace
@@ -928,6 +929,27 @@ def test_a_detection_identifies_the_trace_and_its_time_source(corpus_ord: Trace)
         == hashlib.sha256(canonical_json(corpus_ord.model_dump(mode="json")).encode()).hexdigest()
     )
     assert recorded.trace_sha256 != from_fixture.trace_sha256
+
+
+# ORD-1002 holds amount_usd 149.0, a whole-number float, which a store can hand back as 149.
+@pytest.mark.parametrize("trace_id", ["ORD-1001", "ORD-1002", "CLM-4471"])
+def test_trace_sha256_is_the_same_for_a_trace_read_from_either_store(
+    either_store: TraceStoreBackend, trace_id: str
+) -> None:
+    original = load_corpus_trace(trace_id)
+    either_store.put_trace(original)
+    store_detector, store_model = _detector(_answer())
+    fixture_detector, fixture_model = _detector(_answer())
+
+    from_store = store_detector.detect(either_store.get_trace(trace_id))
+    from_fixture = fixture_detector.detect(original)
+
+    assert from_store.trace_sha256 == from_fixture.trace_sha256
+    assert from_fixture.trace_sha256 == (
+        hashlib.sha256(canonical_json(original.model_dump(mode="json")).encode()).hexdigest()
+    )
+    # The prompt is what the cassette keys a recording by, so it must not depend on the store.
+    assert store_model.calls == fixture_model.calls
 
 
 def test_the_live_call_limit_reaches_the_caller_through_the_vendor(

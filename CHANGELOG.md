@@ -16,6 +16,15 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   `JudgeNotAdmittedError` (exit 1). Before, `judge` refused to score with an unadmitted judge, but
   `run` gated whatever judge verdicts were in scope.
 
+### Fixed
+
+- The Langfuse store keeps each trace, span and label in metadata as a string that starts with
+  `calibrated-agent-evaluation-json:`, so a whole-number float such as `149.0` reads back as
+  written. Langfuse parsed the envelopes the library wrote as JSON and returned such numbers as
+  integers, so a trace read from Langfuse gave the failure detector another prompt and cassette
+  key, and gave `Evaluate` another request and a dataset slice another digest, than the local copy.
+  Envelopes stored before still read; a damaged prefixed envelope raises `BackendError`.
+
 ## [0.1.0] - 2026-11-24
 
 The first public release.
