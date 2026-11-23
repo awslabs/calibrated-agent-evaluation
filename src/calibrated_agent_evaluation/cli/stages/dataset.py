@@ -142,14 +142,15 @@ def _store(args: argparse.Namespace) -> tuple[list[Trace], dict[str, list[Label]
 
 
 def _answers(args: argparse.Namespace) -> StageOutcome:
-    from calibrated_agent_evaluation.scenarios.build import starter_key
+    from calibrated_agent_evaluation.scenarios.build import left_out_of_key, starter_key
     from calibrated_agent_evaluation.scenarios.slicefile import write_json_model
 
     _refuse_existing_out(args)
     traces, labels, skipped = _store(args)
     key = starter_key(traces, labels, args.failure_mode)
     if not key.by_failure_mode:
-        raise CliError(_nothing_in_scope(args, len(traces)))
+        left_out = left_out_of_key(traces, labels, args.failure_mode)
+        raise CliError(_nothing_in_scope(args, len(traces), left_out))
     out = Path(args.out)
     write_json_model(out, key, force=bool(args.force))
     modes = list(key.by_failure_mode)
@@ -187,7 +188,8 @@ def _build(args: argparse.Namespace) -> StageOutcome:
     traces, labels, skipped = _store(args)
     result = build_slice(traces, labels, key, args.failure_mode)
     if result.slice is None:
-        raise CliError(_nothing_in_scope(args, len(traces)) + _left_out_text(result.left_out))
+        left_out = {**result.passed_over, **result.left_out}
+        raise CliError(_nothing_in_scope(args, len(traces), left_out))
     built: DatasetSlice = result.slice
     if previous is not None and previous.published is not None:
         built = DatasetSlice(
@@ -327,19 +329,29 @@ def _outcome(summary: list[str], detail: list[str]) -> StageOutcome:
     )
 
 
-def _nothing_in_scope(args: argparse.Namespace, n_traces: int) -> str:
+def _nothing_in_scope(
+    args: argparse.Namespace, n_traces: int, left_out: dict[str, list[str]]
+) -> str:
+    """The refusal when nothing in scope qualifies, naming each trace left out and why."""
+    from calibrated_agent_evaluation.cli.scope import scope_note
+
+    scope = scope_note(args, n_traces)
     if args.failure_mode:
-        return (
-            f"no trace-level human FAIL label with failure mode {args.failure_mode!r} on "
-            f"{n_traces} stored trace(s) is agreed by every rater, so there is nothing to build; "
-            "check the mode name (`calibrated-agent-evaluation dataset answers` lists the modes "
-            "in scope)"
+        refusal = (
+            f"no trace-level human FAIL label with failure mode {args.failure_mode!r} on {scope} "
+            "is agreed by every rater, so there is nothing to build; check the mode name "
+            "(`calibrated-agent-evaluation dataset answers` lists the modes in scope)"
         )
-    return (
-        f"no trace-level human FAIL label on {n_traces} stored trace(s) is agreed by every rater, "
-        "so there is nothing to build; label failures with `calibrated-agent-evaluation label "
-        "--serve` first"
-    )
+    else:
+        refusal = (
+            f"no trace-level human FAIL label on {scope} is agreed by every rater, so there is "
+            "nothing to build; label failures with `calibrated-agent-evaluation label --serve` "
+            "first"
+        )
+    n_left = sum(len(ids) for ids in left_out.values())
+    if not n_left:
+        return refusal
+    return f"{refusal}. Left out {n_left} trace(s):{_left_out_text(left_out)}"
 
 
 def _left_out_text(left_out: dict[str, list[str]]) -> str:

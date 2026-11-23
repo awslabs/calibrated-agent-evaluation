@@ -11,9 +11,14 @@ import pytest
 
 from calibrated_agent_evaluation.scenarios.build import (
     CONFLICTING_EXPECTED,
+    LABELED_PASSING,
+    NO_FAILURE_MODE,
+    NO_HUMAN_LABEL,
+    OTHER_FAILURE_MODE,
     RATERS_DISAGREE,
     build_slice,
     expected_text,
+    left_out_of_key,
 )
 from calibrated_agent_evaluation.scenarios.errors import ScenarioError
 from calibrated_agent_evaluation.scenarios.types import AnswerKey, PredefinedScenario
@@ -173,6 +178,29 @@ def test_conflicting_traces_are_left_out_and_named() -> None:
     }
     assert result.slice is not None
     assert [s.scenario_id for s in result.slice.scenarios] == ["AGREED"]
+
+
+def test_traces_that_are_no_agreed_fail_are_passed_over_by_reason() -> None:
+    labels = {
+        "PASSED": [_label("PASSED", "PASS")],
+        "SPAN-ONLY": [_label("SPAN-ONLY", "FAIL", span_id="s1")],
+        "LOOKUP": [_label("LOOKUP", "FAIL", mode=LOOKUP)],
+        "DISPUTED": [_label("DISPUTED", "FAIL"), _label("DISPUTED", "PASS", rater="bo")],
+    }
+    traces = [trace(t) for t in ("PASSED", "SPAN-ONLY", "UNLABELED", "LOOKUP", "DISPUTED")]
+
+    result = build_slice(traces, labels, failure_mode=POLICY)
+
+    assert result.slice is None
+    assert result.passed_over == {
+        LABELED_PASSING: ["PASSED"],
+        NO_HUMAN_LABEL: ["SPAN-ONLY", "UNLABELED"],
+        OTHER_FAILURE_MODE: ["LOOKUP"],
+    }
+    assert result.left_out == {RATERS_DISAGREE: ["DISPUTED"]}
+    # A starter key also passes over an agreed FAIL whose labels name no failure mode.
+    no_mode = {"NO-MODE": [_label("NO-MODE", "FAIL", mode=None)]}
+    assert left_out_of_key([trace("NO-MODE")], no_mode) == {NO_FAILURE_MODE: ["NO-MODE"]}
 
 
 def test_a_raters_relabel_to_pass_removes_the_trace() -> None:

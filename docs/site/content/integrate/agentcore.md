@@ -538,7 +538,7 @@ The messages below are specific to AgentCore. The rest are on
 
 | You see | Why | Do |
 | --- | --- | --- |
-| `there is nothing to build` | no trace in scope has a trace-level human FAIL that every rater agrees on | label failures first (`calibrated-agent-evaluation label --serve`); with `--failure-mode`, check the name against `calibrated-agent-evaluation dataset answers` |
+| `there is nothing to build` | no trace in scope has a trace-level human FAIL that every rater agrees on; the message names each trace it left out and why (no human label, PASS, or a FAIL with another failure mode) | label failures first (`calibrated-agent-evaluation label --serve`); with `--failure-mode`, check the name against `calibrated-agent-evaluation dataset answers` |
 | `left out ... their raters disagree` or `recorded different expected outputs` | two raters' newest labels on a trace conflict | adjudicate the trace, then build again |
 | `gives different expected tool orders for failure modes that share a trace` | a trace has two failure modes whose answer-key entries name different tool orders | set that trace's `expected_trajectory` under `by_trace` |
 | `Dataset name ... is not allowed` | AgentCore names allow 1 to 48 letters, digits and underscores, starting with a letter | use a name like `orderbot_regressions` (no hyphens) |

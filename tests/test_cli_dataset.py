@@ -139,19 +139,63 @@ def test_filter_with_no_matching_failures_is_refused(corpus_root, tmp_path, caps
     err = capsys.readouterr().err
     assert "'misread_amount'" in err
     assert "check the mode name" in err
+    # Every stored trace is named with the reason it was left out: the four agreed FAILs carry
+    # other modes (misread_amount is only ever span-level), and the other two are PASS.
+    assert "Left out 6 trace(s):" in err
+    assert "4 because no FAIL label on them names that failure mode (" in err
+    assert "2 because their raters' newest trace-level labels are PASS (" in err
+    assert all(trace_id in err for trace_id in CORPUS)
     assert not out.exists()
 
 
-def test_build_refuses_when_no_failure_is_in_scope(tmp_path, capsys):
+@pytest.mark.parametrize("action", ["answers", "build"])
+def test_build_refuses_when_no_failure_is_in_scope(tmp_path, capsys, action):
     root = tmp_path / "store"
     with LocalBackend(root=root) as backend:
         backend.put_trace(trace("ORD-OK"))
+        backend.put_trace(trace("ORD-NEW"))
         backend.put_score(
             Label(trace_id="ORD-OK", span_id=None, kind="human", outcome="PASS", critique="fine")
         )
 
-    assert _dataset(root, "build", "--out", str(tmp_path / "s.json")) != EXIT_OK
-    assert "nothing to build" in capsys.readouterr().err
+    assert _dataset(root, action, "--out", str(tmp_path / "out.json")) != EXIT_OK
+
+    err = capsys.readouterr().err
+    assert "nothing to build" in err
+    assert "on 2 stored trace(s)" in err
+    assert "Left out 2 trace(s):" in err
+    assert "1 because their raters' newest trace-level labels are PASS (ORD-OK)" in err
+    assert "1 because they have no trace-level human label (ORD-NEW)" in err
+    assert not (tmp_path / "out.json").exists()
+
+
+@pytest.mark.parametrize("action", ["answers", "build"])
+def test_a_trace_with_nothing_to_build_is_named_under_the_trace_flag(
+    corpus_root, tmp_path, capsys, action
+):
+    out = tmp_path / "out.json"
+
+    assert _dataset(corpus_root, action, "--trace", "ORD-1002", "--out", str(out)) != EXIT_OK
+
+    err = capsys.readouterr().err
+    assert "on trace 'ORD-1002' is agreed by every rater" in err
+    assert "stored trace(s)" not in err
+    assert "1 because their raters' newest trace-level labels are PASS (ORD-1002)" in err
+    assert not out.exists()
+
+
+def test_an_answer_key_with_no_failure_mode_names_the_fails_that_carry_none(tmp_path, capsys):
+    root = tmp_path / "store"
+    with LocalBackend(root=root) as backend:
+        backend.put_trace(trace("ORD-BAD"))
+        backend.put_score(
+            Label(trace_id="ORD-BAD", span_id=None, kind="human", outcome="FAIL", critique="wrong")
+        )
+
+    assert _dataset(root, "answers", "--out", str(tmp_path / "key.json")) != EXIT_OK
+
+    assert "1 because their FAIL labels name no failure mode" in capsys.readouterr().err
+    assert not (tmp_path / "key.json").exists()
 
 
 @pytest.mark.parametrize(
