@@ -662,3 +662,87 @@ def test_the_audit_statements_add_no_list_write_or_trace_read() -> None:
     assert not any(
         a.split(":")[1].startswith(("List", "Create", "Update", "Delete", "Start")) for a in granted
     )
+
+
+# --- what CloudFormation and IAM accept -----------------------------------------------------------
+
+# CloudFormation refuses a template whose Description is over 1,024 bytes, or a template body sent
+# inline (`--template-body`) over 51,200 bytes; IAM refuses a role Description over 1,000
+# characters.
+_STACK_DESCRIPTION_BYTES = 1024
+_TEMPLATE_BODY_BYTES = 51_200
+_ROLE_DESCRIPTION_CHARACTERS = 1000
+_INFRA_TEMPLATES = sorted(_TEMPLATE.parent.glob("*.yaml"))
+
+
+def _length_violations(body: str) -> list[str]:
+    """Every limit the template ``body`` is over: its size, its Description, a role Description."""
+    problems: list[str] = []
+    size = len(body.encode("utf-8"))
+    if size > _TEMPLATE_BODY_BYTES:
+        problems.append(f"template body: {size} bytes, over {_TEMPLATE_BODY_BYTES}")
+    template = yaml.load(body, Loader=_CfnLoader)
+    described = len(str(template.get("Description", "")).encode("utf-8"))
+    if described > _STACK_DESCRIPTION_BYTES:
+        problems.append(f"Description: {described} bytes, over {_STACK_DESCRIPTION_BYTES}")
+    for name, resource in (template.get("Resources") or {}).items():
+        if resource.get("Type") != "AWS::IAM::Role":
+            continue
+        role = (resource.get("Properties") or {}).get("Description")
+        if isinstance(role, str) and len(role) > _ROLE_DESCRIPTION_CHARACTERS:
+            problems.append(
+                f"{name} Description: {len(role)} characters, over {_ROLE_DESCRIPTION_CHARACTERS}"
+            )
+    return problems
+
+
+def test_every_template_under_infra_fits_cloudformations_size_limits() -> None:
+    assert _INFRA_TEMPLATES
+    found = {path.name: _length_violations(path.read_text()) for path in _INFRA_TEMPLATES}
+    assert found == {path.name: [] for path in _INFRA_TEMPLATES}
+
+
+@pytest.mark.parametrize(
+    ("where", "limit"),
+    [("stack", _STACK_DESCRIPTION_BYTES), ("role", _ROLE_DESCRIPTION_CHARACTERS)],
+)
+def test_the_stack_and_role_descriptions_stay_within_their_length_limits(
+    where: str, limit: int
+) -> None:
+    """Each phrase the descriptions must hold adds length; together they must still deploy."""
+    template = _template()
+    description = (
+        template["Description"]
+        if where == "stack"
+        else template["Resources"]["LiveTestRole"]["Properties"]["Description"]
+    )
+    assert len(description.encode("utf-8")) <= limit
+
+
+def _long_stack_description(template: dict[str, Any]) -> None:
+    template["Description"] = "x" * (_STACK_DESCRIPTION_BYTES + 1)
+
+
+def _long_role_description(template: dict[str, Any]) -> None:
+    properties = template["Resources"]["LiveTestRole"]["Properties"]
+    properties["Description"] = "x" * (_ROLE_DESCRIPTION_CHARACTERS + 1)
+
+
+def _long_body(template: dict[str, Any]) -> None:
+    template.setdefault("Metadata", {})["Padding"] = "x" * _TEMPLATE_BODY_BYTES
+
+
+@pytest.mark.parametrize(
+    ("change", "flagged"),
+    [
+        (_long_stack_description, "Description: 1025 bytes, over 1024"),
+        (_long_role_description, "LiveTestRole Description: 1001 characters, over 1000"),
+        (_long_body, "template body: "),
+    ],
+    ids=["stack-description", "role-description", "body"],
+)
+def test_a_template_over_a_length_limit_is_flagged(change: Any, flagged: str) -> None:
+    template = _template()
+    change(template)
+    [problem] = _length_violations(yaml.safe_dump(template, sort_keys=False))
+    assert problem.startswith(flagged)
