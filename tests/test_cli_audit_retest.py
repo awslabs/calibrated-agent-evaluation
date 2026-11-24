@@ -679,6 +679,24 @@ def test_a_before_or_after_root_that_does_not_exist_is_refused_naming_it_and_is_
     assert _audits(root) == []
 
 
+def test_a_development_root_that_does_not_exist_is_refused_as_not_a_directory(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    root, h1 = _judged(tmp_path, monkeypatch, "records-certified")
+    missing = tmp_path / "no-such-development-root"
+    args = [*_args(h1.before, h1.after, h1)[:4], "--development-root", str(missing)]
+    capsys.readouterr()
+
+    assert _retest(root, args, "--verdicts", "human") == EXIT_DOMAIN_ERROR
+
+    err = capsys.readouterr().err
+    assert f"--development-root {missing} is not a directory" in err
+    assert "holds no trace" not in err
+    assert not missing.exists()
+    assert _improves(root) == []
+    assert _audits(root) == []
+
+
 def test_a_failure_mode_judged_by_two_raters_is_refused(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:

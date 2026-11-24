@@ -607,8 +607,9 @@ def _retest(args: argparse.Namespace) -> StageOutcome:
     args.verdicts = verdict_source
     root = _root(args)
     # Ahead of every check: a later one opens the stores, and a mistyped path would surface as a
-    # pairing problem.
+    # pairing problem, or as a development store that holds no trace.
     before_root, after_root = _replay_root(args, "before"), _replay_root(args, "after")
+    _development_root(args)
     read: list[Any] | None = None
     if getattr(args, "ab_test_id", None):
         claim, before_arm, after_arm, read, development = _ab_subject(args, root)
@@ -694,6 +695,16 @@ def _replay_root(args: argparse.Namespace, side: Literal["before", "after"]) -> 
             "was replayed into"
         )
     return path
+
+
+def _development_root(args: argparse.Namespace) -> None:
+    """Refuse a ``--development-root`` that is not a directory; one not given is checked later."""
+    given = getattr(args, "development_root", None)
+    if given and not Path(str(given)).is_dir():
+        raise CliError(
+            f"--development-root {given} is not a directory; pass the local store root that "
+            "holds the traces the change was developed on"
+        )
 
 
 def _record_audit(
