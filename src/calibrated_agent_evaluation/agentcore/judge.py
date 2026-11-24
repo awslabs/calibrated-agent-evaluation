@@ -164,11 +164,17 @@ def _qualified_lambda(config: dict[str, Any]) -> str | None:
     Only a version-qualified ARN (``…:function:name:3``) pins the code that was certified; an
     unqualified ARN or a ``$LATEST``/alias qualifier can be repointed, so it cannot be certified.
     """
-    arn = ((config.get("codeBased") or {}).get("lambdaConfig") or {}).get("lambdaArn")
-    if not isinstance(arn, str) or ":" not in arn:
+    arn = _lambda_arn(config)
+    if arn is None or ":" not in arn:
         return None
     qualifier = arn.rsplit(":", 1)[-1]
     return arn if qualifier.isdigit() else None
+
+
+def _lambda_arn(config: dict[str, Any]) -> str | None:
+    """A ``CustomCode`` evaluator's Lambda ARN as its configuration gives it, qualified or not."""
+    arn = ((config.get("codeBased") or {}).get("lambdaConfig") or {}).get("lambdaArn")
+    return arn if isinstance(arn, str) and arn else None
 
 
 def _rating_scale(config: dict[str, Any]) -> tuple[ScaleValue, ...]:
@@ -279,11 +285,17 @@ def require_calibratable(judge: AgentCoreJudge) -> None:
     score gate refuses it like any uncertified judge. This check makes the reason explicit rather
     than a bare "no calibration": an evaluator type AWS can change, or, for a ``CustomCode``
     evaluator, a Lambda function not pinned to a published version, whose code its owner can
-    change. Calibrating an AgentCore judge and attaching it online call it before any billed call.
+    change, or no Lambda function named at all. Calibrating an AgentCore judge and attaching it
+    online call it before any billed call.
     """
     if judge.calibratability is not CalibratabilityClass.ADVISORY_ONLY:
         return
-    if judge.evaluator_type == "CustomCode":
+    if judge.evaluator_type == "CustomCode" and judge.lambda_arn is None:
+        reason = (
+            "but its configuration names no Lambda function, so no published version pins the "
+            "code that decides its verdicts"
+        )
+    elif judge.evaluator_type == "CustomCode":
         # Its Lambda is unqualified, $LATEST or an alias: the function's owner, not AWS, can
         # change the code that decides its verdicts.
         reason = (
@@ -376,6 +388,9 @@ class AgentCoreJudge:
     config_digest: str
     pinned_model: str | None = None
     lambda_version_arn: str | None = None
+    # The Lambda ARN a CustomCode evaluator's configuration names, pinned or not; None when it
+    # names none. Only says why such an evaluator stays advisory; the fingerprint leaves it out.
+    lambda_arn: str | None = None
     rating_scale: tuple[ScaleValue, ...] = ()
     # The evaluator (or a derived evaluator's base) scores failures high, so its outcome is flipped.
     inverted: bool = False
@@ -475,6 +490,7 @@ def judge_from_evaluator(
         config_digest=config_digest(evaluator),
         pinned_model=_pinned_model(config),
         lambda_version_arn=_qualified_lambda(config),
+        lambda_arn=_lambda_arn(config),
         rating_scale=_rating_scale(scoring),
         inverted=inverted,
         base_updated_at=base_updated_at,

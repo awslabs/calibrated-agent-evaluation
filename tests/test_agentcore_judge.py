@@ -308,6 +308,29 @@ def test_a_customcode_evaluator_on_an_unpublished_lambda_is_refused_naming_the_l
     assert message.endswith(_NEXT_STEP)
 
 
+@pytest.mark.parametrize(
+    "config",
+    [{}, {"codeBased": {}}, {"codeBased": {"lambdaConfig": {"lambdaArn": ""}}}],
+    ids=["no-code-config", "no-lambda-config", "empty-arn"],
+)
+def test_a_customcode_evaluator_naming_no_lambda_is_refused_saying_it_names_none(
+    config: dict[str, Any],
+) -> None:
+    judge = judge_from_evaluator(
+        "code-judge",
+        _evaluator(
+            evaluatorId="code_no_lambda", evaluatorType="CustomCode", evaluatorConfig=config
+        ),
+    )
+    with pytest.raises(AgentCoreAdvisoryOnly) as refused:
+        require_calibratable(judge)
+    assert str(refused.value) == (
+        "evaluator 'code_no_lambda' is 'CustomCode', but its configuration names no Lambda "
+        "function, so no published version pins the code that decides its verdicts; it stays "
+        f"advisory and cannot be certified or used as a gate. {_NEXT_STEP}"
+    )
+
+
 def test_the_builtin_advisory_reason_still_names_aws() -> None:
     advisory = judge_from_evaluator(
         "built-in-judge", _evaluator(evaluatorType="Builtin", evaluatorConfig={})

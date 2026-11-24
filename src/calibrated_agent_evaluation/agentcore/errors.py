@@ -86,9 +86,9 @@ class AgentCoreAdvisoryOnly(AgentCoreError):
 
     Built-in and third-party evaluators have no version that pins their behaviour (AWS can change
     them without notice), and a CustomCode evaluator on a Lambda function not pinned to a published
-    version runs whatever code the function's owner deploys, so they stay advisory and are refused
-    at certification; only a Custom / pinned CustomDerived / pinned CustomCode evaluator can be
-    certified.
+    version runs whatever code the function's owner deploys (one that names no function has no
+    version at all), so they stay advisory and are refused at certification; only a Custom /
+    pinned CustomDerived / pinned CustomCode evaluator can be certified.
     """
 
 
