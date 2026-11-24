@@ -353,12 +353,15 @@ def _check_execution_flags(args: argparse.Namespace, name: str) -> None:
             if getattr(args, dest, None) is None:
                 continue
             if name == "code":
-                why = "this run scores on the local sandbox; add --sandbox agentcore to run there"
+                why = (
+                    "this run scores on the local sandbox; add --sandbox agentcore to run there, "
+                    f"or drop {flag}"
+                )
             else:
-                why = f"--scorer {name} runs locally and never calls AWS"
+                why = f"--scorer {name} runs locally and never calls AWS; drop {flag}"
             raise UsageError(
-                f"{flag} applies only to --sandbox agentcore (the Code Interpreter run), and "
-                f"{why}, or drop {flag}"
+                f"{flag} applies only to --sandbox agentcore (the Code Interpreter run of "
+                f"--scorer code), and {why}"
             )
     if name in _EXECUTION_SCORERS:
         if getattr(args, "key", None) is not None:

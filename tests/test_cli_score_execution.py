@@ -538,22 +538,34 @@ def test_agentcore_only_flags_are_refused_without_sandbox_agentcore(
     root, spec = _one_code_trace(tmp_path)
     assert _score_code(root, spec, flag, value) == EXIT_USAGE
     err = capsys.readouterr().err
-    assert f"{flag} applies only to --sandbox agentcore" in err
-    assert "add --sandbox agentcore" in err
+    assert (
+        f"{flag} applies only to --sandbox agentcore (the Code Interpreter run of --scorer "
+        "code), and this run scores on the local sandbox; add --sandbox agentcore to run there, "
+        f"or drop {flag}\n"
+    ) in err
     assert _code_scores(root, "c1") == []
 
 
 @pytest.mark.parametrize(("flag", "value"), _AGENTCORE_ONLY)
-def test_agentcore_only_flags_are_refused_for_the_sql_scorer(tmp_path, capsys, flag, value):
+@pytest.mark.parametrize("scorer", ["sql", "exact"])
+def test_agentcore_only_flags_are_refused_for_a_scorer_that_never_calls_aws(
+    tmp_path, capsys, flag, value, scorer
+):
+    """The refusal reads as one sentence: why the flag does nothing, then to drop it."""
+    if scorer == "exact":
+        pytest.importorskip("autoevals")
     root = tmp_path / "store"
     _seed(root, _trace("q1", {"sql": _GOLD}))
     oracle = {"sql": _GOLD, "schema_sql": _SCHEMA, "seed_sql": _SEED}
     spec = _expected_file(tmp_path / "e.jsonl", [{"trace_id": "q1", "expected": oracle}])
-    argv = ["--root", str(root), "score", "--scorer", "sql", "--mode", "m", "--expected", spec]
+    argv = ["--root", str(root), "score", "--scorer", scorer, "--mode", "m", "--expected", spec]
     assert main([*argv, flag, value]) == EXIT_USAGE
     err = capsys.readouterr().err
-    assert f"{flag} applies only to --sandbox agentcore" in err
-    assert "--scorer sql runs locally" in err
+    assert (
+        f"{flag} applies only to --sandbox agentcore (the Code Interpreter run of --scorer "
+        f"code), and --scorer {scorer} runs locally and never calls AWS; drop {flag}\n"
+    ) in err
+    assert ", or drop" not in err
     assert _code_scores(root, "q1") == []
 
 
