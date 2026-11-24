@@ -145,7 +145,12 @@ def _call(operation: str, resource: str, call: Any, **params: Any) -> dict[str, 
     from botocore.exceptions import (
         BotoCoreError,
         ClientError,
+        ConnectTimeoutError,
+        CredentialRetrievalError,
+        EndpointConnectionError,
         NoCredentialsError,
+        PartialCredentialsError,
+        ReadTimeoutError,
         SSOError,
         TokenRetrievalError,
     )
@@ -160,12 +165,22 @@ def _call(operation: str, resource: str, call: Any, **params: Any) -> dict[str, 
     except ClientError as exc:
         code = exc.response.get("Error", {}).get("Code") or type(exc).__name__
         raise AgentCoreError(f"{operation} failed for {resource!r}: {code}") from exc
-    except NoCredentialsError as exc:
+    except (NoCredentialsError, PartialCredentialsError, CredentialRetrievalError) as exc:
+        # A profile missing half its keys, or a credential process that failed, leaves the call
+        # with no usable credentials, as having none does.
         raise no_credentials(operation, resource) from exc
     except (SSOError, TokenRetrievalError) as exc:
         raise expired_credentials(exc, operation, resource) from exc
+    except (EndpointConnectionError, ConnectTimeoutError, ReadTimeoutError) as exc:
+        # The SDK's message names the endpoint URL.
+        raise AgentCoreError(
+            f"{operation} for {resource!r} could not reach AgentCore ({type(exc).__name__}: "
+            f"{exc}); check the network and the region, then run again"
+        ) from exc
     except BotoCoreError as exc:
-        raise AgentCoreError(f"{operation} failed for {resource!r}: {type(exc).__name__}") from exc
+        raise AgentCoreError(
+            f"{operation} failed for {resource!r}: {type(exc).__name__}: {exc}"
+        ) from exc
     return dict(response)
 
 
