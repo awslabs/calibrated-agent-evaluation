@@ -198,7 +198,8 @@ def test_a_multi_turn_generate_with_omni_builds_the_omni_reader(
     assert len(clients.calls_to("StartQuery")) == (0 if omni else 2)
     clients.assert_no_pending_responses()
     if omni:
-        assert "up to 62 StartTelemetryQuery call(s) per agent turn" in err
+        # One input of up to 3 agent turns, each with its own read.
+        assert "up to 62 StartTelemetryQuery call(s) per agent turn, 186 in all" in err
 
 
 def test_inspect_still_cannot_hold_a_conversation(

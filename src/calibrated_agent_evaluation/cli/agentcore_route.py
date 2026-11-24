@@ -357,7 +357,8 @@ def print_plan(
     elif billed_reads:
         reads = (
             f"the span reader reads each run's spans through CloudWatch Omni, whose queries are "
-            f"billed: up to {billed_reads} StartTelemetryQuery call(s) per {noun}"
+            f"billed: up to {billed_reads} StartTelemetryQuery call(s) per {noun}, "
+            f"{billed_reads * count} in all"
         )
     else:
         reads = "the span reader reads each run's spans"

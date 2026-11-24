@@ -428,9 +428,28 @@ def test_generate_run_with_omni_builds_the_omni_reader(
     # The plan names the billed Omni queries a read can make, and only when it reads through Omni.
     if omni:
         assert "through CloudWatch Omni" in err
-        assert "up to 62 StartTelemetryQuery call(s) per input" in err
+        # One input, so the total is one read's.
+        assert "up to 62 StartTelemetryQuery call(s) per input, 62 in all" in err
     else:
         assert "Omni" not in err
+
+
+def test_the_omni_plan_totals_the_billed_queries_over_every_input(
+    monkeypatch: pytest.MonkeyPatch, root: Path, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    def no_aws(**_options: Any) -> Any:
+        raise AssertionError("a run without --yes built AWS clients")
+
+    monkeypatch.setattr(AwsClients, "from_profile", no_aws)
+    register_fake_agentcore_span_reader(monkeypatch)
+    frame = _frame_file(tmp_path, _CELL, _OTHER_CELL)
+
+    rc = _generate(root, "--frame", str(frame), "--omni")
+
+    assert rc == EXIT_DOMAIN_ERROR
+    err = capsys.readouterr().err
+    assert "It sends up to 2 inputs" in err
+    assert "up to 62 StartTelemetryQuery call(s) per input, 124 in all" in err
 
 
 @pytest.mark.parametrize("yes", [False, True], ids=["without-yes", "with-yes"])
