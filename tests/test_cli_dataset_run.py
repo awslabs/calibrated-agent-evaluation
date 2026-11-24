@@ -297,7 +297,14 @@ def test_the_budget_must_cover_every_possible_turn(
     # The slice's two scenarios allow 4 turns each: 8 invocations at most.
     monkeypatch.setenv("CALIBRATED_AGENT_EVALUATION_AGENTCORE_MAX_BILLED_CALLS", "7")
     assert _run(tmp_path / "a", _SLICE, *_AGENTCORE, "--yes") != EXIT_OK
-    assert "up to 8 billed AgentCore call(s)" in capsys.readouterr().err
+    err = capsys.readouterr().err
+    # It names only the calls this run makes: no --omni read, no judge.
+    assert (
+        "up to 8 billed AgentCore call(s) (InvokeAgentRuntime for each possible turn), and the "
+        "billed-call budget allows 7; nothing was sent"
+    ) in err
+    assert "--omni" not in err
+    assert "Evaluate" not in err
     assert runtime.built == []
     # A budget equal to the most invocations runs: the default span read bills nothing.
     monkeypatch.setenv("CALIBRATED_AGENT_EVALUATION_AGENTCORE_MAX_BILLED_CALLS", "8")
@@ -314,13 +321,34 @@ def test_under_omni_the_budget_must_also_cover_every_turns_billed_span_read(
     monkeypatch.setenv("CALIBRATED_AGENT_EVALUATION_AGENTCORE_MAX_BILLED_CALLS", "503")
     assert _run(tmp_path / "a", _SLICE, *_AGENTCORE, "--omni", "--yes") != EXIT_OK
     err = capsys.readouterr().err
-    assert "up to 504 billed AgentCore call(s)" in err
-    assert "span-read queries" in err
+    assert (
+        "up to 504 billed AgentCore call(s) (InvokeAgentRuntime for each possible turn and each "
+        "turn's span-read queries under --omni)"
+    ) in err
     assert runtime.built == []
     monkeypatch.setenv("CALIBRATED_AGENT_EVALUATION_AGENTCORE_MAX_BILLED_CALLS", "504")
     rc = _run(tmp_path / "b", _SLICE, *_AGENTCORE, "--omni", "--yes")
     assert rc == EXIT_OK, capsys.readouterr().err
     assert len(_stored(tmp_path / "b")) == 2
+
+
+def test_with_a_judge_the_budget_refusal_names_the_evaluate_calls_and_no_omni_read(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    runtime = _runtime(monkeypatch, _Runtime([1, 1]))
+    # 8 possible turns and one Evaluate for each of the 2 conversations: 10.
+    monkeypatch.setenv("CALIBRATED_AGENT_EVALUATION_AGENTCORE_MAX_BILLED_CALLS", "9")
+
+    rc = _run(tmp_path / "store", _SLICE, *_AGENTCORE, "--judge", str(_JUDGE), "--yes")
+
+    assert rc == EXIT_DOMAIN_ERROR
+    err = capsys.readouterr().err
+    assert (
+        "up to 10 billed AgentCore call(s) (InvokeAgentRuntime for each possible turn and one "
+        "Evaluate per conversation for --judge), and the billed-call budget allows 9"
+    ) in err
+    assert "--omni" not in err
+    assert runtime.built == []
 
 
 def test_the_plan_under_omni_names_the_billed_span_read_queries(

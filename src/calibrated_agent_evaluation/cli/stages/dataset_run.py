@@ -108,6 +108,12 @@ def run_slice(args: argparse.Namespace) -> StageOutcome:
     most_billed = (most_turns * (1 + billed_reads) if executor_flag == "agentcore" else 0) + (
         len(scenarios) if judge_file is not None else 0
     )
+    # What those calls are, as the budget refusal names them: only what this run makes.
+    billed_parts = [
+        *(["InvokeAgentRuntime for each possible turn"] if executor_flag == "agentcore" else []),
+        *(["each turn's span-read queries under --omni"] if billed_reads else []),
+        *(["one Evaluate per conversation for --judge"] if judge_file is not None else []),
+    ]
 
     with open_backend(args) as backend:
         # Before any call: a store that can't take the traces would lose every conversation.
@@ -120,7 +126,7 @@ def run_slice(args: argparse.Namespace) -> StageOutcome:
         if not replay and not getattr(args, "yes", False):
             if most_billed:
                 # Refused before the plan: a run that would be refused anyway is not planned.
-                _check_budget(most_billed)
+                _check_budget(most_billed, billed_parts)
             _print_plan(
                 len(scenarios),
                 most_turns,
@@ -134,7 +140,7 @@ def run_slice(args: argparse.Namespace) -> StageOutcome:
                 "needs --yes. Pass --yes to go ahead, or replay a cassette offline with "
                 "CALIBRATED_AGENT_EVALUATION_CASSETTE_MODE=replay and --cassette PATH"
             )
-        budget = _check_budget(most_billed) if most_billed and not replay else None
+        budget = _check_budget(most_billed, billed_parts) if most_billed and not replay else None
         # Built from its evaluator (a GetEvaluator read, not billed) before any conversation runs,
         # so an evaluator whose level the judge can't run is refused before anything is billed.
         judge = (
@@ -254,8 +260,12 @@ def _agentcore_executor(
     return _ClosingWith(executor, clients), builder.build_conversation_turn
 
 
-def _check_budget(most_billed: int) -> Any:
+def _check_budget(most_billed: int, parts: list[str]) -> Any:
     """The billed-call budget, refused when it can't cover every billed call the run can make.
+
+    Args:
+        most_billed: The most billed calls the run can make.
+        parts: What those calls are, each as the refusal names it; only what this run makes.
 
     Raises:
         BilledCallBudgetExceeded: The budget allows fewer calls than the run can make.
@@ -265,11 +275,10 @@ def _check_budget(most_billed: int) -> Any:
 
     budget = billed_call_budget()
     if budget.remaining is not None and budget.remaining < most_billed:
+        what = parts[0] if len(parts) == 1 else f"{', '.join(parts[:-1])} and {parts[-1]}"
         raise BilledCallBudgetExceeded(
-            f"the run can make up to {most_billed} billed AgentCore call(s) (InvokeAgentRuntime "
-            "for each possible turn, with --omni each turn's span-read queries, and one Evaluate "
-            f"per conversation when judging), and the billed-call budget allows "
-            f"{budget.remaining}; nothing was sent. Raise "
+            f"the run can make up to {most_billed} billed AgentCore call(s) ({what}), and the "
+            f"billed-call budget allows {budget.remaining}; nothing was sent. Raise "
             "CALIBRATED_AGENT_EVALUATION_AGENTCORE_MAX_BILLED_CALLS or run fewer scenarios"
         )
     return budget
