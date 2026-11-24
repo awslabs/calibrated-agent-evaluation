@@ -62,11 +62,12 @@ def _no_ambient_aws(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
 class _ConversationRuntime:
     """Stands in for ``AwsClients.from_profile``: a runtime answering ``turns`` invocations, each
     with one span read (through Omni with ``omni``), and one session stop at the end of the
-    conversation."""
+    conversation. With ``stop_fails``, that stop fails and the one more try on close succeeds."""
 
-    def __init__(self, turns: int, *, omni: bool = False) -> None:
+    def __init__(self, turns: int, *, omni: bool = False, stop_fails: bool = False) -> None:
         self.turns = turns
         self.omni = omni
+        self.stop_fails = stop_fails
         self.built: list[StubbedAwsClients] = []
 
     def __call__(self, *, region: str | None = None, **options: Any) -> StubbedAwsClients:
@@ -83,9 +84,14 @@ class _ConversationRuntime:
                 },
             )
             add_reader_response(clients, omni=self.omni)
-        clients.stub("bedrock-agentcore").add_response(
-            "stop_runtime_session", {"statusCode": 200}, stop_params()
-        )
+        stops = clients.stub("bedrock-agentcore")
+        if self.stop_fails:
+            stops.add_client_error(
+                "stop_runtime_session",
+                service_error_code="ValidationException",
+                http_status_code=400,
+            )
+        stops.add_response("stop_runtime_session", {"statusCode": 200}, stop_params())
         self.built.append(clients)
         return clients
 
@@ -144,6 +150,30 @@ def test_generate_holds_conversations_with_a_runtime_agent(
     ]
     turn_prefixes = {span.span_id.split(":", 1)[0] for span in trace.spans}
     assert turn_prefixes == {"t1", "t2"}
+    clients.assert_no_pending_responses()
+
+
+def test_a_conversation_session_stopped_only_on_close_is_reported_on_stderr(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    runtime = _ConversationRuntime(turns=2, stop_fails=True)
+    monkeypatch.setattr(AwsClients, "from_profile", runtime)
+    register_fake_agentcore_span_reader(monkeypatch)
+    _fake_actor(monkeypatch, follow_ups=1)
+    root = tmp_path / "store"
+
+    rc = main(["--root", str(root), *_LIVE, "--frame", str(_FRAME), "--multi-turn", "--yes"])
+
+    captured = capsys.readouterr()
+    assert rc == EXIT_OK, captured.err
+    [clients] = runtime.built
+    session = clients.calls_to("InvokeAgentRuntime")[0].params["runtimeSessionId"]
+    stopped = [c.params["runtimeSessionId"] for c in clients.calls_to("StopRuntimeSession")]
+    assert stopped == [session, session]
+    assert (
+        f"calibrated-agent-evaluation generate: runtime session {session}, which an earlier stop "
+        "did not end, was tried once more as the run closed: it was stopped."
+    ) in captured.err
     clients.assert_no_pending_responses()
 
 

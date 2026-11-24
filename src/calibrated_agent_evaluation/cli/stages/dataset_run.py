@@ -403,7 +403,11 @@ def _judge(
 
 
 class _ClosingWith:
-    """The executor, closed before the clients it was given (which the CLI built and owns)."""
+    """The executor, closed before the clients it was given (which the CLI built and owns).
+
+    Once the executor has closed, how each session stop it tried once more ended is printed to
+    stderr, so a failed conversation's error that says the stop is tried again is answered.
+    """
 
     def __init__(self, executor: Any, clients: Any) -> None:
         self.executor = executor
@@ -419,10 +423,15 @@ class _ClosingWith:
             raise
 
     def __exit__(self, *exc: Any) -> None:
+        from calibrated_agent_evaluation.cli.agentcore_route import print_closing_stops
+
         try:
             self.executor.__exit__(*exc)
         finally:
-            self._clients.__exit__(*exc)
+            try:
+                print_closing_stops("dataset run", self.executor)
+            finally:
+                self._clients.__exit__(*exc)
 
 
 def _print_plan(

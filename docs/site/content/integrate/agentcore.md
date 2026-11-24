@@ -46,7 +46,7 @@ Each live run goes like this:
    run's trace ID.
 5. Stop the session. Once an invocation was sent, the session is stopped whether the run
    succeeded or failed. A stop that fails is logged, and tried once more when the executor
-   closes.
+   closes; the executor's `closing_stops` lists how each of those stops ended.
 
 Each run, whatever its outcome, adds one record to the run manifest: the trace and session IDs, the
 runtime ARN, qualifier and version (and whether the version came from the endpoint), the
@@ -559,7 +559,8 @@ output names it.
 - Nothing is stored unless every conversation finishes. A conversation that fails names the
   scenario, the turn and whether the customer or the agent failed. Its runtime session is still
   stopped, and the error says whether the stop succeeded, found the session already ended, or
-  failed (a failed stop is tried once more when the run ends).
+  failed. A failed stop is tried once more when the run ends, and the command prints how that
+  stop ended, with the session ID, on stderr.
 - `CALIBRATED_AGENT_EVALUATION_AGENTCORE_MAX_BILLED_CALLS` caps the run. It is checked before anything is sent,
   against every scenario running to `max_turns` plus one `Evaluate` per conversation. With
   `--omni`, each turn's span read counts too, up to 62 billed queries a turn.

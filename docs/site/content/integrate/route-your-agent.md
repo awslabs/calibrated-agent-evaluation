@@ -285,6 +285,8 @@ so a labeler or a judge reads the conversation rather than its opening line.
   Runtime agent, every turn of a conversation is sent on one runtime session, so the deployed
   agent keeps its own memory of the earlier turns, and the session is stopped once the
   conversation ends. When a conversation fails, its error says whether the session was stopped.
+  A stop that failed is tried once more when the run ends, and `generate` prints how it ended,
+  with the session ID, on stderr.
   The Inspect route evaluates one input per sample, so it has no turns.
 
 ```json

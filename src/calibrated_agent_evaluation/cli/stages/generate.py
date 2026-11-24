@@ -45,6 +45,7 @@ from calibrated_agent_evaluation.cli.agentcore_route import (
     extra_missing_error,
     manifest_dir,
     manifest_report,
+    print_closing_stops,
     print_plan,
     refuse_agentcore_flags_without_executor,
     require_agentcore_extra,
@@ -580,6 +581,9 @@ def _route_through_agentcore(
                 flush=True,
             )
         raise
+    finally:
+        # A failed conversation's error says its session's stop is tried again on close.
+        print_closing_stops("generate", executor)
     if conversation is None:
         verb, what, kept = "routed", "synthesized input(s)", "trace(s)"
     else:

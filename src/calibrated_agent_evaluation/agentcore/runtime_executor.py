@@ -69,6 +69,7 @@ from calibrated_agent_evaluation.agentcore.runtime import (
     RunIds,
     RuntimeInfo,
     RuntimeTarget,
+    StopResult,
     guard_hint,
     guard_refusal,
     new_run_ids,
@@ -353,6 +354,16 @@ class AgentCoreRuntimeExecutor:
         """
         return self._boundary.manifest_errors
 
+    @property
+    def closing_stops(self) -> tuple[tuple[str, StopResult], ...]:
+        """Each session :meth:`close` gave one more stop, with how that stop ended, in order.
+
+        A session is listed when an earlier stop did not end it: the stop failed or was
+        interrupted, as when a conversation's :meth:`end_conversation` returned ``failed``.
+        ``failed`` here means the session may stay billed until its idle timeout ends.
+        """
+        return self._boundary.closing_stops
+
     def __enter__(self) -> Self:
         return self
 
@@ -370,8 +381,8 @@ class AgentCoreRuntimeExecutor:
         """Stop the sessions left open, close the clients built here, remove the temp log dir.
 
         Each session whose stop did not succeed, a failed or interrupted one included, gets one
-        more ``StopRuntimeSession``, its result logged with its session ID. Every step runs even
-        when an earlier one fails.
+        more ``StopRuntimeSession``, its result kept in :attr:`closing_stops` and logged with its
+        session ID. Every step runs even when an earlier one fails.
 
         Raises:
             RuntimeInvocationError: The client to stop the open sessions could not be built, an

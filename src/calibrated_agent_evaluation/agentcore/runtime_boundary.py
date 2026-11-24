@@ -66,6 +66,7 @@ from calibrated_agent_evaluation.agentcore.runtime import (
     RunIds,
     RuntimeInfo,
     RuntimeTarget,
+    StopResult,
     invoke,
     resolve_runtime,
     runtime_client_config,
@@ -231,6 +232,8 @@ class RuntimeCallBoundary:
         self._runtime_info: RuntimeInfo | None = None
         # Sessions an invocation may have opened and no stop has ended yet, oldest first.
         self._unstopped: list[str] = []
+        # How the one more stop each of them got on close ended, in order.
+        self._closing_stops: list[tuple[str, StopResult]] = []
         self._records: list[RunRecord] = []
         # Why each run record that is in _records but not in the run manifest could not be added.
         self._manifest_errors: list[RuntimeInvocationError] = []
@@ -250,6 +253,14 @@ class RuntimeCallBoundary:
         Empty when the manifest holds every record of :attr:`run_records`.
         """
         return tuple(self._manifest_errors)
+
+    @property
+    def closing_stops(self) -> tuple[tuple[str, StopResult], ...]:
+        """Each session :meth:`stop_open_sessions` gave one more stop, with how it ended, in order.
+
+        Empty until a session an earlier stop did not end is stopped on close.
+        """
+        return tuple(self._closing_stops)
 
     def start_run(self, ids: RunIds, trace_id: str) -> RunState:
         """A new run's state: ``ids``' session and W3C trace ID, named ``trace_id``, started now.
@@ -487,8 +498,9 @@ class RuntimeCallBoundary:
         """Give every session not recorded as stopped one more ``StopRuntimeSession``.
 
         A session whose earlier stop failed or was interrupted is one of them. Each is let go
-        whatever its stop's result, a session still open then being left to its idle timeout, and
-        the result is logged at INFO with its session ID. Nothing is called when none is open.
+        whatever its stop's result, a session still open then being left to its idle timeout; the
+        result is kept in :attr:`closing_stops` and logged at INFO with its session ID. Nothing is
+        called when none is open.
 
         Raises:
             RuntimeInvocationError: The client to stop them could not be built, naming the
@@ -510,6 +522,7 @@ class RuntimeCallBoundary:
             result = stop(client, self._target, session)
             # One more stop each; one still open is left to its idle timeout, as stop() warns.
             self._unstopped.remove(session)
+            self._closing_stops.append((session, result))
             logger.info(
                 "on %s, the stop of runtime session %s ended: %s", self._closed_on, session, result
             )

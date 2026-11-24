@@ -73,7 +73,8 @@ class _Runtime:
     """Stands in for ``AwsClients.from_profile``: answers ``turns`` per conversation, each with a
     span read (through Omni with ``omni``), and stops each conversation's session once.
     ``fail_on`` fails that invocation; with ``stop_error``, the stop of the conversation that
-    failed is answered with that error code, and so is the one more try the run makes on close."""
+    failed is answered with that error code, and so is the one more try the run makes on close,
+    unless ``stopped_on_close`` has that one succeed."""
 
     def __init__(
         self,
@@ -82,11 +83,13 @@ class _Runtime:
         fail_on: int | None = None,
         omni: bool = False,
         stop_error: str | None = None,
+        stopped_on_close: bool = False,
     ) -> None:
         self.conversations = conversations
         self.fail_on = fail_on
         self.omni = omni
         self.stop_error = stop_error
+        self.stopped_on_close = stopped_on_close
         self.built: list[StubbedAwsClients] = []
         self.readers: list[FakeAgentCoreSpanReader] = []
 
@@ -119,7 +122,7 @@ class _Runtime:
             failed = self.fail_on is not None and sent >= self.fail_on
             stops = clients.stub("bedrock-agentcore")
             if failed and self.stop_error is not None:
-                for _ in range(2):
+                for _ in range(1 if self.stopped_on_close else 2):
                     stops.add_client_error(
                         "stop_runtime_session",
                         service_error_code=self.stop_error,
@@ -127,6 +130,8 @@ class _Runtime:
                         if self.stop_error.startswith("ResourceNotFound")
                         else 400,
                     )
+                if self.stopped_on_close:
+                    stops.add_response("stop_runtime_session", {"statusCode": 200}, stop_params())
             else:
                 stops.add_response("stop_runtime_session", {"statusCode": 200}, stop_params())
             if failed:
@@ -399,6 +404,47 @@ def test_a_failed_runtime_conversation_says_whether_its_session_was_stopped(
     assert _stored(root) == []
     [clients] = runtime.built
     assert len(clients.calls_to("StopRuntimeSession")) == stops
+    if stop_error is None or stop_error.startswith("ResourceNotFound"):
+        # Nothing was left open, so nothing is tried on close.
+        assert "as the run closed" not in err
+
+
+@pytest.mark.parametrize(
+    ("stopped_on_close", "ended"),
+    [
+        (True, "it was stopped."),
+        (False, "it still could not be stopped, so it may stay billed until its idle timeout"),
+    ],
+    ids=["stopped-on-close", "still-failing"],
+)
+def test_the_stop_tried_again_on_close_after_a_failed_conversation_says_how_it_ended(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    stopped_on_close: bool,
+    ended: str,
+) -> None:
+    runtime = _Runtime(
+        [2, 2], fail_on=3, stop_error="ValidationException", stopped_on_close=stopped_on_close
+    )
+    _runtime(monkeypatch, runtime)
+    _actor(monkeypatch, follow_ups=1)
+
+    rc = _run(tmp_path / "store", _SLICE, *_AGENTCORE, "--yes")
+
+    err = capsys.readouterr().err
+    assert rc == EXIT_DOMAIN_ERROR
+    # The conversation's error says the stop is tried again, and the run then says how it went.
+    assert "the stop is tried once more when the run closes" in err
+    [clients] = runtime.built
+    *_, failed_stop, close_stop = clients.calls_to("StopRuntimeSession")
+    session = close_stop.params["runtimeSessionId"]
+    assert failed_stop.params["runtimeSessionId"] == session
+    assert (
+        f"calibrated-agent-evaluation dataset run: runtime session {session}, which an earlier "
+        f"stop did not end, was tried once more as the run closed: {ended}"
+    ) in err
+    assert err.count("as the run closed") == 1
 
 
 # --- judging the conversations ------------------------------------------------------------------

@@ -25,7 +25,8 @@ same messages:
 * :func:`print_plan`: what a run that can call AWS will call, printed before ``--yes`` is honored;
 * :func:`billed_call_budget`: ``CALIBRATED_AGENT_EVALUATION_AGENTCORE_MAX_BILLED_CALLS``, refused
   naming the variable;
-* :func:`manifest_report`: the line naming the run manifest once a run has started.
+* :func:`manifest_report`: the line naming the run manifest once a run has started;
+* :func:`print_closing_stops`: how each session stop tried once more on close ended.
 
 Importing this module loads no AgentCore runtime module and no AWS SDK: each helper imports what it
 needs when it runs, so ``import calibrated_agent_evaluation.cli`` stays light.
@@ -53,6 +54,7 @@ if TYPE_CHECKING:
 
 __all__ = [
     "RecordsRuns",
+    "StopsOnClose",
     "billed_call_budget",
     "billed_span_reads",
     "cassette_mode_from_env",
@@ -61,6 +63,7 @@ __all__ = [
     "flag_given",
     "manifest_dir",
     "manifest_report",
+    "print_closing_stops",
     "print_plan",
     "refuse_agentcore_flags_without_executor",
     "require_agentcore_extra",
@@ -89,6 +92,18 @@ class RecordsRuns(Protocol):
     @property
     def manifest_errors(self) -> Sequence[Exception]:
         """Why each record the run manifest could not take was not added, in order."""
+        ...
+
+
+class StopsOnClose(Protocol):
+    """What :func:`print_closing_stops` reads: the stops a close gave sessions left open.
+
+    The runtime executor has it.
+    """
+
+    @property
+    def closing_stops(self) -> Sequence[tuple[str, str]]:
+        """Each session given one more stop on close, with how that stop ended, in order."""
         ...
 
 
@@ -437,6 +452,33 @@ def scoring_progress(stream: TextIO | None = None) -> Callable[[int, int], None]
             print(f"scored {scored} of {total} trace(s)", file=out, flush=True)
 
     return progress
+
+
+def print_closing_stops(command: str, runs: StopsOnClose, stream: TextIO | None = None) -> None:
+    """Print to stderr how each stop tried once more on close ended, naming its session.
+
+    A session is tried once more when an earlier stop did not end it, such as a failed
+    conversation's; without this line the user would only know the stop was to be tried again.
+
+    Args:
+        command: The command name the line opens with, such as ``dataset run``.
+        runs: What ran the sessions, the runtime executor once it has closed.
+        stream: Where to print; stderr when ``None``.
+    """
+    out = stream if stream is not None else sys.stderr
+    for session, result in runs.closing_stops:
+        if result == "stopped":
+            ended = "was stopped"
+        elif result == "already_gone":
+            ended = "had already ended"
+        else:
+            ended = "still could not be stopped, so it may stay billed until its idle timeout ends"
+        print(
+            f"calibrated-agent-evaluation {command}: runtime session {session}, which an earlier "
+            f"stop did not end, was tried once more as the run closed: it {ended}.",
+            file=out,
+            flush=True,
+        )
 
 
 def manifest_report(runs: RecordsRuns, manifest: Path) -> str:
