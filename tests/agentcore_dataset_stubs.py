@@ -14,7 +14,6 @@ from datetime import UTC, datetime
 from typing import Any
 
 import boto3
-from botocore.client import BaseClient
 from botocore.stub import ANY, Stubber
 
 from calibrated_agent_evaluation.agentcore.datasets import dataset_guard
@@ -78,26 +77,6 @@ def close_all() -> None:
         _OPEN.pop().close()
 
 
-class _OneStubClients(AwsClients):
-    """Clients whose control-plane client answers from one ``Stubber``, in this set or in a set
-    ``with_config`` derives from it (publish sends its inline writes on a single-attempt set).
-
-    One queue keeps every call in the order a test lists it, whichever set sends it.
-    """
-
-    stubber: Stubber | None = None
-
-    def client(self, service_name: str, *, region: str | None = None) -> BaseClient:
-        built = super().client(service_name, region=region)
-        stubber = self.stubber
-        if stubber is not None and service_name == SERVICE and stubber.client is not built:
-            # Registers the stub's handlers on this client too; on a client they are already
-            # registered on, their handler ids make it a no-op.
-            stubber.client = built
-            stubber.activate()
-        return built
-
-
 class Account:
     """Guarded clients for one region with a stubbed control plane.
 
@@ -115,13 +94,12 @@ class Account:
             if failure is not None:
                 raise failure
 
-        self.clients = _OneStubClients(session, handlers=[dataset_guard(), network])
+        self.clients = AwsClients(session, handlers=[dataset_guard(), network])
         _OPEN.append(self.clients)
         # Without a region no client can be built, which is what the region checks rely on.
         self.stub = Stubber(self.clients.client(SERVICE)) if region else Stubber(None)  # pyright: ignore[reportArgumentType]
         if region:
             self.stub.activate()
-            self.clients.stubber = self.stub
 
     def respond(self, method: str, response: dict[str, Any], params: Any = None) -> Account:
         self.stub.add_response(method, response, params)

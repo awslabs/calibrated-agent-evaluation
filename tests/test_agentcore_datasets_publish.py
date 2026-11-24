@@ -212,6 +212,16 @@ _TOO_LONG: Scripted = (
     {"x-amzn-errortype": "AuthorizerConfigurationException", "content-type": "application/json"},
     b'{"message": "Request Too Long"}',
 )
+_THROTTLED: Scripted = (
+    400,
+    {"x-amzn-errortype": "ThrottlingException", "content-type": "application/json"},
+    b'{"message": "Rate exceeded"}',
+)
+_UNAVAILABLE: Scripted = (
+    503,
+    {"x-amzn-errortype": "ServiceUnavailableException", "content-type": "application/json"},
+    b'{"message": "Service unavailable"}',
+)
 
 
 def _wire_before(operation: str) -> dict[str, list[Scripted]]:
@@ -238,12 +248,88 @@ def _wire_before(operation: str) -> dict[str, list[Scripted]]:
     }
 
 
+def _wire_after(operation: str, n_examples: int) -> dict[str, list[Scripted]]:
+    """``operation``'s answer and every answer the rest of a successful publish reads."""
+    written = {"datasetArn": ARN, "datasetId": DATASET_ID, "status": "UPDATING"}
+    if operation == "CreateDataset":
+        answer = {**written, "status": "CREATING", "createdAt": _WHEN}
+        version, listed = "1", ["1"]
+    else:
+        ids = [f"ex-{i}" for i in range(n_examples)]
+        answer = {**written, "addedCount": n_examples, "updatedAt": _WHEN, "exampleIds": ids}
+        version, listed = "2", ["2", "1"]
+    dataset = {
+        "datasetArn": ARN,
+        "datasetId": DATASET_ID,
+        "datasetVersion": "DRAFT",
+        "datasetName": NAME,
+        "status": "ACTIVE",
+        "schemaType": PREDEFINED,
+        "exampleCount": n_examples,
+        "createdAt": _WHEN,
+        "updatedAt": _WHEN,
+    }
+    versions = [
+        {"datasetVersion": v, "exampleCount": n_examples, "createdAt": _WHEN} for v in listed
+    ]
+    return {
+        operation: [json_answer(answer)],
+        "GetDataset": [
+            json_answer({**dataset, "draftStatus": "MODIFIED"}),
+            json_answer({**dataset, "draftStatus": "UNMODIFIED"}),
+        ],
+        "CreateDatasetVersion": [json_answer({**written, "datasetVersion": version})],
+        "ListDatasetVersions": [json_answer({"versions": versions})],
+    }
+
+
+class _BodiesSent(ScriptedSends):
+    """Scripted sends that also keep the body of each one, so a test can compare two attempts."""
+
+    def __init__(self, script: dict[str, list[Scripted]]) -> None:
+        super().__init__(script)
+        self.bodies: list[tuple[str, dict[str, Any]]] = []
+
+    def __call__(self, request: Any, event_name: str = "", **kwargs: Any) -> Any:
+        self.bodies.append((event_name.rpartition(".")[2], json.loads(request.body or b"{}")))
+        return super().__call__(request, event_name, **kwargs)
+
+    def tokens(self, operation: str) -> list[str]:
+        return [body["clientToken"] for name, body in self.bodies if name == operation]
+
+
 @pytest.mark.parametrize("operation", ["CreateDataset", "AddDatasetExamples"])
-def test_a_request_too_long_rejection_names_the_5_mb_inline_limit_and_is_sent_once(
+@pytest.mark.parametrize("busy", [_THROTTLED, _UNAVAILABLE], ids=["throttled", "unavailable"])
+def test_a_throttled_or_unavailable_write_is_sent_again_with_its_token_and_the_publish_finishes(
+    monkeypatch: pytest.MonkeyPatch, operation: str, busy: Scripted
+) -> None:
+    zero_retry_backoff(monkeypatch)
+    existing = operation == "AddDatasetExamples"
+    slice_ = a_slice(published=pointer("1") if existing else None)
+    script = _wire_before(operation)
+    for name, answers in _wire_after(operation, len(slice_.scenarios)).items():
+        script.setdefault(name, []).extend(answers)
+    script[operation].insert(0, busy)
+    sends = _BodiesSent(script)
+    with CountingAwsClients(sends, handlers=[dataset_guard()]) as clients:
+        plan = plan_publish(clients, slice_, NAME)
+
+        published = publish(clients, slice_, plan, clock=_Clock(), **_NO_SLEEP)
+
+    assert published.version == ("2" if existing else "1")
+    assert sends.count(operation) == 2
+    # The resent write carries the first attempt's token, so AgentCore applies it once.
+    first, again = sends.tokens(operation)
+    assert first == again
+    assert all(not answers for answers in sends.script.values())
+
+
+@pytest.mark.parametrize("operation", ["CreateDataset", "AddDatasetExamples"])
+def test_a_request_too_long_rejection_names_the_5_mb_inline_limit_and_says_to_split_the_slice(
     monkeypatch: pytest.MonkeyPatch, operation: str
 ) -> None:
     zero_retry_backoff(monkeypatch)
-    # Enough answers for every attempt the SDK's default retries would make.
+    # Enough answers for every attempt the SDK's default retries make.
     sends = ScriptedSends({**_wire_before(operation), operation: [_TOO_LONG] * 4})
     slice_ = a_slice(published=pointer("1") if operation == "AddDatasetExamples" else None)
     with CountingAwsClients(sends, handlers=[dataset_guard()]) as clients:
@@ -252,12 +338,14 @@ def test_a_request_too_long_rejection_names_the_5_mb_inline_limit_and_is_sent_on
         with pytest.raises(DatasetPublishError) as refused:
             publish(clients, slice_, plan, clock=_Clock(), **_NO_SLEEP)
 
-    assert sends.count(operation) == 1
+    # The 5 MB check passed, so the write went out; AgentCore's rejection is the one translated.
+    assert sends.count(operation) >= 1
     message = str(refused.value)
-    assert f"AgentCore refused {operation} as too large" in message
-    assert "Request Too Long" in message
+    assert message.startswith(f"AgentCore refused {operation} as too large")
+    assert "(AuthorizerConfigurationException: Request Too Long)" in message
     assert "5 MB" in message
     assert "split the slice" in message
+    # Publishing the same slice again would be refused the same way.
     assert "publish again to finish" not in message
 
 

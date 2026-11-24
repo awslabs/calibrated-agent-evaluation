@@ -12,8 +12,8 @@ versions it; published versions are never touched. Reads use ``ListDatasetExampl
 presigned download URL), so they stay on the guarded client and need no HTTP library.
 
 A slice whose examples encode to more than AgentCore's 5 MB inline limit is refused before any
-call. The two writes that carry the examples, ``CreateDataset`` and ``AddDatasetExamples``, are
-sent once, on a single-attempt view of the clients that keeps their guards.
+call. Every write keeps the SDK's retries, so a throttled or unavailable call is sent again; each
+write carries a client token, so AgentCore applies a write it receives twice only once.
 """
 
 from __future__ import annotations
@@ -26,7 +26,6 @@ from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import Any
 
-from botocore.config import Config
 from botocore.exceptions import (
     BotoCoreError,
     ClientError,
@@ -107,10 +106,9 @@ class _TooLarge(DatasetPublishError):
     """AgentCore refused a write's inline examples as too large; publishing again can't help."""
 
 
-# The writes that carry the slice's examples inline. Each is sent once: AgentCore answers an
-# oversized body with a server error the SDK's standard retries would send three more times.
+# The writes that carry the slice's examples inline, so a "Request Too Long" answer to one is about
+# the slice's size.
 _INLINE_WRITES = frozenset({"CreateDataset", "AddDatasetExamples"})
-_ONE_ATTEMPT = Config(retries={"mode": "standard", "total_max_attempts": 1})
 
 
 def dataset_guard() -> ReadOnlyGuard:
@@ -241,10 +239,9 @@ def publish(
         )
 
     if plan.existing_id is None:
-        created = _send_once(
-            clients,
+        created = _call(
             "CreateDataset",
-            "create_dataset",
+            control.create_dataset,
             datasetName=plan.name,
             schemaType=plan.schema_type,
             source=source,
@@ -281,10 +278,9 @@ def publish(
                 )
             if draft_ids:
                 wait(dataset_id, "clearing the draft", draft_touched=True, count=0)
-            _send_once(
-                clients,
+            _call(
                 "AddDatasetExamples",
-                "add_dataset_examples",
+                control.add_dataset_examples,
                 datasetId=dataset_id,
                 source=source,
                 clientToken=_token(),
@@ -450,12 +446,6 @@ def _inline_source(slice_: DatasetSlice) -> dict[str, Any]:
             "the slice (S3 uploads are not supported yet)"
         )
     return source
-
-
-def _send_once(clients: AwsClients, operation: str, method: str, **kwargs: Any) -> dict[str, Any]:
-    """Send one inline write with the SDK's retries off, on clients that keep every guard."""
-    with clients.with_config(_ONE_ATTEMPT) as once:
-        return _call(operation, getattr(once.client(_SERVICE), method), **kwargs)
 
 
 def _wait_active(

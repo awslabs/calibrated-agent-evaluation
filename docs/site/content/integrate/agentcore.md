@@ -588,7 +588,7 @@ The messages below are specific to AgentCore. The rest are on
 | `A dataset named ... already exists ... and this slice was not published to it` | the name belongs to another dataset | choose another `--name`, or `calibrated-agent-evaluation dataset pull` that dataset to start from it |
 | `more than the 1000 examples AgentCore accepts in one request` | AgentCore takes at most 1000 inline examples per call | split the slice |
 | `more than the 5 MB ... AgentCore accepts inline in one request` | the slice's examples, encoded as `publish` sends them, are over AgentCore's 5 MB inline limit; `publish` sent nothing | split the slice |
-| `AgentCore refused ... as too large (AuthorizerConfigurationException: Request Too Long)` | AgentCore found the examples too large although they measured under 5 MB; `publish` sends each write that carries examples once | split the slice |
+| `AgentCore refused ... as too large (AuthorizerConfigurationException: Request Too Long)` | AgentCore found the examples too large although they measured under 5 MB, so publishing the same slice again is refused the same way | split the slice |
 | `Version 'DRAFT' can't be pulled` | only a published version is frozen; the draft can still change | pull a version number, the one `publish` printed |
 | `... not found for datasetId=...` | the dataset or that version does not exist, or was deleted | check the id and version with `aws bedrock-agentcore-control list-dataset-versions` |
 | `Dataset schema 'THIRD_PARTY_EVALUATION_V1' is not supported` | that schema has no documented shape (the CloudWatch console makes it when traces are saved to a dataset) | pull a predefined or simulated dataset |
