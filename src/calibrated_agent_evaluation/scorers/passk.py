@@ -76,9 +76,14 @@ def pass_at_k(
 
     Raises:
         ScorerError: there are no tasks, a task is empty, ``k`` is outside ``1..n`` for any task
-            (``k`` samples cannot be drawn from fewer than ``k``), or ``resamples`` is below 1 (the
-            interval needs at least one bootstrap replicate).
+            (``k`` samples cannot be drawn from fewer than ``k``), or ``resamples`` is not a whole
+            number or is below 1 (the interval needs at least one bootstrap replicate).
     """
+    if isinstance(resamples, bool) or not isinstance(resamples, int):
+        raise ScorerError(
+            f"pass_at_k: resamples={resamples!r} must be a whole number of bootstrap replicates, "
+            f"at least 1; pass an int such as the default, {_DEFAULT_RESAMPLES}"
+        )
     if resamples < 1:
         raise ScorerError(
             f"pass_at_k: resamples={resamples} must be at least 1; the interval is a bootstrap "
