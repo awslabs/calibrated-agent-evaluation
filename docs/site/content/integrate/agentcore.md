@@ -72,7 +72,8 @@ window. `calibrated-agent-evaluation generate` builds the reader for a run that 
 Python, pass the executor a span reader as `span_reader=`, such as `AgentCoreSpanReader(clients)`.
 The reader queries Logs Insights by default. With `--omni` on `generate` or `dataset run` (from
 Python, `use_omni=True`) it queries CloudWatch Omni instead, whose queries are billed: up to 62 for
-each run, which the plan names and the billed-call cap counts.
+each run, which the plan names and the billed-call cap counts. A cassette replay reads no spans
+through either reader, so it refuses `--omni`.
 The executor's own calls need `bedrock-agentcore:GetAgentRuntime` on the runtime, and
 `GetAgentRuntimeEndpoint`, `InvokeAgentRuntime` and `StopRuntimeSession` on the runtime and the
 endpoint, as `infra/agentcore-live-test-role.yaml` in the repository grants them.

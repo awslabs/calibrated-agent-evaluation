@@ -48,6 +48,7 @@ from calibrated_agent_evaluation.cli.agentcore_route import (
     print_closing_stops,
     print_plan,
     refuse_agentcore_flags_without_executor,
+    refuse_omni_in_replay,
     require_agentcore_extra,
     require_agentcore_options,
     target_fields,
@@ -437,6 +438,8 @@ def _generate_and_run_agentcore(
             f"nothing was run. Pass --cassette PATH, or set {MODE_ENV_VAR} to auto or record to "
             "call AWS"
         )
+    if mode is Mode.REPLAY:
+        refuse_omni_in_replay(args)
     _require_discovery_rows(frame, source)
     require_agentcore_extra(_AGENTCORE_NAMES)
     import calibrated_agent_evaluation.agentcore as agentcore

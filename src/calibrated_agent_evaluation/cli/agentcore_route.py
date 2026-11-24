@@ -17,6 +17,7 @@ same messages:
   once when both are missing;
 * :func:`cassette_mode_from_env`: ``CALIBRATED_AGENT_EVALUATION_CASSETTE_MODE``, refused naming the
   variable;
+* :func:`refuse_omni_in_replay`: ``--omni`` on a replay, which reads no span through a reader;
 * :func:`require_agentcore_extra`: the ``[agentcore]`` extra, for the names a command uses;
 * :func:`target_fields`: the :class:`~calibrated_agent_evaluation.agentcore.RuntimeTarget` fields
   the flags give, an empty configuration bundle flag refused by name;
@@ -66,6 +67,7 @@ __all__ = [
     "print_closing_stops",
     "print_plan",
     "refuse_agentcore_flags_without_executor",
+    "refuse_omni_in_replay",
     "require_agentcore_extra",
     "require_agentcore_options",
     "target_fields",
@@ -392,6 +394,23 @@ def billed_span_reads(*, use_omni: bool) -> int:
     from calibrated_agent_evaluation.agentcore.span_reader import most_billed_calls_per_read
 
     return most_billed_calls_per_read(use_omni=use_omni)
+
+
+def refuse_omni_in_replay(args: argparse.Namespace) -> None:
+    """Refuse ``--omni`` on a replay, which reads no span through any reader.
+
+    ``--omni`` only chooses how a live run reads its spans, so a replay given it would ignore it;
+    it is refused, as ``--judge`` is on a ``dataset run`` replay.
+
+    Raises:
+        UsageError: ``--omni`` was given.
+    """
+    if getattr(args, "omni", False):
+        raise UsageError(
+            "--omni has no effect in replay: it makes a live run read each run's spans through "
+            "CloudWatch Omni, and a replay reads the spans recorded in the cassette and makes no "
+            "AWS call. Replay without --omni, or pass it to a live or recording run"
+        )
 
 
 def billed_call_budget() -> BilledCallBudget:

@@ -51,6 +51,7 @@ def run_slice(args: argparse.Namespace) -> StageOutcome:
         billed_span_reads,
         cassette_mode_from_env,
         check_trace_store,
+        refuse_omni_in_replay,
     )
     from calibrated_agent_evaluation.cli.backends import open_backend
     from calibrated_agent_evaluation.cli.conversation_route import (
@@ -88,6 +89,8 @@ def run_slice(args: argparse.Namespace) -> StageOutcome:
             "conversation, and replay makes no AWS call. Replay without --judge, or judge a live "
             "or recording run"
         )
+    if replay:
+        refuse_omni_in_replay(args)
     scenarios = [s for s in slice_.scenarios if isinstance(s, SimulatedScenario)]
     if judge_file is not None:
         # Known from the slice alone: a scenario the judge can't send is refused before the plan.

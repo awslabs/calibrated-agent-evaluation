@@ -210,7 +210,8 @@ The others are optional:
   for the whole answer (default 300). It must be a positive, finite number of seconds.
 - `--profile NAME` is the AWS profile (default `AWS_PROFILE`).
 - `--omni` reads each run's spans through CloudWatch Omni instead of Logs Insights. Omni queries
-  are billed calls, and the plan names the most one read can make.
+  are billed calls, and the plan names the most one read can make. A replay reads the spans
+  recorded in the cassette, so it refuses `--omni`.
 - `--cassette PATH` records runs into this file and replays them from it.
 - `--log-dir DIR` is where the run manifest goes instead.
 - `--yes` goes ahead with the billed calls.

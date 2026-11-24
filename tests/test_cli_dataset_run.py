@@ -652,6 +652,26 @@ def test_judging_is_refused_in_replay(
     assert "judging is a live, billed Evaluate call" in capsys.readouterr().err
 
 
+def test_omni_is_refused_in_replay(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    def no_aws(**_options: Any) -> Any:
+        raise AssertionError("a refused replay built AWS clients")
+
+    monkeypatch.setattr(AwsClients, "from_profile", no_aws)
+    monkeypatch.setenv("CALIBRATED_AGENT_EVALUATION_CASSETTE_MODE", "replay")
+    root = tmp_path / "store"
+    cassette = tmp_path / "x.cassette.json"
+
+    rc = _run(root, _SLICE, *_AGENTCORE, "--cassette", str(cassette), "--omni")
+
+    assert rc == EXIT_USAGE
+    err = capsys.readouterr().err
+    assert "--omni has no effect in replay" in err
+    assert "Replay without --omni" in err
+    assert _stored(root) == []
+
+
 def test_a_workflow_judge_file_is_refused_for_conversations(
     tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:

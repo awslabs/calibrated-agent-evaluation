@@ -278,3 +278,28 @@ def test_a_multi_turn_replay_without_a_simulated_user_recording_is_refused(
     )
     assert rc != EXIT_OK
     assert "simulated-user recording" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("turns", [[], ["--multi-turn"]], ids=["one-shot", "multi-turn"])
+def test_omni_is_refused_in_replay(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    turns: list[str],
+) -> None:
+    def no_aws(**_options: Any) -> Any:
+        raise AssertionError("a refused replay built AWS clients")
+
+    monkeypatch.setattr(AwsClients, "from_profile", no_aws)
+    monkeypatch.setenv("CALIBRATED_AGENT_EVALUATION_CASSETTE_MODE", "replay")
+    root = tmp_path / "store"
+    cassette = str(tmp_path / "runs.cassette.json")
+
+    argv = [*_LIVE, "--frame", str(_FRAME), *turns, "--cassette", cassette, "--omni"]
+    rc = main(["--root", str(root), *argv])
+
+    assert rc == EXIT_USAGE
+    assert "--omni has no effect in replay" in capsys.readouterr().err
+    if root.exists():
+        with LocalBackend(root=root) as backend:
+            assert backend.query() == []
