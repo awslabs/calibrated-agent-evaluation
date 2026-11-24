@@ -68,7 +68,8 @@ string. Langfuse parses a metadata value that is plain JSON and returns a whole-
 as an `amount_usd` of `149.0`, as `149`. The prefix keeps the value as written, so a trace read
 from Langfuse hashes, prompts and replays the same as the local copy. Traces and labels that an
 earlier version stored still read, with such numbers as integers. Put a trace again to store it
-exactly.
+exactly. Such a label still matches the label you wrote: retracting it with `149.0` removes it,
+and putting it again replaces it with one that holds `149.0`.
 
 From Python:
 

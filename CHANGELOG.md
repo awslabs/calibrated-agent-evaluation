@@ -24,6 +24,11 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   integers, so a trace read from Langfuse gave the failure detector another prompt and cassette
   key, and gave `Evaluate` another request and a dataset slice another digest, than the local copy.
   Envelopes stored before still read; a damaged prefixed envelope raises `BackendError`.
+- A label the Langfuse store kept before the prefix, which reads back with `149` where it was
+  written with `149.0`, matches the label it was written as: retracting that label removes it,
+  and putting it again leaves one label, holding `149.0`. Traces stored before the prefix still
+  read with such numbers as integers. Langfuse users: put those traces again to read them back
+  exactly as the local copy.
 - The failure detector refuses, with `SessionConversionError`, a trace with two spans under one
   span id, which pointed a failure in either at the same span, and a span payload holding NaN or
   an infinity, which reached the model as text that is not JSON. `detector_bedrock_model` refuses

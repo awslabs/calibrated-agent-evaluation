@@ -426,6 +426,60 @@ def test_envelopes_stored_as_objects_before_the_prefix_still_read(
     assert [t.trace_id for t in lf.scan().traces] == ["CLM-4471"]
 
 
+def _stored_as_an_object(lf: LangfuseBackend, label: Label) -> None:
+    """Put ``label`` and leave it stored as the object an unprefixed write became."""
+    lf.put_score(label)
+    _as_stored_before_the_prefix(cast("StubLangfuseClient", lf._client))  # type: ignore[attr-defined]
+    [old] = lf.get_scores(label.trace_id)
+    # The server read the object back in its one number type: 149.0 is now 149.
+    assert old.expected is not None
+    assert type(old.expected["amount_usd"]) is int
+
+
+def test_retracting_a_label_stored_as_an_object_with_its_original_float_removes_it(
+    lf: LangfuseBackend,
+) -> None:
+    label = make_label(trace_id="ORD-1002", critique="wrong amount", expected={"amount_usd": 149.0})
+    _stored_as_an_object(lf, label)
+
+    lf.retract_score(label)
+
+    assert lf.get_scores("ORD-1002") == []
+
+
+def test_putting_a_label_stored_as_an_object_again_leaves_one_label_with_the_float_as_written(
+    lf: LangfuseBackend,
+) -> None:
+    label = make_label(trace_id="ORD-1002", critique="wrong amount", expected={"amount_usd": 149.0})
+    _stored_as_an_object(lf, label)
+
+    lf.put_score(label)
+
+    [got] = lf.get_scores("ORD-1002")
+    assert got.expected is not None
+    assert type(got.expected["amount_usd"]) is float
+    assert parity_sha256(got) == parity_sha256(label)
+
+
+def test_a_prefixed_label_matches_only_its_exact_numbers(lf: LangfuseBackend) -> None:
+    as_int = make_label(trace_id="ORD-1002", critique="wrong amount", expected={"amount_usd": 149})
+    as_float = make_label(
+        trace_id="ORD-1002", critique="wrong amount", expected={"amount_usd": 149.0}
+    )
+    lf.put_score(as_int)
+    lf.put_score(as_float)
+    assert [parity_sha256(lbl) for lbl in lf.get_scores("ORD-1002")] == [
+        parity_sha256(as_int),
+        parity_sha256(as_float),
+    ]
+
+    # Both stored with the prefix, so retracting the float leaves the int.
+    lf.retract_score(as_float)
+
+    [kept] = lf.get_scores("ORD-1002")
+    assert parity_sha256(kept) == parity_sha256(as_int)
+
+
 def _stored_metadata(client: StubLangfuseClient, key: str) -> list[dict[str, Any]]:
     """Every stored metadata dict that holds ``key``: on traces, observations and scores."""
     [stored] = client._traces.values()

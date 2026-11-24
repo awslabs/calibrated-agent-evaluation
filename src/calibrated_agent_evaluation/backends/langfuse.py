@@ -49,6 +49,7 @@ import os
 import threading
 import uuid
 from collections.abc import Callable, Generator, Iterator
+from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from typing import Any, Protocol, cast
 
@@ -197,6 +198,86 @@ def _raw_id(raw: Any) -> str:
     """The Langfuse id of a trace or observation read from the API."""
     value = raw.get("id") if isinstance(raw, dict) else getattr(raw, "id", None)
     return str(value)
+
+
+def _whole_floats_as_ints(value: Any) -> Any:
+    """``value`` with every whole-number float an int, as Langfuse read back an object envelope."""
+    if isinstance(value, float):
+        return int(value) if value.is_integer() else value
+    if isinstance(value, dict):
+        return {key: _whole_floats_as_ints(item) for key, item in value.items()}
+    if isinstance(value, list | tuple):
+        return [_whole_floats_as_ints(item) for item in value]
+    return value
+
+
+def _loose_identity(label: Label) -> str:
+    """:func:`label_identity` with whole-number floats and ints taken as equal.
+
+    A label stored as an object, before the prefix, read back with ``149`` where it was written
+    with ``149.0``; this identity is how such a label is matched with the label it was written as.
+    """
+    return json.dumps(_whole_floats_as_ints(to_dict(label)), sort_keys=True, default=str)
+
+
+@dataclass(frozen=True)
+class _StoredScoreLabel:
+    """A label or retraction read from one score: whether it was stored as an object, and when."""
+
+    label: Label
+    written: str
+    as_object: bool
+
+    @property
+    def exact(self) -> str:
+        return label_identity(self.label)
+
+    @property
+    def loose(self) -> str:
+        return _loose_identity(self.label)
+
+
+def _visible_labels(
+    puts: list[_StoredScoreLabel], retractions: list[_StoredScoreLabel]
+) -> list[Label]:
+    """The labels no later retraction hides, one per label, oldest first.
+
+    A put is hidden by a retraction of the same label stamped at or after it. Two prefixed
+    envelopes are the same label only when their JSON matches exactly. A label stored as an object,
+    before the prefix, lost whether a whole number was a float, so it is the same label as one that
+    differs from it only there: a retraction of the label as written hides it, and a later put of
+    that label replaces it instead of standing beside it.
+    """
+    exact_retracted: dict[str, str] = {}
+    loose_retracted: dict[str, str] = {}
+    loose_object_retracted: dict[str, str] = {}
+
+    def latest(stamps: dict[str, str], key: str, written: str) -> None:
+        stamps[key] = max(stamps.get(key, ""), written)
+
+    for retraction in retractions:
+        latest(loose_retracted, retraction.loose, retraction.written)
+        if retraction.as_object:
+            latest(loose_object_retracted, retraction.loose, retraction.written)
+        else:
+            latest(exact_retracted, retraction.exact, retraction.written)
+
+    def hidden_at(put: _StoredScoreLabel) -> str | None:
+        if put.as_object:
+            return loose_retracted.get(put.loose)
+        stamps = [exact_retracted.get(put.exact), loose_object_retracted.get(put.loose)]
+        return max((stamp for stamp in stamps if stamp is not None), default=None)
+
+    # Scores carry no server order we read, so the order is the stamped time; the sort is stable
+    # for equal stamps.
+    ordered = sorted(puts, key=lambda put: put.written)
+    visible = [put for put in ordered if (at := hidden_at(put)) is None or put.written > at]
+    # A label stored as an object gives way to a prefixed put of the same label, which holds the
+    # numbers exactly as written.
+    prefixed = {put.loose for put in visible if not put.as_object}
+    return dedup_labels(
+        put.label for put in visible if not (put.as_object and put.loose in prefixed)
+    )
 
 
 _stamp_lock = threading.Lock()  # guards _last_stamp, the only mutable state here
@@ -980,35 +1061,31 @@ class LangfuseBackend:
             # Reconstruction stays INSIDE the try so a partial envelope surfaces as a typed
             # BackendError, not a bare KeyError escaping the CalibratedAgentEvaluationDataError
             # family.
-            puts: list[tuple[Label, str]] = []
-            retracted_at: dict[str, str] = {}
+            puts: list[_StoredScoreLabel] = []
+            retractions: list[_StoredScoreLabel] = []
             where = f"score on trace {trace_id!r}"
             for score in self._list_all_scores(lf_trace_id):
                 meta = self._read_metadata(score)
                 written = str(meta.get(_WRITTEN_AT) or "")
                 if meta.get(_LABEL_ENVELOPE) is not None:
-                    puts.append((self._reconstruct_label(score, where), written))
+                    as_object = isinstance(meta[_LABEL_ENVELOPE], dict)
+                    label = self._reconstruct_label(score, where)
+                    puts.append(_StoredScoreLabel(label, written, as_object))
                 elif meta.get(_RETRACTION_ENVELOPE) is not None:
-                    retracted = _envelope(meta, _RETRACTION_ENVELOPE, where)
-                    key = label_identity(label_from_dict(retracted))
-                    retracted_at[key] = max(retracted_at.get(key, ""), written)
+                    as_object = isinstance(meta[_RETRACTION_ENVELOPE], dict)
+                    retracted = label_from_dict(_envelope(meta, _RETRACTION_ENVELOPE, where))
+                    retractions.append(_StoredScoreLabel(retracted, written, as_object))
         except Exception as exc:
             raise self._as_backend_error(exc, f"get_scores({trace_id!r})") from exc
         # Last write wins per label: a put survives only if it is newer than every tombstone for
-        # the same identity. Scores carry no server order we read, so the order is the stamped time,
-        # and the result is returned oldest first like LocalBackend's, which `dedup_labels` and
-        # `latest_verdicts` rely on to keep the newest write. The sort is stable for equal stamps.
-        puts.sort(key=lambda put: put[1])
-        labels = [
-            lbl
-            for lbl, written in puts
-            if (key := label_identity(lbl)) not in retracted_at or written > retracted_at[key]
-        ]
+        # the same label. The result is oldest first like LocalBackend's, which `dedup_labels` and
+        # `latest_verdicts` rely on to keep the newest write. Same append-only root cause as
+        # `_reconstruct_trace`'s span dedup: `create_score` has no update, so a re-`put_score`
+        # leaves N scores server-side for one label, and the last is kept.
+        labels = _visible_labels(puts, retractions)
         if span_id is not None:
             labels = [lbl for lbl in labels if lbl.span_id == span_id]
-        # Same append-only root cause as `_reconstruct_trace`'s span dedup: `create_score` has no
-        # update, so a re-`put_score` leaves N scores server-side for one label. Keep the last.
-        return dedup_labels(labels)
+        return labels
 
     def _list_all_scores(self, lf_trace_id: str) -> Iterator[Any]:
         page = 1
