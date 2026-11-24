@@ -871,13 +871,15 @@ class LogsInsightsReader:
         window_end = _unix_nanos(self._config.window.end) // 1_000_000
         results: list[dict[str, Any]] = []
         failed: list[tuple[str, AgentCoreError]] = []
-        groups = self._evaluation_result_groups(client)
-        for group, created in groups:
+        # The groups a read was sent for; a skipped group is not one of them.
+        tried = 0
+        for group, created in self._evaluation_result_groups(client):
             if created is not None and created > window_end:
                 created_at = datetime.fromtimestamp(created / 1000, tz=UTC).isoformat()
                 logger.info("skipped evaluation group %s: created at %s", group, created_at)
                 self.skipped_score_groups.append((group, created_at))
                 continue
+            tried += 1
             # A batch result's log stream is its job id; carry it only for the batch groups, since
             # an online group's stream is a config id, not a job id (so it stays unstamped).
             is_batch = group.startswith(_BATCH_EVALUATIONS_PREFIX)
@@ -892,8 +894,8 @@ class LogsInsightsReader:
         if failed:
             reasons = "; ".join(f"{group}: {exc}" for group, exc in failed)
             raise AgentCoreError(
-                f"could not read the evaluator results in {len(failed)} of {len(groups)} "
-                f"evaluation result log group(s), so the score read is refused rather than "
+                f"could not read the evaluator results in {len(failed)} of the {tried} "
+                f"evaluation result log group(s) read, so the score read is refused rather than "
                 f"returned without them: {reasons}. Grant logs:StartQuery, logs:GetQueryResults "
                 "and logs:FilterLogEvents on those groups, read the scores through --omni, or "
                 "drop --with-scores to ingest the traces alone"

@@ -306,7 +306,41 @@ def test_every_evaluation_group_that_fails_is_named_and_no_result_is_yielded() -
     assert denied in message
     assert "AccessDeniedException" in message
     assert _EVAL_GROUP not in message
+    assert "in 2 of the 3 evaluation result log group(s) read" in message
     assert "--omni" in message
+
+
+def test_a_failed_score_read_counts_only_the_groups_it_read_not_the_one_it_skipped() -> None:
+    newer = "/aws/bedrock-agentcore/evaluations/results/cfg-created-later"
+    denied = "/aws/bedrock-agentcore/evaluations/results/cfg-denied"
+    clients = _clients()
+    stub = Stubber(clients.client("logs"))
+    before = _ms(_WINDOW.start) - 86_400_000
+    stub.add_response(
+        "describe_log_groups",
+        {
+            "logGroups": [
+                {"logGroupName": _EVAL_GROUP, "creationTime": before},
+                {"logGroupName": newer, "creationTime": _ms(_WINDOW.end) + 60_000},
+                {"logGroupName": denied, "creationTime": before},
+            ]
+        },
+        {"logGroupNamePrefix": "/aws/bedrock-agentcore/evaluations/"},
+    )
+    _one_verdict(stub)
+    stub.add_client_error("start_query", "AccessDeniedException", "not authorized")
+    reader = LogsInsightsReader(clients, _scores_config())
+
+    with stub, pytest.raises(AgentCoreError) as refused:
+        list(reader.read_scores())
+
+    stub.assert_no_pending_responses()
+    message = str(refused.value)
+    # Three groups are listed, one is skipped as created after the window, and two are read.
+    assert "in 1 of the 2 evaluation result log group(s) read" in message
+    assert denied in message
+    assert newer not in message
+    assert [group for group, _created in reader.skipped_score_groups] == [newer]
 
 
 def test_read_scores_yields_nothing_without_the_flag() -> None:
