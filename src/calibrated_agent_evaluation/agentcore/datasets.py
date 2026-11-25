@@ -8,8 +8,10 @@ Every call goes through :class:`~calibrated_agent_evaluation.agentcore.session.A
 sent. Dataset writes return before they finish (the dataset goes ``CREATING``/``UPDATING``), so
 nothing is reported as published until a bounded ``GetDataset`` poll sees ``ACTIVE`` after the last
 write and the draft matches the new version. Republishing replaces the draft wholesale and then
-versions it; published versions are never touched. Reads use ``ListDatasetExamples`` (not the
-presigned download URL), so they stay on the guarded client and need no HTTP library.
+versions it; published versions are never touched. A slice unchanged since its version, over a
+draft that no longer matches that version, refills the draft and creates no version. Reads use
+``ListDatasetExamples`` (not the presigned download URL), so they stay on the guarded client and
+need no HTTP library.
 
 A slice whose examples encode to more than AgentCore's 5 MB inline limit is refused before any
 call. Every write keeps the SDK's retries, so a throttled or unavailable call is sent again; each
@@ -122,7 +124,13 @@ def dataset_guard() -> ReadOnlyGuard:
 
 @dataclass(frozen=True)
 class DatasetPlan:
-    """What a publish would do, worked out from reads only."""
+    """What a publish would do, worked out from reads only.
+
+    ``unchanged`` means the slice holds what the version it records holds and the dataset's draft
+    still matches that version, so the publish writes nothing. ``refills_draft`` means the slice
+    is unchanged since its version but the draft no longer matches it (a publish that stopped part
+    way can leave it so), so the publish replaces the draft with the slice and creates no version.
+    """
 
     name: str
     region: str
@@ -133,6 +141,7 @@ class DatasetPlan:
     digest: str
     existing_id: str | None
     unchanged: bool
+    refills_draft: bool
 
     @property
     def creates_dataset(self) -> bool:
@@ -155,21 +164,21 @@ def plan_publish(clients: AwsClients, slice_: DatasetSlice, name: str) -> Datase
     digest = content_digest(slice_)
     control = clients.client(_SERVICE)
     existing = _find_dataset(control, name)
-    if existing is None:
-        existing_id, unchanged = None, False
-    else:
+    existing_id: str | None = None
+    unchanged = refills_draft = False
+    if existing is not None:
         existing_id = str(existing["datasetId"])
         if existing.get("schemaType") != schema:
             raise DatasetNameConflict(
                 f"dataset {name!r} ({existing_id}) holds {existing.get('schemaType')} examples, "
                 f"but this slice is {schema}"
             )
-        versions = [
-            int(v["datasetVersion"])
+        versions = {
+            str(v["datasetVersion"]): v
             for page in _pages(control, "list_dataset_versions", datasetId=existing_id)
             for v in page.get("versions", [])
             if VERSION_PATTERN.fullmatch(str(v.get("datasetVersion", "")))
-        ]
+        }
         pointer = slice_.published
         # A dataset with no version yet is what a first publish that stopped part way leaves
         # behind; publishing again picks it up instead of refusing the name.
@@ -180,8 +189,11 @@ def plan_publish(clients: AwsClients, slice_: DatasetSlice, name: str) -> Datase
                 "another --name, or pull that dataset to start from it"
             )
         # No version number is planned: AgentCore numbers the version when it creates it, and
-        # skips the number of a deleted one, which no read lists.
-        unchanged = pointer is not None and versions != [] and pointer.content_digest == digest
+        # skips the number of a deleted one, which no read lists. A slice whose recorded version
+        # was deleted is published as a new version.
+        if pointer is not None and pointer.content_digest == digest and pointer.version in versions:
+            unchanged = _draft_matches(existing, versions, pointer.version)
+            refills_draft = not unchanged
     return DatasetPlan(
         name=name,
         region=region,
@@ -196,6 +208,24 @@ def plan_publish(clients: AwsClients, slice_: DatasetSlice, name: str) -> Datase
         digest=digest,
         existing_id=existing_id,
         unchanged=unchanged,
+        refills_draft=refills_draft,
+    )
+
+
+def _draft_matches(
+    summary: dict[str, Any], versions: dict[str, dict[str, Any]], version: str
+) -> bool:
+    """Whether the ``ListDatasets`` summary shows the draft matching ``version``, without a call.
+
+    AgentCore reports the draft ``UNMODIFIED`` when it matches the newest version, and only while
+    the dataset is ``ACTIVE``, so the draft matches ``version`` only when that is the newest one
+    and the draft holds as many examples as it does.
+    """
+    return (
+        version == max(versions, key=int)
+        and summary.get("status") == "ACTIVE"
+        and summary.get("draftStatus") == "UNMODIFIED"
+        and summary.get("exampleCount") == versions[version].get("exampleCount")
     )
 
 
@@ -295,6 +325,9 @@ def publish(
                 f"{exc}; dataset {dataset_id}'s draft may now differ from its last version, which "
                 f"is unchanged{then}"
             ) from exc
+        if plan.refills_draft and slice_.published is not None:
+            # The draft holds the slice again, which its version already holds: no new version.
+            return slice_.published
 
     try:
         versioned = _call(

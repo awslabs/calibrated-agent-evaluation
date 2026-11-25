@@ -426,7 +426,11 @@ it creates the dataset (or replaces the draft of the one the slice was published
 AgentCore reports it active, freezes it as a numbered version, and writes that version's ARN and
 number into the slice file. A version never changes after that, so a result can always name the
 exact test cases it used. Rebuilding with `--force` keeps the slice's version, so the next publish
-creates a new version of the same dataset; publishing an unchanged slice creates nothing.
+creates a new version of the same dataset.
+
+Publishing an unchanged slice creates no version. While the dataset's draft still matches the
+slice's version, it writes nothing. When the draft no longer matches (a publish that stopped part
+way can empty it), the plan says so, and `--yes` refills the draft from the slice.
 
 `calibrated-agent-evaluation dataset pull --dataset-id ID --version N --out FILE` reads a published
 version back into a slice file. It refuses the editable draft, a version that does not exist, a
@@ -620,7 +624,7 @@ The messages below are specific to AgentCore. The rest are on
 | `... not found for datasetId=...` | the dataset or that version does not exist, or was deleted | check the id and version with `aws bedrock-agentcore-control list-dataset-versions` |
 | `Dataset schema 'THIRD_PARTY_EVALUATION_V1' is not supported` | that schema has no documented shape (the CloudWatch console makes it when traces are saved to a dataset) | pull a predefined or simulated dataset |
 | `has field(s) ... that ... does not define; refusing rather than dropping them` | an example holds a field the codec can't map | remove the field in AgentCore, or keep it under `metadata` |
-| `draft may now differ from its last version` | a publish stopped after it changed the draft | publish again; published versions are never changed |
+| `draft may now differ from its last version` | a publish stopped after it changed the draft | publish again, with the new slice or the one the last version holds (an unchanged slice refills the draft); published versions are never changed |
 | `was created but holds no version yet` | a first publish stopped after creating the dataset | publish again with the same `--name`; the new dataset is picked up and versioned |
 
 ??? failure "Output"

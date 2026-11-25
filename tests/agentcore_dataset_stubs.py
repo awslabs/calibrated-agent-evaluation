@@ -119,7 +119,19 @@ class Account:
             response["nextToken"] = next_token
         return self.respond("list_datasets", response)
 
-    def existing(self, *, schema: str = PREDEFINED, dataset_id: str = DATASET_ID) -> Account:
+    def existing(
+        self,
+        *,
+        schema: str = PREDEFINED,
+        dataset_id: str = DATASET_ID,
+        status: str = "ACTIVE",
+        draft: str = "UNMODIFIED",
+        count: int = 2,
+    ) -> Account:
+        """The dataset's ``ListDatasets`` summary; ``draft`` and ``count`` describe its draft.
+
+        The defaults are a draft that matches a two-example newest version, as ``versions`` lists.
+        """
         return self.respond(
             "list_datasets",
             {
@@ -128,9 +140,10 @@ class Account:
                         "datasetArn": ARN,
                         "datasetId": dataset_id,
                         "datasetName": NAME,
-                        "status": "ACTIVE",
+                        "status": status,
+                        "draftStatus": draft,
                         "schemaType": schema,
-                        "exampleCount": 2,
+                        "exampleCount": count,
                         "createdAt": WHEN,
                         "updatedAt": WHEN,
                     }

@@ -379,6 +379,49 @@ def test_a_plan_after_the_newest_version_was_deleted_names_no_version_aws_would_
     account.done()
 
 
+def test_an_unchanged_slice_is_reported_unchanged_only_while_the_draft_matches_its_version(
+    aws, tmp_path, capsys
+):
+    from agentcore_dataset_stubs import a_slice, pointer
+    from calibrated_agent_evaluation.agentcore.datasets_codec import content_digest
+
+    path = tmp_path / "slice.json"
+    write_slice(path, a_slice(2, published=pointer("1", digest=content_digest(a_slice(2)))))
+    before = path.read_text()
+    argv = ["dataset", "publish", str(path), "--name", "orderbot_regressions"]
+    argv += ["--region", "us-west-2"]
+
+    matching = aws.account()
+    matching.existing().versions(1)
+    assert main(argv) == EXIT_OK
+    out = capsys.readouterr().out
+    assert "unchanged since version 1" in out
+    assert "draft still matches it, so nothing was written" in out
+    matching.done()
+
+    # A publish that stopped part way left the draft empty: the plan refills it.
+    emptied = aws.account()
+    emptied.existing(draft="MODIFIED", count=0).versions(1)
+    assert main(argv) == EXIT_OK
+    out = capsys.readouterr().out
+    assert "refills the draft of dataset 'orderbot_regressions'" in out
+    assert "no longer matches version 1" in out
+    assert "no new version is created" in out
+    assert "unchanged since version 1 of" not in out
+    assert "Nothing was written" in out
+    emptied.done()
+
+    refill = aws.account()
+    refill.existing(draft="MODIFIED", count=0).versions(1).examples([])
+    refill.add(2).get("ACTIVE", count=2)  # no version call queued: one would fail the stub
+    assert main([*argv, "--yes"]) == EXIT_OK
+    out = capsys.readouterr().out
+    assert "Refilled the draft of dataset orderbot_regressions" in out
+    assert "so no new version was created" in out
+    assert path.read_text() == before
+    refill.done()
+
+
 def test_publish_with_yes_records_the_version_in_the_slice_file(aws, slice_file, capsys):
     account = aws.account()
     account.no_datasets().create().get("ACTIVE").version("1").get("ACTIVE").versions(1)

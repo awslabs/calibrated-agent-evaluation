@@ -40,6 +40,13 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   number. It named the highest listed version plus one, which was wrong once the newest version
   had been deleted, since AgentCore does not reuse a deleted version's number.
   `DatasetPlan.next_version` is gone.
+- `dataset publish` reports a slice unchanged since its version only while the dataset's draft
+  still matches that version, read from the `ListDatasets` summary's draft status and example
+  count. Otherwise the plan says it refills the draft, and `--yes` replaces the draft with the
+  slice and creates no version (`DatasetPlan.refills_draft`). A publish that stopped after
+  clearing the draft left it empty, and publishing the unchanged slice again said it was
+  unchanged and left the draft empty. A slice whose recorded version was deleted is published
+  as a new version.
 - The Langfuse store keeps each trace, span and label in metadata as a string that starts with
   `calibrated-agent-evaluation-json:`, so a whole-number float such as `149.0` reads back as
   written. Langfuse parsed the envelopes the library wrote as JSON and returned such numbers as

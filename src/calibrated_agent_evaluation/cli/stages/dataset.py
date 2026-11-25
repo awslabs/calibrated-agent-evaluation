@@ -256,21 +256,28 @@ def _publish(args: argparse.Namespace) -> StageOutcome:
         region=args.region, profile=args.profile, handlers=[agentcore.dataset_guard()]
     ) as clients:
         plan = agentcore.plan_publish(clients, slice_, name)
-        what = (
-            f"creates a new dataset {name!r}"
-            if plan.creates_dataset
-            else f"creates a new version of dataset {name!r} ({plan.existing_id})"
-        )
+        recorded = slice_.published
+        if plan.creates_dataset:
+            what = f"creates a new dataset {name!r}"
+        elif plan.refills_draft and recorded is not None:
+            what = (
+                f"refills the draft of dataset {name!r} ({plan.existing_id}), which no longer "
+                f"matches version {recorded.version}; the slice is unchanged since that version, "
+                "so no new version is created"
+            )
+        else:
+            what = f"creates a new version of dataset {name!r} ({plan.existing_id})"
         plan_lines = [
             f"  dataset: {name} in {plan.region}",
             f"  schema: {plan.schema_type}",
             f"  scenarios: {plan.n_scenarios} ({plan.n_with_assertions} with assertions, "
             f"{plan.n_with_trajectory} with an expected tool order)",
         ]
-        if plan.unchanged and slice_.published is not None:
+        if plan.unchanged and recorded is not None:
             summary = [
-                f"{slice_path} is unchanged since version {slice_.published.version} of "
-                f"{slice_.published.dataset_name}, so no new version was created.",
+                f"{slice_path} is unchanged since version {recorded.version} of "
+                f"{recorded.dataset_name}, and the dataset's draft still matches it, so nothing "
+                "was written.",
             ]
             return _outcome(summary, plan_lines)
         if not args.yes:
@@ -281,6 +288,13 @@ def _publish(args: argparse.Namespace) -> StageOutcome:
             ]
             return _outcome(summary, [])
         published = agentcore.publish(clients, slice_, plan)
+    if plan.refills_draft and recorded is not None:
+        summary = [
+            f"Refilled the draft of dataset {recorded.dataset_name} ({recorded.dataset_id}) from "
+            f"{slice_path}, which is unchanged since version {recorded.version}, so no new version "
+            "was created.",
+        ]
+        return _outcome(summary, plan_lines)
     try:
         write_slice(slice_path, replace(slice_, published=published), force=True)
     except ScenarioError as exc:
