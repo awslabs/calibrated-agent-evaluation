@@ -4,7 +4,9 @@
 """Read-only readiness checks for an AgentCore account: `doctor --agentcore`.
 
 Each check reports pass, fail or unknown with a next step. Unknown means the check couldn't decide
-(denied, throttled, unreachable); it is never reported as pass. Every client the checks use carries
+(denied, throttled, unreachable); it is never reported as pass, and it fails the report unless it
+is informational: it found nothing wrong and needs nothing, as an empty Omni domain listing in an
+account whose Omni reads name no domain. Every client the checks use carries
 a :class:`~calibrated_agent_evaluation.agentcore.guards.ReadOnlyGuard` built from the operations the
 checks declare, so a check can't change the account even by mistake.
 """
@@ -80,6 +82,9 @@ class CheckResult(_DoctorModel):
 
     ``finding`` is what a passing check found that the plain report names beside it, such as
     where an endpoint's spans land; ``observed`` stays the detail ``--explain`` adds.
+    ``informational`` marks an unknown result that found nothing wrong and needs nothing done,
+    such as an empty Omni domain listing in an account whose Omni reads name no domain: it does
+    not fail the report. Only an unknown result can be informational.
     """
 
     name: str
@@ -87,6 +92,7 @@ class CheckResult(_DoctorModel):
     observed: str
     next_step: str | None = Field(default=None, validate_default=True)
     finding: str | None = None
+    informational: bool = False
 
     @field_validator("next_step")
     @classmethod
@@ -94,6 +100,16 @@ class CheckResult(_DoctorModel):
         status = info.data.get("status")
         if status not in (None, "pass") and not value:
             raise ValueError(f"check {info.data.get('name')!r} is {status} but gives no next step")
+        return value
+
+    @field_validator("informational")
+    @classmethod
+    def _only_an_unknown_is_informational(cls, value: bool, info: ValidationInfo) -> bool:
+        if value and info.data.get("status") != "unknown":
+            raise ValueError(
+                f"check {info.data.get('name')!r} is {info.data.get('status')}, and only an "
+                "unknown result can be informational"
+            )
         return value
 
 
@@ -133,8 +149,17 @@ class DoctorReport(_DoctorModel):
 
     @property
     def ok(self) -> bool:
-        """True only when every check passed."""
-        return all(r.status == "pass" for r in self.results)
+        """True when every check passed, or could not decide and found nothing wrong.
+
+        An unknown check is otherwise a gap (a denied or throttled call, a value not set), so
+        it fails the report as a failed check does; only an ``informational`` one does not.
+        """
+        return all(r.status == "pass" or r.informational for r in self.results)
+
+    @property
+    def informational(self) -> tuple[CheckResult, ...]:
+        """The checks that could not decide and need nothing, in order."""
+        return tuple(r for r in self.results if r.informational)
 
 
 class Check(Protocol):
@@ -488,6 +513,7 @@ class OmniDomainCheck:
                     "account's default telemetry and name no domain: try a read with --omni (each "
                     "query is billed)"
                 ),
+                informational=True,
             )
         wanted = [d for d in domains if target.omni_domain in (None, d.get("name"))]
         active = [d for d in wanted if d.get("status") == "ACTIVE"]

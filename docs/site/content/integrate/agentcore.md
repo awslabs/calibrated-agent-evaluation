@@ -190,7 +190,7 @@ saying STS is turned off for that region in the account's settings, and the othe
 Any other STS failure, a throttled call included, is reported as it is. Each check prints pass,
 fail or unknown
 with the next step; `--explain` adds what it observed. Every call is
-read-only: the command makes no other call and changes no setting, including the ones it reports. It exits 0 only when every check passes. `--runtime` takes the runtime's name or
+read-only: the command makes no other call and changes no setting, including the ones it reports. It exits 0 when every check passes, or when the only others are informational unknowns, which found nothing wrong and need nothing (the empty Omni domain listing); a failed check, or any other unknown one, such as a denied or throttled call, exits 1. `--runtime` takes the runtime's name or
 its id. `--runtime` and `--omni-domain` are
 optional; without them those checks report unknown. The credentials need the read-only actions the
 checks call: `bedrock-agentcore:ListEvaluators`, `ListAgentRuntimes` and `GetAgentRuntime`,

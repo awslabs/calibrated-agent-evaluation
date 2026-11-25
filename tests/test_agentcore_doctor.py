@@ -23,6 +23,7 @@ from calibrated_agent_evaluation.agentcore.doctor import (
     DEFAULT_CHECKS,
     CheckResult,
     ContentExtractionCheck,
+    DoctorReport,
     DoctorTarget,
     IndexingCheck,
     OmniDomainCheck,
@@ -141,6 +142,7 @@ class Account:
         span_pages: int = 1,
         layout: str = "split",
         region_call: bool = True,
+        omni_listed: bool = True,
     ) -> Account:
         if region_call:
             self.respond("bedrock-agentcore-control", "list_evaluators", {"evaluators": []})
@@ -161,15 +163,18 @@ class Account:
         )
         self._runtime_listing(runtime_pages)
         self.endpoint_groups({"DEFAULT": layout})
-        self._paged(
-            "cloudwatchomni",
-            "list_domains",
-            "items",
-            _domain(),
-            _domain("other"),
-            domain_pages,
-            "nextToken",
-        )
+        if omni_listed:
+            self._paged(
+                "cloudwatchomni",
+                "list_domains",
+                "items",
+                _domain(),
+                _domain("other"),
+                domain_pages,
+                "nextToken",
+            )
+        else:
+            self.respond("cloudwatchomni", "list_domains", {"items": []})
         self._runtime_listing(runtime_pages)
         self.respond(
             "bedrock-agentcore-control",
@@ -830,6 +835,44 @@ def test_the_cli_exits_zero_when_every_check_passes(
     assert code == 0
     assert "7/7 checks passed" in out.out
     assert "[pass] indexing" in out.out
+
+
+def test_an_informational_unknown_alone_leaves_the_exit_zero_and_says_so(
+    monkeypatch: pytest.MonkeyPatch, capsys: Any
+) -> None:
+    # An empty Omni domain listing could not decide whether Omni reads work and found nothing
+    # wrong, so it gates nothing: doctor still exits 0, and the summary names it.
+    code, out = _cli(Account().healthy(omni_listed=False), monkeypatch, capsys)
+
+    assert code == 0, out.err
+    assert "[unknown] omni_domain: no Omni domain listed" in out.out
+    assert "6/7 checks passed, and 1 could not decide but need nothing (omni_domain)" in out.out
+
+
+def test_a_denied_unknown_still_fails_the_report_beside_an_informational_one() -> None:
+    informational = CheckResult(
+        name="omni_domain",
+        status="unknown",
+        observed="none listed",
+        next_step="try",
+        informational=True,
+    )
+    denied = CheckResult(
+        name="indexing",
+        status="unknown",
+        observed="denied",
+        next_step="grant xray:GetIndexingRules",
+    )
+    report = DoctorReport(target=_target(), identity="arn", results=(informational,))
+    assert report.ok
+    assert not DoctorReport(target=_target(), identity="arn", results=(informational, denied)).ok
+
+
+def test_only_an_unknown_result_can_be_informational() -> None:
+    with pytest.raises(CalibratedAgentEvaluationDataError, match="only an unknown result"):
+        CheckResult(
+            name="indexing", status="fail", observed="1%", next_step="x", informational=True
+        )
 
 
 @pytest.mark.parametrize("layout", ["split", "unified"])

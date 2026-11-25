@@ -267,7 +267,9 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   `aws/spans` (split). It passed when any group existed under the runtime's id, for any endpoint.
 - `calibrated-agent-evaluation doctor --agentcore` reports an empty CloudWatch Omni domain listing
   as unknown ("no Omni domain listed; Omni reads may still work"). It failed the check, though Omni
-  reads name no domain and worked in an account that listed none.
+  reads name no domain and worked in an account that listed none. That unknown is informational:
+  alone it leaves doctor's exit 0, and the summary says it could not decide but needs nothing. Any
+  failed check, and any other unknown one, such as a denied call, still exits 1.
 - `calibrated-agent-evaluation doctor --agentcore --region` with a region the account has not
   enabled, such as an opt-in one, fails the region check saying the region isn't enabled: when STS
   there refuses the credentials as an invalid token, the doctor asks the global STS endpoint, and

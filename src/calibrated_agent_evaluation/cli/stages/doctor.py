@@ -30,7 +30,7 @@ from calibrated_agent_evaluation.cli.backends import local_root
 from calibrated_agent_evaluation.cli.dispatch import EXIT_DOMAIN_ERROR, EXIT_OK, StageOutcome
 
 if TYPE_CHECKING:
-    from calibrated_agent_evaluation.agentcore.doctor import CheckResult
+    from calibrated_agent_evaluation.agentcore.doctor import CheckResult, DoctorReport
 
 # What each extra unlocks, so the report reads as capabilities rather than package names. The
 # extras themselves, and the distributions each needs, come from the installed package metadata,
@@ -115,7 +115,7 @@ def doctor_handler(args: argparse.Namespace) -> StageOutcome:
     metadata without importing anything. The store is different: a local root that cannot be
     written, or a Langfuse backend with missing or rejected keys, exits 1, because every stage
     after this one would fail on it. ``--agentcore`` instead checks an AWS account with read-only
-    calls and exits 1 unless every check passes.
+    calls and exits 1 unless every check passes or is an informational unknown.
     """
     from calibrated_agent_evaluation.cli.errors import UsageError
 
@@ -223,7 +223,12 @@ def _langfuse_status() -> tuple[bool, str]:
 
 
 def agentcore_doctor(args: argparse.Namespace) -> StageOutcome:
-    """Run the AgentCore readiness checks; exit 0 only when every one passes."""
+    """Run the AgentCore readiness checks; exit 0 only when none failed or is a gap.
+
+    A check that passed, or an informational unknown (one that could not decide and found nothing
+    wrong, such as an empty Omni domain listing), leaves the exit 0; any failed check, and any
+    other unknown one (a denied or throttled call, a value not set), exits 1.
+    """
     # Each access below raises AgentCoreExtraMissing without the [agentcore] extra.
     import calibrated_agent_evaluation.agentcore as agentcore
     from calibrated_agent_evaluation.agentcore.aws_messages import no_region
@@ -260,7 +265,8 @@ def agentcore_doctor(args: argparse.Namespace) -> StageOutcome:
         "",
         *(_check_line_for(r) for r in report.results),
         "",
-        f"{passed}/{len(report.results)} checks passed. Every call was read-only.",
+        f"{passed}/{len(report.results)} checks passed{_informational_note(report)}. Every call "
+        "was read-only.",
     ]
     detail = "\n".join(f"{r.name}: {r.observed}" for r in report.results)
     return StageOutcome(
@@ -269,6 +275,15 @@ def agentcore_doctor(args: argparse.Namespace) -> StageOutcome:
         summary="\n".join(lines),
         detail=detail,
     )
+
+
+def _informational_note(report: DoctorReport) -> str:
+    """``, and N could not decide but need nothing: <names>``, or nothing when there are none."""
+    noted = report.informational
+    if not noted:
+        return ""
+    names = ", ".join(r.name for r in noted)
+    return f", and {len(noted)} could not decide but need nothing ({names})"
 
 
 def _check_line_for(result: CheckResult) -> str:
