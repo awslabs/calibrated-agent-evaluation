@@ -292,6 +292,10 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   records that version in the slice file and writes nothing to AgentCore. A new version stopped
   after AgentCore created it, before the slice file recorded it, made the next publish create
   another version of the same examples.
+- `calibrated-agent-evaluation dataset answers` and `dataset build` with `--trace ID` and a
+  `--frame` that trace is not in say the trace is in another frame, name it, and suggest dropping
+  `--frame` or passing the trace's own. They said no human FAIL label was agreed on the trace and
+  to label failures first.
 
 ## [0.1.0] - 2026-11-24
 

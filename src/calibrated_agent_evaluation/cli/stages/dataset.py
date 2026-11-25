@@ -141,7 +141,11 @@ def _refuse_existing_out(args: argparse.Namespace) -> None:
 
 
 def _store(args: argparse.Namespace) -> tuple[list[Trace], dict[str, list[Label]], list[str]]:
-    """The traces in scope (only ``--frame``'s, when given), their labels, and the scan's skips."""
+    """The traces in scope (only ``--frame``'s, when given), their labels, and the scan's skips.
+
+    Raises:
+        CliError: ``--trace`` names a trace in another frame than ``--frame``'s.
+    """
     from calibrated_agent_evaluation.cli.backends import open_backend
     from calibrated_agent_evaluation.cli.scope import read_scope, skip_lines
 
@@ -149,6 +153,14 @@ def _store(args: argparse.Namespace) -> tuple[list[Trace], dict[str, list[Label]
     with open_backend(args) as backend:
         scan = read_scope(backend, args)
         traces = [t for t in scan.traces if not frame or t.frame == frame]
+        if getattr(args, "trace_id", None) and len(traces) < len(scan.traces):
+            # The one trace --trace names is outside the frame: say so, not that it needs labels.
+            [named] = scan.traces
+            raise CliError(
+                f"trace {named.trace_id!r} is in the {named.frame} frame, not the {frame} frame "
+                f"--frame names, so there is nothing to read; drop --frame, or pass --frame "
+                f"{named.frame}"
+            )
         labels = {t.trace_id: list(backend.get_scores(t.trace_id)) for t in traces}
     return traces, labels, skip_lines(scan)
 

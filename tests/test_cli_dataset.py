@@ -338,6 +338,28 @@ def test_a_frame_with_nothing_to_build_is_named_in_the_refusal(
     assert not out.exists()
 
 
+@pytest.mark.parametrize("action", ["answers", "build"])
+def test_a_trace_outside_the_frame_is_refused_naming_its_frame(
+    two_frame_root, tmp_path, capsys, action
+):
+    out = tmp_path / "out.json"
+    argv = [action, "--trace", "ORD-DISC", "--frame", "production-representative"]
+
+    assert _dataset(two_frame_root, *argv, "--out", str(out)) != EXIT_OK
+
+    err = capsys.readouterr().err
+    assert (
+        "trace 'ORD-DISC' is in the discovery frame, not the production-representative frame "
+        "--frame names, so there is nothing to read; drop --frame, or pass --frame discovery"
+    ) in err
+    assert "label failures" not in err
+    assert not out.exists()
+
+    # In its own frame the trace is read as --trace alone reads it.
+    argv = [action, "--trace", "ORD-DISC", "--frame", "discovery", "--out", str(out)]
+    assert _dataset(two_frame_root, *argv) == EXIT_OK
+
+
 def test_frame_is_refused_by_the_actions_that_read_no_store(capsys):
     argv = ["dataset", "publish", "s.json", "--name", "n1", "--frame", "discovery"]
 
