@@ -68,6 +68,14 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   frame's traces; the build summary and the nothing-to-build refusal name the frame. They read
   every labeled trace in the store, so a slice built from a shared store held scenarios from
   traces the user did not mean to publish, and `--frame` was refused as an unknown argument.
+- A judge built from an AgentCore evaluator whose rating scale is categorical or
+  multi-dimensional, or from a derived evaluator whose base's scale is, is refused with
+  `AgentCoreRatingScaleUnsupported` before any billed call, and `classify_evaluator` classes such
+  an evaluator advisory-only. Before, the judge read only a numerical scale, stored FAIL for every
+  verdict whose label was not in a fixed list of pass words (such as "Good"), and was still
+  classed calibratable. Read with no judge (`ingest --with-scores`, `read_scores`), a result with
+  a label and no value is refused with `AgentCoreScoreCategorical`; the ingest skips and counts
+  it rather than storing a FAIL.
 - The Langfuse store keeps each trace, span and label in metadata as a string that starts with
   `calibrated-agent-evaluation-json:`, so a whole-number float such as `149.0` reads back as
   written. Langfuse parsed the envelopes the library wrote as JSON and returned such numbers as

@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import dataclasses
 import json
+import logging
 from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
@@ -182,6 +183,33 @@ def test_a_result_with_no_verdict_is_skipped_not_stored(tmp_path: Any) -> None:
     ingest_agentcore(source, backend=backend, with_scores=True)
     # The empty record was skipped; the valid one was still stored (no abort after the bad record).
     assert len(backend.get_scores("t-1")) == 1
+
+
+def test_a_categorical_result_is_counted_as_unreadable_not_stored_as_a_fail(
+    tmp_path: Any, caplog: pytest.LogCaptureFixture
+) -> None:
+    # AgentCore sends a categorical scale's result as a label with no value. Ingest has no judge,
+    # so no scale says whether "Good" passes: the result is counted and skipped, and the pass goes
+    # on to store the numerical result after it.
+    backend = LocalBackend(root=str(tmp_path / "store"))
+    categorical = {
+        "evaluatorArn": "arn:aws:bedrock-agentcore:us-west-2:111122223333:evaluator/refund-policy",
+        "evaluatorName": "refund-policy",
+        "context": {"spanContext": {"traceId": "t-1"}},
+        "value": None,
+        "label": "Good",
+    }
+    source = _FakeSource([_trace("t-1")], scores=[categorical, categorical, _score("t-1")])
+
+    with caplog.at_level(logging.WARNING, logger="calibrated_agent_evaluation.agentcore.ingest"):
+        ingest_agentcore(source, backend=backend, with_scores=True)
+
+    (stored,) = backend.get_scores("t-1")
+    assert "refund-policy" not in stored.critique
+    assert (
+        "skipped 2 evaluator result(s) with a label and no value, as a categorical rating scale "
+        "gives" in caplog.text
+    )
 
 
 def test_a_result_from_an_evaluator_with_no_pass_direction_is_skipped_not_stored(

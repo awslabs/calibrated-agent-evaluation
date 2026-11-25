@@ -18,6 +18,7 @@ from typing import TYPE_CHECKING, Any, Protocol, runtime_checkable
 
 from calibrated_agent_evaluation.agentcore.errors import (
     AgentCoreNoPassDirection,
+    AgentCoreScoreCategorical,
     AgentCoreScoreIncomplete,
 )
 from calibrated_agent_evaluation.agentcore.scores import result_to_label
@@ -131,7 +132,7 @@ def _ingest_scores(
     abort the pass after partial writes; an already-stored identity is skipped so a re-read adds no
     duplicate.
     """
-    stored = dropped = failed = 0
+    stored = dropped = failed = categorical = 0
     seen: dict[str, set[str]] = {}
     for result in results:
         context = result.setdefault("context", {})
@@ -145,6 +146,9 @@ def _ingest_scores(
         span_context["traceId"] = final_id
         try:
             label = result_to_label(result)
+        except AgentCoreScoreCategorical:
+            categorical += 1
+            continue
         except (AgentCoreScoreIncomplete, AgentCoreNoPassDirection):
             failed += 1
             continue
@@ -165,4 +169,10 @@ def _ingest_scores(
         )
     if failed:
         logger.warning("skipped %d evaluator result(s) that could not be mapped to a label", failed)
+    if categorical:
+        logger.warning(
+            "skipped %d evaluator result(s) with a label and no value, as a categorical rating "
+            "scale gives: nothing says which label is a pass, so none was stored as PASS or FAIL",
+            categorical,
+        )
     return stored

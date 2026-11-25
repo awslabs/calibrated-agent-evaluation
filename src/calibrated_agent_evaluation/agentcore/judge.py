@@ -39,6 +39,7 @@ from calibrated_agent_evaluation.agentcore.errors import (
     AgentCoreEvaluatorUnreadable,
     AgentCoreNoPassDirection,
     AgentCoreRatingScaleMalformed,
+    AgentCoreRatingScaleUnsupported,
     AgentCoreScoreOffScale,
 )
 from calibrated_agent_evaluation.schema.types import Outcome
@@ -218,6 +219,56 @@ def _rating_scale(config: dict[str, Any]) -> tuple[ScaleValue, ...]:
     return tuple(rungs)
 
 
+# Why each kind of rating scale AgentCore publishes besides a numerical one gives no verdict.
+_UNREADABLE_SCALES = {
+    "categorical": "its labels have no published order or pass side",
+    "multiDimensional": (
+        "it scores several dimensions, none with a published pass side, and a judge gives one "
+        "verdict per trace"
+    ),
+}
+
+
+def _non_numerical_scale(config: dict[str, Any]) -> str | None:
+    """The kind of rating scale ``config`` publishes when it is not numerical, else ``None``.
+
+    AgentCore publishes ``numerical``, ``categorical`` or ``multiDimensional``; any kind but
+    ``numerical`` that holds anything is returned (the first by name, should there be several).
+    """
+    scale = (config.get("llmAsAJudge") or {}).get("ratingScale")
+    if not isinstance(scale, dict):
+        return None
+    kinds = sorted(str(kind) for kind, rungs in scale.items() if kind != "numerical" and rungs)
+    return kinds[0] if kinds else None
+
+
+def _require_numerical_scale(config: dict[str, Any], *, name: str, base_id: str | None) -> None:
+    """Refuse a judge whose scoring evaluator publishes a rating scale that is not numerical.
+
+    Raises :class:`AgentCoreRatingScaleUnsupported` naming the evaluator, the kind of scale and,
+    for a categorical one, its labels.
+    """
+    kind = _non_numerical_scale(config)
+    if kind is None:
+        return
+    rungs = ((config.get("llmAsAJudge") or {}).get("ratingScale") or {}).get(kind)
+    labels = [
+        str(rung["label"])
+        for rung in (rungs if isinstance(rungs, list) else [])
+        if isinstance(rung, dict) and rung.get("label")
+    ]
+    shown = f" (labels {', '.join(map(repr, labels))})" if kind == "categorical" and labels else ""
+    whose = f"its base evaluator {base_id!r} publishes" if base_id else "it publishes"
+    why = _UNREADABLE_SCALES.get(kind, "it is not an ordered numerical scale")
+    raise AgentCoreRatingScaleUnsupported(
+        f"evaluator {name!r} cannot be a judge: {whose} a {kind} rating scale{shown}, and a judge "
+        f"reads its verdict from a value's place on a numerical scale. Here {why}, so reading a "
+        "result as PASS or FAIL would be a guess, and the judge is refused before any billed "
+        "call. Use an evaluator with a numerical rating scale, such as a Custom evaluator whose "
+        "rungs are scored values (0.0 for a fail and 1.0 for a pass, say)"
+    )
+
+
 def outcome_for_value(
     value: float, rating_scale: tuple[ScaleValue, ...], *, inverted: bool = False
 ) -> Outcome:
@@ -252,8 +303,12 @@ def classify_evaluator(evaluator: dict[str, Any]) -> CalibratabilityClass:
     ``Custom`` is calibratable; ``CustomDerived`` only with a pinned model; ``CustomCode`` only when
     pinned to a qualified Lambda version. Everything else — ``Builtin``, ``ThirdParty``, or an
     evaluator type this version does not recognise — is advisory-only, the conservative default.
+    An evaluator whose rating scale is not numerical (categorical or multi-dimensional) is
+    advisory-only whatever its type, since no judge can read its verdicts.
     """
     config = evaluator.get("evaluatorConfig") or {}
+    if _non_numerical_scale(config) is not None:
+        return CalibratabilityClass.ADVISORY_ONLY
     return _calibratability(
         evaluator.get("evaluatorType"), _pinned_model(config), _qualified_lambda(config)
     )
@@ -456,8 +511,9 @@ def judge_from_evaluator(
     derived evaluator comes without its base's document (or with another evaluator's),
     :class:`AgentCoreEvaluatorLevelUnsupported` for an evaluator whose own level is not ``TRACE``,
     :class:`AgentCoreEvaluatorUnreadable` for a ``Custom`` evaluator read without its instructions
-    or rating scale, :class:`AgentCoreNoPassDirection` for an evaluator whose score has no pass
-    direction, and
+    or rating scale, :class:`AgentCoreRatingScaleUnsupported` for an evaluator (or a derived
+    evaluator's base) whose rating scale is categorical or multi-dimensional,
+    :class:`AgentCoreNoPassDirection` for an evaluator whose score has no pass direction, and
     :class:`AgentCoreRatingScaleMalformed` for a scale that cannot be read.
     """
     raw_level = evaluator.get("level")
@@ -480,6 +536,9 @@ def judge_from_evaluator(
         scoring = base_evaluator.get("evaluatorConfig") or {}
         base_updated_at = _iso(base_evaluator.get("updatedAt"))
         names.add(base_id)
+    _require_numerical_scale(
+        scoring, name=name, base_id=base_id if isinstance(base_id, str) and base_id else None
+    )
     inverted = scores_inverted(names)
     return AgentCoreJudge(
         judge_id=judge_id,

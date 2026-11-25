@@ -107,8 +107,11 @@ had arrived; run it again once the window ended more than 300 seconds ago, when 
 final. With `--omni`, each read is two billed queries.
 
 `--with-scores` also stores AgentCore's evaluator results for the window's traces as advisory
-labels. The ingest reads the traces and every result before it writes anything. Through Logs
-Insights it reads each log group under `/aws/bedrock-agentcore/evaluations/`, and skips, on a
+labels. A result with a label and no value, which is what a categorical rating scale gives, is not
+stored: with no judge's scale to read it against, nothing says whether its label is a pass, so the
+ingest logs how many it skipped. The ingest reads the traces and every result before it writes
+anything. Through Logs Insights it reads each log group under
+`/aws/bedrock-agentcore/evaluations/`, and skips, on a
 `[scores] skipped` line, a group created after `--until`, since that group holds no result for the
 window. If a group can't be read, the ingest stops with nothing stored and names each such group
 and the reason; grant the role `logs:StartQuery`, `logs:GetQueryResults` and `logs:FilterLogEvents`
@@ -518,6 +521,12 @@ enabled online config has used an evaluator, AgentCore refuses to edit it for go
 the config is paused or deleted, so to change an attached judge create a new evaluator from the revised prompt and certify
 it; `read` and `publish` still check each attached evaluator's configuration against the one it
 was certified with, and report one that changed or was deleted.
+
+A judge reads each verdict from a value's place on the evaluator's numerical rating scale. An
+AgentCore judge file naming an evaluator whose scale is categorical or multi-dimensional (or a
+derived evaluator whose base's scale is) is refused with `AgentCoreRatingScaleUnsupported` when
+the judge is built, before any billed call, since nothing says which of its labels is a pass.
+Create the evaluator with a numerical scale instead.
 
 `read` reads the config's results from its own log group and stores each as the judge's verdict.
 It leaves out the sessions the judge's own calibration and bias runs sent, stores nothing for a

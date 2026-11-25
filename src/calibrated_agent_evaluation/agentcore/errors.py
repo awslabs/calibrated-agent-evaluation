@@ -41,6 +41,7 @@ __all__ = [
     "AgentCoreNotReplayable",
     "AgentCorePartialResult",
     "AgentCoreRatingScaleMalformed",
+    "AgentCoreRatingScaleUnsupported",
     "AgentCoreReferenceDropped",
     "AgentCoreReplayProvenanceError",
     "AgentCoreResourceExists",
@@ -48,6 +49,7 @@ __all__ = [
     "AgentCoreResultUnaddressable",
     "AgentCoreRunDeclined",
     "AgentCoreRuntimeNotFound",
+    "AgentCoreScoreCategorical",
     "AgentCoreScoreIncomplete",
     "AgentCoreScoreOffScale",
     "AgentCoreSettlingLag",
@@ -315,6 +317,15 @@ class DraftNamingTooLarge(DetectorError):
     """
 
 
+class AgentCoreScoreCategorical(AgentCoreError):
+    """An evaluator result read without its evaluator's scale carries a label and no value.
+
+    AgentCore gives a categorical scale's results a label and no value. Without the evaluator's
+    scale nothing says which label is a pass, so the result is counted as unreadable rather than
+    stored as a PASS or FAIL read off a fixed list of label words.
+    """
+
+
 class AgentCoreScoreOffScale(AgentCoreError):
     """An evaluator result's numeric value is not on the evaluator's published rating scale.
 
@@ -391,6 +402,16 @@ class AgentCoreRatingScaleMalformed(AgentCoreError):
     A rung that is not an object, carries no numeric value, or repeats another rung's value would
     have to be dropped or guessed to build the scale, which silently moves the pass boundary. The
     judge is refused instead.
+    """
+
+
+class AgentCoreRatingScaleUnsupported(AgentCoreError):
+    """An evaluator publishes a rating scale that is not numerical, so no judge is built from it.
+
+    A judge reads its binary outcome from a value's place on an ordered numerical scale. A
+    categorical scale's labels and a multi-dimensional scale's dimensions have no published order
+    or pass side, so reading one as PASS or FAIL would be a guess. The judge is refused when it is
+    built, before any billed call, and such an evaluator is never classed calibratable.
     """
 
 
