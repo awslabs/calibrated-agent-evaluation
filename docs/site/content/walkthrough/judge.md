@@ -294,7 +294,9 @@ A certified judge with a clear bias check is admitted: `calibrated-agent-evaluat
 replies with it and writes its verdicts, and it refuses for any judge that has not passed both
 checks. Each verdict names the judge version that made it, so running `judge` again scores only the
 replies that version has not judged for the mode yet; the output, and an AgentCore judge's plan,
-say how many it skipped. Those verdicts feed two different numbers.
+say how many it skipped. A run that records a cassette (`--cassette-mode record`) judges every
+reply again, so the cassette holds a reply for each, and says how many it judged again. Those
+verdicts feed two different numbers.
 
 The CI gate in [step 5](gate.md) reads the verdicts directly.
 

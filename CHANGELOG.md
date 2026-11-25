@@ -27,6 +27,11 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   `{"text": <reply>}`, so one AgentCore run read by `generate --run` and by `ingest --source
   agentcore` had two output shapes, and `score --scorer code` refused a JSON reply the executor
   stored. `probe` traces still store `{"text": <reply>}`.
+- `calibrated-agent-evaluation judge --cassette PATH --cassette-mode record` judges every target
+  again, including those that already hold this judge version's verdict for the mode, and says
+  how many it re-judged because the cassette is being recorded. Record mode calls the live model
+  for every judge call, so the cassette holds a reply for each target. A run in any other mode
+  still leaves those targets out.
 
 ### Fixed
 
