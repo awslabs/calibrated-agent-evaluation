@@ -385,6 +385,13 @@ one `report --audit-id` takes.
 
 --8<-- "fixtures/expected/docs/integrate-agentcore-audit-report.txt"
 
+Under the traffic counts, a warning marks an arm whose AgentCore `sampleSize` is above the runtime
+sessions the arms read counted. The claim then counts sessions the read did not see: ones outside
+its window, or, when another test evaluates through the same online evaluation configuration, that
+test's sessions under the same variant names. The report notes any other stored A/B test whose
+claim names the same configuration. Here the fixture read covers a few sessions of a test that
+evaluated over a hundred per arm.
+
 `calibrated-agent-evaluation audit recommendation --recommendation-id ID` records a recommendation
 the same way, and `calibrated-agent-evaluation audit retest METRIC --recommendation-id ID` re-tests
 its result bundle version against its input version. The development set comes from the

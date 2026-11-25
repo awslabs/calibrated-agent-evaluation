@@ -863,7 +863,7 @@ def _report(args: argparse.Namespace) -> StageOutcome:
                 claims, str(args.recommendation_id), args.claim_record
             )
             summary = ReadSummary(read_id=None)
-        lines = render_report(claim, summary, retest_hint=hint)
+        lines = render_report(claim, summary, retest_hint=hint, other_claims=_ab_claims(claims))
         return StageOutcome(stage="audit", exit_code=EXIT_OK, summary="\n".join(lines), detail="")
     for flag, named, own in (
         ("--claim-record", args.claim_record, audit.claim_record_id),
@@ -894,5 +894,19 @@ def _report(args: argparse.Namespace) -> StageOutcome:
         counts=dict(audit.arm_counts),
         applied_bundle_checked=audit.applied_bundle_checked,
     )
-    lines = render_report(claim, summary, audit=audit, improve=improve, retest_hint=hint)
+    lines = render_report(
+        claim,
+        summary,
+        audit=audit,
+        improve=improve,
+        retest_hint=hint,
+        other_claims=_ab_claims(claims),
+    )
     return StageOutcome(stage="audit", exit_code=EXIT_OK, summary="\n".join(lines), detail="")
+
+
+def _ab_claims(claims: Sequence[Any]) -> list[AbTestClaimRecord]:
+    """The A/B test claim records among ``claims`` (none, for a recommendation's report)."""
+    from calibrated_agent_evaluation.agentcore.audit_types import AbTestClaimRecord
+
+    return [c for c in claims if isinstance(c, AbTestClaimRecord)]

@@ -1064,6 +1064,53 @@ def test_the_report_makes_no_aws_call(
     assert "Calibrated Agent Evaluation re-test" in capsys.readouterr().out
 
 
+def test_a_claim_sample_size_above_the_arms_read_sessions_is_flagged_in_report(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    from calibrated_agent_evaluation.agentcore.audit_report import ReadSummary, render_report
+
+    # The stopped test claims 120 and 118 sessions; the stored arms read counted 2 in each arm.
+    root = _ab_root(tmp_path, monkeypatch)
+    capsys.readouterr()
+    assert _report(root) == EXIT_OK
+    out = capsys.readouterr().out
+    for arm, size in (("C", 120), ("T1", 118)):
+        assert (
+            f"warning: AgentCore's sampleSize for {arm} ({size}) is above the 2 runtime "
+            "session(s) this arms read counted"
+        ) in out
+
+    # A read that counted at least the claimed sessions raises no warning.
+    [claim] = load_records_of(root, "agentcore-abtest")
+    counted = ReadSummary(
+        read_id="arms-counted", counts={"C.runtime_sessions": 120, "T1.runtime_sessions": 118}
+    )
+    assert not any("warning:" in line for line in render_report(claim, counted))
+
+
+def test_two_claims_sharing_one_online_config_are_flagged(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    root = tmp_path / "root"
+    # The A/A and the stopped fixture tests evaluate through one online evaluation config.
+    assert _run_abtest(root, monkeypatch) == EXIT_OK
+    assert _run_abtest(root, monkeypatch) == EXIT_OK  # a re-read of the same test
+    assert _run_abtest(root, monkeypatch, "abtest_aa.json") == EXIT_OK
+    [config] = {arn for c in _claims(root) for arn in c["evaluation_config_arns"]}
+    capsys.readouterr()
+
+    aa = ["--ab-test-id", "fixture-abtest-aa"]
+    assert _report(root, subject=aa) == EXIT_OK
+    note = "note: A/B test(s) fixture-abtest-stopped also evaluate through online evaluation "
+    assert f"{note}configuration {config}" in capsys.readouterr().out
+
+    stopped = _claims(root)[0]["record_id"]
+    assert _report(root, "--claim-record", stopped) == EXIT_OK
+    out = capsys.readouterr().out
+    assert "note: A/B test(s) fixture-abtest-aa also evaluate" in out
+    assert "fixture-abtest-stopped also evaluate" not in out
+
+
 def test_a_report_takes_its_arms_read_and_counts_from_its_audit_record(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:

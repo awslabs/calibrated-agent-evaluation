@@ -265,6 +265,49 @@ def read_summary(assignments: Sequence[ArmAssignment]) -> ReadSummary:
     )
 
 
+def _sample_warnings(claim: AbTestClaimRecord, counts: Mapping[str, int]) -> list[str]:
+    """A warning per arm whose AgentCore sampleSize is above the sessions the arms read counted."""
+    lines: list[str] = []
+    for arm in ("C", "T1"):
+        sizes = [
+            s.sample_size
+            for c in claim.evaluator_claims
+            for s in (c.control, *c.variants)
+            if s.variant_name == arm
+        ]
+        sessions = counts.get(f"{arm}.runtime_sessions", 0)
+        if sizes and max(sizes) > sessions:
+            lines.append(
+                f"    warning: AgentCore's sampleSize for {arm} ({max(sizes)}) is above the "
+                f"{sessions} runtime session(s) this arms read counted, so the claim counts "
+                "sessions the read did not see: outside its window, or another test's on the "
+                "same online evaluation configuration"
+            )
+    return lines
+
+
+def _shared_config_lines(
+    claim: AbTestClaimRecord, others: Sequence[AbTestClaimRecord]
+) -> list[str]:
+    """A note per online evaluation configuration another stored A/B test's claim also names."""
+    lines: list[str] = []
+    for arn in claim.evaluation_config_arns:
+        sharing = sorted(
+            {
+                o.ab_test_id
+                for o in others
+                if o.ab_test_id != claim.ab_test_id and arn in o.evaluation_config_arns
+            }
+        )
+        if sharing:
+            lines.append(
+                f"  note: A/B test(s) {', '.join(sharing)} also evaluate through online "
+                f"evaluation configuration {arn}; if their variant names match this test's, "
+                "AgentCore's figures for an arm may include their sessions"
+            )
+    return lines
+
+
 def _traffic_lines(claim: AbTestClaimRecord, summary: ReadSummary) -> list[str]:
     if summary.read_id is None:
         return [
@@ -292,6 +335,7 @@ def _traffic_lines(claim: AbTestClaimRecord, summary: ReadSummary) -> list[str]:
             f"    {arm}: {counts.get(f'{arm}.traces', 0)} trace(s) in "
             f"{counts.get(f'{arm}.runtime_sessions', 0)} runtime session(s){beside}"
         )
+    lines.extend(_sample_warnings(claim, counts))
     lines.append(
         f"    traces without a runtime session: "
         f"{sum(counts.get(f'{arm}.without_session', 0) for arm in ('C', 'T1'))}"
@@ -414,10 +458,19 @@ def render_report(
     audit: AuditRecord | None = None,
     improve: ImproveRecord | None = None,
     retest_hint: str = "calibrated-agent-evaluation audit retest",
+    other_claims: Sequence[AbTestClaimRecord] = (),
 ) -> list[str]:
-    """The side-by-side report: AgentCore's claim, and the library's re-test when one is stored."""
+    """The side-by-side report: AgentCore's claim, and the library's re-test when one is stored.
+
+    ``other_claims`` are the root's other stored A/B claim records; one of another test that
+    names the same online evaluation configuration is noted under the claim.
+    """
     if isinstance(claim, AbTestClaimRecord):
-        lines = [*claim_lines(claim), *_traffic_lines(claim, summary)]
+        lines = [
+            *claim_lines(claim),
+            *_shared_config_lines(claim, other_claims),
+            *_traffic_lines(claim, summary),
+        ]
     else:
         lines = recommendation_lines(claim)
     lines.append(_UNITS)

@@ -144,6 +144,10 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   yet. `audit arms` prints its count of assigned traces the store does not hold, and `audit
   retest` the audit and improve record ids it stored. Each of these printed only under
   `--explain`, and `--explain` printed the plain lines twice; it now adds only the other lines.
+- `calibrated-agent-evaluation audit report` warns when an arm's AgentCore `sampleSize` is above
+  the runtime sessions the arms read counted, and notes another stored A/B test whose claim names
+  the same online evaluation configuration. An A/A test run on a Gateway and configuration an
+  earlier test used was reported with the earlier test's figures, and nothing pointed it out.
 
 ## [0.1.0] - 2026-11-24
 
