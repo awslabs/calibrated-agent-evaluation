@@ -10,9 +10,9 @@ result sets; SQL always runs locally and takes no sandbox (there is no remote-SQ
 
 Both implement the existing ``Scorer`` protocol (``lane=CI_GATE``, a ``Label`` with ``kind="code"``,
 a binary outcome and a non-empty critique) with no change to it. An *infrastructure* failure
-(sandbox cannot start, backend unreachable) is re-wrapped as ``ScorerError`` and no Label is
-returned; a program that runs and fails its tests, or a candidate query that errors, is a normal
-FAIL verdict.
+(sandbox or test runner cannot start, backend unreachable) is re-wrapped as ``ScorerError`` and no
+Label is returned; a program that runs and fails its tests, or a candidate query that errors, is a
+normal FAIL verdict.
 """
 
 from __future__ import annotations
@@ -141,23 +141,27 @@ _main()
 # delivered reliably (the managed Code Interpreter drops a kernel's stdout when it dies on a hard
 # ``os._exit``, which an in-process watchdog would have required). The nonce is generated here at
 # run time and handed to the runner over stdin only, never written to a file.
+#
+# A runner that cannot be started is reported as a harness error, which the scorer raises as an
+# infrastructure failure: the candidate never ran, so there is no verdict to give.
 _HARNESS_TEMPLATE = r"""
 import base64, json, secrets, subprocess, sys
 
 _MARKER = @@MARKER@@
 _TIMEOUT = @@TIMEOUT@@
 _TESTS = base64.b64decode(@@TESTS_B64@@).decode("utf-8")
-for _name, _b64 in (
-    ("_calibrated_agent_evaluation_solution.py", @@CODE_B64@@),
-    ("_calibrated_agent_evaluation_runner.py", @@RUNNER_B64@@),
-):
-    with open(_name, "w", encoding="utf-8") as _f:
-        _f.write(base64.b64decode(_b64).decode("utf-8"))
 
 _nonce = secrets.token_hex(16)
 _timed_out = False
+_start_error = None
 _stdout = b""
 try:
+    for _name, _b64 in (
+        ("_calibrated_agent_evaluation_solution.py", @@CODE_B64@@),
+        ("_calibrated_agent_evaluation_runner.py", @@RUNNER_B64@@),
+    ):
+        with open(_name, "w", encoding="utf-8") as _f:
+            _f.write(base64.b64decode(_b64).decode("utf-8"))
     _stdout = subprocess.run(
         [sys.executable, "-I", "_calibrated_agent_evaluation_runner.py"],
         input=json.dumps({"nonce": _nonce, "tests": _TESTS}).encode("utf-8"),
@@ -166,13 +170,14 @@ try:
     ).stdout
 except subprocess.TimeoutExpired:
     _timed_out = True
-except Exception:
-    pass
+except Exception as _exc:
+    _start_error = "%s: %s" % (type(_exc).__name__, _exc)
 
 _result = {
-    "passed": False, "error": None, "test_line": None, "tail": "", "timed_out": _timed_out
+    "passed": False, "error": None, "test_line": None, "tail": "", "timed_out": _timed_out,
+    "harness_error": _start_error,
 }
-if not _timed_out:
+if _start_error is None and not _timed_out:
     _tag = _nonce + " "
     _records = [
         _line[len(_tag):]
@@ -273,7 +278,8 @@ class CodeExecutionScorer:
         Raises:
             ScorerError: the output lacks a string ``code``, the language is not Python, the
                 expected value does not carry the string ``tests`` oracle, or the sandbox could not
-                run the program (an infrastructure failure, not a test failure).
+                run the program or start its test runner (an infrastructure failure, not a test
+                failure).
         """
         code = output.get("code")
         if not isinstance(code, str):
@@ -311,6 +317,15 @@ class CodeExecutionScorer:
             tail = _last_line(result.stderr or result.stdout) or "no result reported"
             return _label(
                 trace_id, "FAIL", f"code execution ended before the tests completed: {tail}"
+            )
+        harness_error = marker.get("harness_error")
+        if harness_error:
+            # The candidate never ran, so a FAIL would blame it for a broken sandbox.
+            raise ScorerError(
+                f"code execution could not be run: the harness could not start the test runner "
+                f"({harness_error}), so the candidate never ran and gets no verdict. Check that "
+                "the sandbox's Python can write its working directory and start a child process, "
+                "then score again"
             )
         if marker.get("timed_out"):
             return _label(trace_id, "FAIL", self._timeout_critique())

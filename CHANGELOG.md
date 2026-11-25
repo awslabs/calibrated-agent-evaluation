@@ -34,6 +34,9 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   an infinity, which reached the model as text that is not JSON. `detector_bedrock_model` refuses
   a `region` that is not a lower-case region name with `DetectorConfigError` when it builds the
   model; an empty one used the default region and the others failed only at the first call.
+- The code scorer raises `ScorerError`, naming the cause, when the sandbox cannot start the
+  process that runs the candidate's tests, and stores no verdict. Before, it scored the trace FAIL
+  with a critique that blamed the candidate, which never ran.
 
 ## [0.1.0] - 2026-11-24
 

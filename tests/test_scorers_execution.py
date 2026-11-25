@@ -7,7 +7,7 @@ from __future__ import annotations
 
 import pytest
 
-from calibrated_agent_evaluation.execute import SandboxError, SandboxResult
+from calibrated_agent_evaluation.execute import LocalSubprocessSandbox, SandboxError, SandboxResult
 from calibrated_agent_evaluation.scorers import CodeExecutionScorer, SqlExecutionScorer
 from calibrated_agent_evaluation.scorers.base import ScorerLane
 from calibrated_agent_evaluation.scorers.errors import ScorerError
@@ -123,6 +123,27 @@ def test_an_infrastructure_failure_raises_scorer_error_and_returns_no_label() ->
         CodeExecutionScorer(_BrokenSandbox()).score(
             {"code": _GOOD}, {"tests": _TESTS}, trace_id="broken"
         )
+
+
+class _NoRunnerInterpreterSandbox:
+    """The local sandbox, but the harness's interpreter path names no file, so the harness runs and
+    cannot start the process that runs the candidate and its tests."""
+
+    def run_code(self, code, *, language="python", timeout_s, files=None) -> SandboxResult:
+        broken = "import sys\nsys.executable = '/nonexistent/python3'\n" + code
+        return LocalSubprocessSandbox().run_code(
+            broken, language=language, timeout_s=timeout_s, files=files
+        )
+
+
+def test_a_runner_that_cannot_start_raises_scorer_error_and_returns_no_label() -> None:
+    """A test runner that never started is a sandbox problem, not a verdict on the candidate: the
+    scorer refuses, naming the start failure, rather than scoring a correct solution FAIL."""
+    with pytest.raises(ScorerError, match="could not start the test runner") as refused:
+        CodeExecutionScorer(_NoRunnerInterpreterSandbox(), timeout_s=10).score(
+            {"code": _GOOD}, {"tests": _TESTS}, trace_id="t-no-runner"
+        )
+    assert "/nonexistent/python3" in str(refused.value)
 
 
 def test_missing_code_is_refused() -> None:
