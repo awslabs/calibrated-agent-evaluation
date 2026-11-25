@@ -15,6 +15,12 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   judge, such as ones brought in with `load` without their records, are refused with
   `JudgeNotAdmittedError` (exit 1). Before, `judge` refused to score with an unadmitted judge, but
   `run` gated whatever judge verdicts were in scope.
+- `calibrated-agent-evaluation judge` leaves out a trace (or, for a span judge, a span) that
+  already holds a verdict for the judge file's mode from the same judge version
+  (`<judge_id>@<fingerprint>`), and says how many it left out; an AgentCore judge's plan says it
+  before anything is billed. When nothing is left to score, it sends nothing and writes no
+  verdict or run record. Before, a rerun scored and billed every trace again and stored a second
+  verdict when the result differed. A changed judge, or another mode, still scores every trace.
 - `generate --run --executor agentcore` and simulated multi-turn conversations (`generate
   --multi-turn`, `dataset run`) store the agent's reply as `ingest` does: a reply that is a JSON
   object is stored as that object, and any other reply under `answer`. Before, they stored

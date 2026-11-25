@@ -292,7 +292,9 @@ the judge's certification, though it can change how well the judge reads the new
 
 A certified judge with a clear bias check is admitted: `calibrated-agent-evaluation judge` scores
 replies with it and writes its verdicts, and it refuses for any judge that has not passed both
-checks. Those verdicts feed two different numbers.
+checks. Each verdict names the judge version that made it, so running `judge` again scores only the
+replies that version has not judged for the mode yet; the output, and an AgentCore judge's plan,
+say how many it skipped. Those verdicts feed two different numbers.
 
 The CI gate in [step 5](gate.md) reads the verdicts directly.
 

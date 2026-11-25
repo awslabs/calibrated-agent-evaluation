@@ -35,15 +35,19 @@ pytest.importorskip("inspect_ai")
 _MODEL = "mockllm/model"
 
 
-@pytest.fixture
-def root(tmp_path, monkeypatch):
-    monkeypatch.delenv("CALIBRATED_AGENT_EVALUATION_LOCAL_ROOT", raising=False)
-    root = tmp_path / "store"
+def _admitted_store(root: Path) -> Path:
+    """A store of three human-labelled traces, with the judge certified and CLEAR for it."""
     seed_verdicts(root, 2, 1, rater_id=None, kind="human")
     fingerprint = judge_fingerprint(model=_MODEL)
     store_calibration(root, certified_calibration(model=_MODEL, fingerprint=fingerprint))
     store_battery(root, clear_battery(model=_MODEL, fingerprint=fingerprint))
     return root
+
+
+@pytest.fixture
+def root(tmp_path, monkeypatch):
+    monkeypatch.delenv("CALIBRATED_AGENT_EVALUATION_LOCAL_ROOT", raising=False)
+    return _admitted_store(tmp_path / "store")
 
 
 @pytest.fixture
@@ -131,7 +135,9 @@ def test_record_mode_calls_the_model_again_and_overwrites_what_the_cassette_hold
 
     monkeypatch.undo()
     _script_the_llm(monkeypatch, ["fail", "fail", "fail"])
-    assert _judge(root, judge_file, *args) == EXIT_OK
+    # A store whose traces hold no verdict yet: in the first store, the judge skips every trace.
+    fresh = _admitted_store(tmp_path / "fresh")
+    assert _judge(fresh, judge_file, *args) == EXIT_OK
     after = cassette.read_text(encoding="utf-8")
     assert after != before
     assert len(json.loads(after)["entries"]) == len(json.loads(before)["entries"])
