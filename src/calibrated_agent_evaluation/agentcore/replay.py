@@ -395,8 +395,13 @@ def _check_judges(
     stores: Sequence[tuple[Path, Mapping[str, Sequence[Label]]]],
     calibration: Sequence[CalibrationRecord],
     bias: Sequence[BiasBatteryRecord],
+    record_root: Path | None = None,
 ) -> dict[str, str]:
-    """The one certified rater of every judged failure mode, or a typed refusal."""
+    """The one certified rater of every judged failure mode, or a typed refusal.
+
+    ``record_root`` is where ``calibration`` and ``bias`` were read, named in the refusal.
+    """
+    searched = f"the record root {record_root}" if record_root is not None else "the records given"
     raters: dict[str, dict[str, list[Path]]] = {}
     for store, labels in stores:
         for trace_id in sorted(labels):
@@ -429,7 +434,7 @@ def _check_judges(
     for mode in sorted(raters):
         [(rater, stores_of)] = raters[mode].items()
         judge, _, fingerprint = rater.rpartition("@")
-        where = f"failure mode {mode!r}, rater {rater}, in {stores_of[0]}"
+        where = f"failure mode {mode!r}, rater {rater}, judged in {stores_of[0]}"
         for kind, records, wanted, field_name in (
             ("calibration", calibration, "CERTIFIED", "result"),
             ("bias", bias, "CLEAR", "verdict"),
@@ -437,16 +442,20 @@ def _check_judges(
             newest = _newest(records, judge, fingerprint)
             if newest is None:
                 carried = sorted({str(r.judge_fingerprint) for r in records if r.judge_id == judge})
+                stage = "calibrate" if kind == "calibration" else "bias"
+                into = f" --root {record_root}" if record_root is not None else ""
                 raise AgentCoreUncertifiedJudge(
-                    f"{where}: no {kind} record for this judge and fingerprint"
+                    f"{where}: no {kind} record for this judge and fingerprint in {searched}"
                     + (f" (its records carry {', '.join(carried)})" if carried else "")
-                    + "; run `calibrated-agent-evaluation "
-                    + f"{'calibrate' if kind == 'calibration' else 'bias'}` first"
+                    + ". If the judge was certified in another root, load its records into this "
+                    "one: `calibrated-agent-evaluation --root OTHER dump DIR --judges-only --judge "
+                    f"FILE` there, then `calibrated-agent-evaluation{into} load DIR`. Otherwise "
+                    f"run `calibrated-agent-evaluation {stage}` for it first"
                 )
             value = getattr(newest, field_name)
             if value != wanted:
                 raise AgentCoreUncertifiedJudge(
-                    f"{where}: its newest {kind} record is {value}, not {wanted}"
+                    f"{where}: its newest {kind} record in {searched} is {value}, not {wanted}"
                 )
         out[mode] = rater
     return out
@@ -465,6 +474,7 @@ def check_replay(
     prior_improves: Sequence[ImproveRecord],
     verdict_source: str,
     judge_records: tuple[Sequence[CalibrationRecord], Sequence[BiasBatteryRecord]] = ((), ()),
+    record_root: str | Path | None = None,
 ) -> ReplayCheck:
     """Check, in order, that two replay stores can decide a change, before it is evaluated.
 
@@ -476,7 +486,8 @@ def check_replay(
     6. No confirmation prompt was in an earlier re-test, and no earlier improve evaluation used
        this slice.
     7. With judge verdicts, each judged mode has one rater across both stores, with a current
-       ``CERTIFIED`` calibration record and ``CLEAR`` bias record.
+       ``CERTIFIED`` calibration record and ``CLEAR`` bias record among ``judge_records``, read
+       from ``record_root``, which the refusal names.
 
     Raises:
         AgentCoreReplayProvenanceError: Checks 1, 3 or 4.
@@ -533,6 +544,7 @@ def check_replay(
             [(before_path, _labels_of(before_path)), (after_path, _labels_of(after_path))],
             calibration,
             bias,
+            Path(record_root) if record_root is not None else None,
         )
     return ReplayCheck(
         trace_ids=trace_ids,

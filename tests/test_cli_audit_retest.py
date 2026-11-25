@@ -794,6 +794,8 @@ def test_judge_verdicts_need_the_records_calibrated_agent_evaluation_judge_admit
         assert GUARD in err
         assert GUARD_JUDGE in err
         assert expected in err
+        # The records are looked for in the record root, not in the store the verdict is in.
+        assert f"in the record root {case_root}" in err
         assert _improves(case_root) == []
         assert _audits(case_root) == []
 
@@ -836,6 +838,32 @@ def test_judge_verdicts_need_the_records_calibrated_agent_evaluation_judge_admit
         assert GUARD in err
         assert str(before) in err
         assert repr(rater or "none") in err
+
+
+def test_a_judge_certified_only_in_the_replay_root_names_the_record_root_and_the_dump_load_step(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    root, h1 = _judged(tmp_path, monkeypatch, None)
+    # The judges were certified where the before arm was judged, not in the record root.
+    build_records(f"{H1_JUDGED}/records-certified", h1.before)
+    capsys.readouterr()
+
+    assert _retest(root, h1.args(), "--verdicts", "judge") == EXIT_DOMAIN_ERROR
+
+    err = " ".join(capsys.readouterr().err.split())
+    assert "AgentCoreUncertifiedJudge" in err
+    assert f"no calibration record for this judge and fingerprint in the record root {root}" in err
+    assert "If the judge was certified in another root, load its records into this one" in err
+    assert "dump DIR --judges-only --judge FILE" in err
+    assert f"calibrated-agent-evaluation --root {root} load DIR" in err
+    assert "Otherwise run `calibrated-agent-evaluation calibrate` for it first" in err
+    assert _improves(root) == []
+
+    # Loading the records into the record root is the way out that needs no new gold labels.
+    dumped = tmp_path / "certified-dump"
+    assert main(["--root", str(h1.before), "dump", str(dumped)]) == EXIT_OK
+    assert main(["--root", str(root), "load", str(dumped)]) == EXIT_OK
+    assert _retest(root, h1.args(), "--verdicts", "judge") == EXIT_OK
 
 
 @pytest.mark.parametrize("verdicts", [["--verdicts", "human"], ["--verdicts", "judge"], []])

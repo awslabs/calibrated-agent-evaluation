@@ -633,6 +633,7 @@ def _retest(args: argparse.Namespace) -> StageOutcome:
             if verdict_source == "judge"
             else ((), ())
         ),
+        record_root=root,
     )
     audit_id = f"audit-{secrets.token_hex(6)}"
     improve_id = f"improve-{audit_id[6:]}"

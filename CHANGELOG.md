@@ -129,6 +129,10 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   the stored traces as the whole development set, so a development trace the ingest refused (one
   cut off at the window's end, say) could be a confirmation question and the change still be
   accepted.
+- The `audit retest` refusal of a judge with no calibration or bias record names the record root
+  it looked in (`--root`) and gives both ways out: load the judge's records from the root that
+  certified it (`dump --judges-only`, then `load`), or run `calibrate` or `bias`. It named only the
+  replay store the verdict was in and said to run `calibrate`, which needs new gold labels.
 
 ## [0.1.0] - 2026-11-24
 
