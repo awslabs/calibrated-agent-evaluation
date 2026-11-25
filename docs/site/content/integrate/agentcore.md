@@ -196,6 +196,10 @@ What to expect when a trace or an answer does not fit:
 - When the installed `strands-agents-evals` asks for a model call other than the one the plug-in
   checked it would make, the call is not sent and the detection raises `DetectorLibraryMismatch`,
   which names the release to install.
+- A naming prompt too large for one model call raises `DraftNamingTooLarge`: before the call when
+  it is over the detector library's own size estimate, after it when the model refuses it. The
+  message names the cluster count and `max_critiques_per_cluster`; pass fewer clusters or lower
+  that cap.
 - An answer that cannot be read exactly, or that names an unknown category or span, raises
   `DetectorOutputError`. A `Detection` with no failures means the model listed none, or that each
   one it listed fell below your `confidence_threshold` (counted in `below_threshold`). An unreadable

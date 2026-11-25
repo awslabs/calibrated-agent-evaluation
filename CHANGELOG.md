@@ -98,6 +98,10 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   `DetectorLibraryMismatch`, naming the installed and the checked `strands-agents-evals` and the
   vendor surface check, where it raised `DetectorSessionTooLarge` with advice to detect a smaller
   trace.
+- The draft namer refuses a prompt over the detector library's own size estimate before any call,
+  and maps a model's refusal of its prompt as over its input limit to the same error, the new
+  `DraftNamingTooLarge`, which names the cluster count and `max_critiques_per_cluster`. Before, it
+  checked nothing before the billed call, and the overflow was a generic `DetectorCallError`.
 
 ## [0.1.0] - 2026-11-24
 

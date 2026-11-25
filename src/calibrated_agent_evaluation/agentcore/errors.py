@@ -71,6 +71,7 @@ __all__ = [
     "DetectorOutputError",
     "DetectorSessionTooLarge",
     "DraftNamingError",
+    "DraftNamingTooLarge",
     "PolicySpanMalformed",
     "ReadOnlyViolation",
     "SessionConversionError",
@@ -303,6 +304,15 @@ class VocabularyParseError(DetectorError):
 
 class DraftNamingError(DetectorError):
     """The namer's response holds no usable vocabulary name for every cluster."""
+
+
+class DraftNamingTooLarge(DetectorError):
+    """The namer's prompt is too large for its model to read in one call.
+
+    Refused before the call when the prompt is over the detector library's own size estimate, and
+    after it when the model refused the prompt as over its input limit. The message names the
+    cluster count and ``max_critiques_per_cluster``, the two things that shrink the prompt.
+    """
 
 
 class AgentCoreScoreOffScale(AgentCoreError):

@@ -16,7 +16,10 @@ the first and is suffixed `` #2``, `` #3`` on the later ones, so every cluster s
 
 The model call goes through the same guarded stack as the detector's: a live call past
 ``max_live_calls`` is refused before it is sent, a cassette records and replays it, and whatever
-it raises reaches the caller as a typed error with the original chained.
+it raises reaches the caller as a typed error with the original chained. A prompt over the
+detector library's own size estimate is refused before the call, and one the model refuses as over
+its input limit after it, both with
+:class:`~calibrated_agent_evaluation.agentcore.DraftNamingTooLarge`.
 """
 
 from __future__ import annotations
@@ -32,12 +35,14 @@ from typing import Any, Literal
 
 from strands.models.model import Model
 from strands.types.content import Messages
+from strands_evals.detectors.chunking import would_exceed_context
 
 from calibrated_agent_evaluation._provenance import capture_provenance
 from calibrated_agent_evaluation.agentcore.detectors._payload import PayloadPickError, pick_one_json
 from calibrated_agent_evaluation.agentcore.detectors.models import (
     OUTPUT_LIMIT_STOP_REASON,
     call_error,
+    overflow_cause,
     prepare_model,
     run_stream,
 )
@@ -48,9 +53,11 @@ from calibrated_agent_evaluation.agentcore.detectors.types import (
 )
 from calibrated_agent_evaluation.agentcore.detectors.vocabulary import template_provenance
 from calibrated_agent_evaluation.agentcore.errors import (
+    DetectorCallError,
     DetectorConfigError,
     DetectorOutputCutOff,
     DraftNamingError,
+    DraftNamingTooLarge,
 )
 from calibrated_agent_evaluation.execute.cassette import Mode
 
@@ -192,9 +199,13 @@ class DetectorDraftNamer:
                 per cluster.
             DetectorOutputCutOff: The model stopped its answer at its output limit, so the answer
                 is incomplete; it is refused whatever it holds.
+            DraftNamingTooLarge: The prompt is over the detector library's own size estimate for
+                one call (refused before any call), or the model refused it as over its input
+                limit.
             DetectorCallLimitExceeded: The call would be a live call past ``max_live_calls``;
                 it was not sent.
-            DetectorCallError: The model or the cassette failed; the original error is chained.
+            DetectorCallError: The model or the cassette failed, or the prompt's size could not
+                be estimated and no call was made; the original error is chained.
             DetectorConfigError: The model's config now names another model id than the one the
                 namer was built for, or cannot be read; nothing was sent.
         """
@@ -203,6 +214,7 @@ class DetectorDraftNamer:
             (min(len(cluster), self._max_critiques), len(cluster)) for cluster in clusters
         )
         prompt = _render_prompt(self._vocabulary, clusters, self._max_critiques)
+        self._check_size(prompt, len(clusters))
         messages: Messages = [{"role": "user", "content": [{"text": prompt}]}]
         with self._lock:
             # Read before the call, so the result records the configuration it was made with.
@@ -212,6 +224,14 @@ class DetectorDraftNamer:
             try:
                 text = run_stream(stack, messages)
             except Exception as exc:
+                overflow = overflow_cause(exc)
+                if overflow is not None:
+                    raise DraftNamingTooLarge(
+                        f"{self._prompt_for(len(clusters))}, was refused by the model as over its "
+                        f"input limit ({type(overflow).__name__}): pass fewer clusters, build the "
+                        "namer with a lower max_critiques_per_cluster, or use a model that reads "
+                        "more"
+                    ) from overflow
                 error = call_error(exc)
                 if error is exc:
                     raise
@@ -237,6 +257,32 @@ class DetectorDraftNamer:
                 )
             )
         return list(names)
+
+    def _check_size(self, prompt: str, count: int) -> None:
+        """Refuse a prompt over the detector library's own size estimate, before any call."""
+        try:
+            too_large = would_exceed_context(prompt)
+        except Exception as exc:
+            # Only the type name of the cause is given: its text can quote the prompt.
+            raise DetectorCallError(
+                f"estimating the size of the namer's prompt failed ({type(exc).__name__}), so no "
+                "model call was made. The original error is chained as the cause and says what is "
+                "wrong"
+            ) from exc
+        if too_large:
+            raise DraftNamingTooLarge(
+                f"{self._prompt_for(count)}, is over the detector library's own size estimate for "
+                "one model call, so nothing was sent: pass fewer clusters, or build the namer with "
+                "a lower max_critiques_per_cluster"
+            )
+
+    def _prompt_for(self, count: int) -> str:
+        """The namer's prompt, named by the two things that set its size."""
+        return (
+            f"the namer's prompt for {_count(count, 'cluster')}, showing up to "
+            f"{_count(self._max_critiques, 'critique')} of each "
+            f"(max_critiques_per_cluster={self._max_critiques})"
+        )
 
     def _provenance(self, config_sent: dict[str, Any]) -> DetectorProvenance:
         return DetectorProvenance(

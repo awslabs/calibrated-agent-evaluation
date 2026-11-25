@@ -76,6 +76,7 @@ __all__ = [
     "PreparedModel",
     "call_error",
     "detector_bedrock_model",
+    "overflow_cause",
     "prepare_model",
     "run_stream",
     "wrap_model",
@@ -600,21 +601,40 @@ def call_error(exc: BaseException, *, trace_id: str | None = None) -> DetectorEr
             ),
             exc,
         )
+    overflow = overflow_cause(exc)
+    if trace_id is not None and overflow is not None:
+        return _chained(
+            DetectorSessionTooLarge(
+                f"trace {trace_id!r} is too large for the detector's model: the model refused "
+                f"it as over its input limit ({type(overflow).__name__}); detect a smaller "
+                "trace, or use a model that reads more"
+            ),
+            overflow,
+        )
     if isinstance(exc, _CallFailed):
         cause = exc.__cause__ if exc.__cause__ is not None else exc
-        if trace_id is not None and exc.origin == "model" and _reports_overflow(cause):
-            return _chained(
-                DetectorSessionTooLarge(
-                    f"trace {trace_id!r} is too large for the detector's model: the model refused "
-                    f"it as over its input limit ({type(cause).__name__}); detect a smaller "
-                    "trace, or use a model that reads more"
-                ),
-                cause,
-            )
         return _chained(DetectorCallError(_failed_message(cause, trace_id)), cause)
     if isinstance(exc, DetectorError):
         return exc
     return _chained(DetectorCallError(_failed_message(exc, trace_id)), exc)
+
+
+def overflow_cause(exc: BaseException) -> BaseException | None:
+    """The model's own exception, when a call through the stack failed with its input too large.
+
+    Only an exception the caller's model raised can mean that; one the cassette or the stack raised
+    cannot, whatever its message says.
+
+    Args:
+        exc: The exception the call raised, from the model stack or the detector library.
+
+    Returns:
+        The model's exception, when it is a ``ContextWindowOverflowException`` or its message is
+        about the input's size (see :data:`INPUT_SIZE_SUBSTRINGS`); otherwise ``None``.
+    """
+    if not isinstance(exc, _CallFailed) or exc.origin != "model" or exc.__cause__ is None:
+        return None
+    return exc.__cause__ if _reports_overflow(exc.__cause__) else None
 
 
 def run_stream(model: Model, messages: Messages) -> str:
