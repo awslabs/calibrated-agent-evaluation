@@ -52,6 +52,8 @@ AGENTCORE_ONLY_FLAGS: Mapping[str, str] = {
 Either command refuses each of them without ``--executor agentcore``, and ``generate`` without
 ``--run`` too, since it would otherwise be ignored. ``--log-dir`` among them names the directory of
 the run manifest both commands share. ``--omni`` is ``generate``'s alone: ``probe`` reads no spans.
+``generate --run --multi-turn --executor strands`` also takes ``--yes``, which confirms its live
+model calls, so ``generate`` does not refuse it there.
 """
 
 
@@ -505,7 +507,13 @@ def _generate(sub: argparse.ArgumentParser) -> None:
         metavar="FILE",
         help="write the synthesized inputs as JSONL, one per line (without --run)",
     )
-    _add_agentcore_args(sub)
+    _add_agentcore_args(
+        sub,
+        yes_help="go ahead with the calls the printed plan lists: the billed AWS calls of "
+        "--executor agentcore, or the agent's and the simulated user's model calls of "
+        "--multi-turn --executor strands (needed for every run that can make them; a cassette "
+        "replay makes none)",
+    )
     _add_omni_arg(sub, what="run's")
 
 
@@ -546,13 +554,17 @@ def add_simulator_args(sub: argparse.ArgumentParser) -> None:
 
 
 def _add_agentcore_args(
-    sub: argparse.ArgumentParser, *, skip: frozenset[str] = frozenset()
+    sub: argparse.ArgumentParser,
+    *,
+    skip: frozenset[str] = frozenset(),
+    yes_help: str | None = None,
 ) -> None:
     """The flags of ``--executor agentcore``: :data:`AGENTCORE_ONLY_FLAGS` but ``--omni``.
 
     Added to each command that can send to an AgentCore Runtime agent; the command refuses each
     of them without ``--executor agentcore``. ``skip`` names flags (by parsed name) the command
     already defines for its own use, such as ``dataset``'s ``--profile`` and ``--yes``.
+    ``yes_help`` replaces ``--yes``'s help for a command that takes it on another route too.
     """
     sub.add_argument(
         "--runtime-arn",
@@ -621,7 +633,8 @@ def _add_agentcore_args(
         sub.add_argument(
             "--yes",
             action="store_true",
-            help="with --executor agentcore: go ahead with the billed calls the printed plan "
+            help=yes_help
+            or "with --executor agentcore: go ahead with the billed calls the printed plan "
             "lists (needed for every run that can call AWS; a cassette replay calls none)",
         )
 

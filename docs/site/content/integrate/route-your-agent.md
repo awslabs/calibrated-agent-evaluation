@@ -267,7 +267,15 @@ conversation is stored as one trace.
 uv sync --inexact --extra sampling --extra stats --extra strands --extra synth
 calibrated-agent-evaluation generate --run --taxonomy taxonomy.json --executor strands --multi-turn --max-turns 4 \
   --agent mypkg.agents:build_support_agent
+calibrated-agent-evaluation generate --run --taxonomy taxonomy.json --executor strands --multi-turn --max-turns 4 \
+  --agent mypkg.agents:build_support_agent --yes
 ```
+
+Each agent turn is a model call for your agent, and each follow-up one for the simulated person, so
+without `--yes` the run only prints its plan on stderr: the conversations, the most agent turns and
+the most simulated-user calls. Nothing runs until you add `--yes`. A cassette replay
+(`CALIBRATED_AGENT_EVALUATION_CASSETTE_MODE=replay` with `--cassette PATH`) makes no model call and
+needs no `--yes`.
 
 Every agent turn is a fresh run of your agent over the conversation so far, which is what a
 multi-turn agent gets in production. The conversation is stored as one trace that keeps every

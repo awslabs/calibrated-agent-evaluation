@@ -74,6 +74,10 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   frame's traces; the build summary and the nothing-to-build refusal name the frame. They read
   every labeled trace in the store, so a slice built from a shared store held scenarios from
   traces the user did not mean to publish, and `--frame` was refused as an unknown argument.
+- `generate --run --multi-turn --executor strands` prints a plan (the conversations, the most agent
+  turns and the most simulated-user model calls) and runs only with `--yes`, as `dataset run` does
+  for the same spend; a cassette replay needs neither. Before, it made live model calls with no
+  plan and refused `--yes` as a flag of `--executor agentcore` only.
 - A judge built from an AgentCore evaluator whose rating scale is categorical or
   multi-dimensional, or from a derived evaluator whose base's scale is, is refused with
   `AgentCoreRatingScaleUnsupported` before any billed call, and `classify_evaluator` classes such

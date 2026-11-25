@@ -110,7 +110,11 @@ class StopsOnClose(Protocol):
 
 
 def refuse_agentcore_flags_without_executor(
-    args: argparse.Namespace, *, remedy: str, sent_by: str | None = None
+    args: argparse.Namespace,
+    *,
+    remedy: str,
+    sent_by: str | None = None,
+    allowed: frozenset[str] = frozenset(),
 ) -> None:
     """Refuse every flag only ``--executor agentcore`` reads when the command won't send with it.
 
@@ -126,6 +130,8 @@ def refuse_agentcore_flags_without_executor(
             ``--executor agentcore``, such as ``generate``'s ``--run``. With the executor named
             and this switch left out, the flags are refused too, naming it. ``None`` when the
             executor alone sends, as for ``probe``.
+        allowed: The flags (by parsed name) this run reads on its own route too, so they are
+            not refused, such as ``--yes`` on ``generate --run --multi-turn --executor strands``.
 
     Raises:
         CliError: Naming every such flag given, and ``--executor agentcore`` and ``remedy``, or,
@@ -138,7 +144,9 @@ def refuse_agentcore_flags_without_executor(
     if agentcore and sends:
         return
     given = [
-        flag for dest, flag in AGENTCORE_ONLY_FLAGS.items() if flag_given(getattr(args, dest, None))
+        flag
+        for dest, flag in AGENTCORE_ONLY_FLAGS.items()
+        if dest not in allowed and flag_given(getattr(args, dest, None))
     ]
     if not given:
         return
