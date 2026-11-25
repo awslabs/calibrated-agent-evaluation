@@ -20,7 +20,7 @@ from calibrated_agent_evaluation.normalize.content import as_object
 from calibrated_agent_evaluation.schema.types import Label
 from calibrated_agent_evaluation.scorers import CodeExecutionScorer, SqlExecutionScorer
 from calibrated_agent_evaluation.scorers.base import ScorerLane
-from calibrated_agent_evaluation.scorers.errors import ScorerError
+from calibrated_agent_evaluation.scorers.errors import ScorerError, ScorerInputError
 
 _GOOD = "def add(a, b):\n    return a + b\n"
 _BAD = "def add(a, b):\n    return a - b\n"
@@ -300,6 +300,52 @@ def test_a_json_reply_in_another_language_is_refused_as_not_python() -> None:
     reply = '```json\n{"code": "function add(a, b) { return a + b; }", "language": "js"}\n```'
     with pytest.raises(ScorerError, match="Python only"):
         CodeExecutionScorer().score(as_object(reply), {"tests": _TESTS}, trace_id="js-json")
+
+
+# --- which refusals are about one trace's output ----------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "output",
+    [as_object("No code today."), {"code": _GOOD, "language": "javascript"}],
+    ids=["no code", "not python"],
+)
+def test_an_output_the_code_scorer_cannot_run_is_a_content_refusal(output) -> None:
+    """A caller scoring many traces can leave this one out and score the rest."""
+    with pytest.raises(ScorerInputError):
+        CodeExecutionScorer().score(output, {"tests": _TESTS}, trace_id="content")
+
+
+def test_an_output_with_no_query_is_a_content_refusal() -> None:
+    with pytest.raises(ScorerInputError):
+        SqlExecutionScorer().score(
+            as_object("No query."), _sql_expected("SELECT id FROM t"), trace_id="sql-content"
+        )
+
+
+class _Unstartable:
+    def run_code(self, code, *, language="python", timeout_s, files=None) -> SandboxResult:
+        raise SandboxError("subprocess could not start")
+
+
+@pytest.mark.parametrize(
+    "score",
+    [
+        lambda: CodeExecutionScorer().score({"code": _GOOD}, {"test": _TESTS}, trace_id="oracle"),
+        lambda: CodeExecutionScorer(_Unstartable()).score(
+            {"code": _GOOD}, {"tests": _TESTS}, trace_id="infra"
+        ),
+        lambda: SqlExecutionScorer().score(
+            {"sql": "SELECT id FROM t"}, _sql_expected("SELEKT id FROM t"), trace_id="gold"
+        ),
+    ],
+    ids=["code oracle without tests", "sandbox that cannot start", "broken gold query"],
+)
+def test_a_broken_oracle_or_sandbox_is_not_a_content_refusal(score) -> None:
+    """These are not about one trace's output, so they must stop a run, not skip a trace."""
+    with pytest.raises(ScorerError) as raised:
+        score()
+    assert not isinstance(raised.value, ScorerInputError)
 
 
 def test_tests_must_come_from_expected_not_the_output_under_test() -> None:

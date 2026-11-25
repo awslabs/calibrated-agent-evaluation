@@ -11,8 +11,9 @@ result sets; SQL always runs locally and takes no sandbox (there is no remote-SQ
 Both implement the existing ``Scorer`` protocol (``lane=CI_GATE``, a ``Label`` with ``kind="code"``,
 a binary outcome and a non-empty critique) with no change to it. An *infrastructure* failure
 (sandbox or test runner cannot start, backend unreachable) is re-wrapped as ``ScorerError`` and no
-Label is returned; a program that runs and fails its tests, or a candidate query that errors, is a
-normal FAIL verdict.
+Label is returned; an output with nothing to run (no candidate, or code that is not Python) raises
+the ``ScorerInputError`` subclass, so a caller can leave that one trace unscored; a program that
+runs and fails its tests, or a candidate query that errors, is a normal FAIL verdict.
 """
 
 from __future__ import annotations
@@ -39,7 +40,7 @@ from calibrated_agent_evaluation.scorers._candidate import (
     sql_candidate,
 )
 from calibrated_agent_evaluation.scorers.base import ScorerLane
-from calibrated_agent_evaluation.scorers.errors import ScorerError
+from calibrated_agent_evaluation.scorers.errors import ScorerError, ScorerInputError
 
 _DEFAULT_TIMEOUT_S = 30.0
 _DEFAULT_SQL_TIMEOUT_S = 10.0
@@ -344,16 +345,21 @@ class CodeExecutionScorer:
         """Run the oracle tests against the output's code and return a PASS/FAIL Label.
 
         Raises:
-            ScorerError: the output carries no code, the language is not Python, the expected
-                value does not carry the string ``tests`` oracle, or the sandbox could not run the
-                program or start its test runner (an infrastructure failure, not a test failure).
+            ScorerInputError: the output carries no code, or its code is not Python: this trace's
+                content cannot be scored, and other traces can be.
+            ScorerError: the expected value does not carry the string ``tests`` oracle, or the
+                sandbox could not run the program or start its test runner (an infrastructure
+                failure, not a test failure).
         """
         found = code_candidate(output)
         if found is None:
-            raise ScorerError(no_candidate("CodeExecutionScorer", output, "code", "python"))
+            raise ScorerInputError(no_candidate("CodeExecutionScorer", output, "code", "python"))
         code, language = found
         if language != "python":
-            raise ScorerError(f"the code scorer runs Python only in v1, got language={language!r}")
+            raise ScorerInputError(
+                f"the code scorer runs Python only in v1, got language={language!r}; score only "
+                "traces whose code is Python"
+            )
         tests = expected.get("tests") if isinstance(expected, dict) else None
         if not isinstance(tests, str):
             raise ScorerError(
@@ -444,14 +450,16 @@ class SqlExecutionScorer:
         """Execute the candidate and gold queries and compare result sets.
 
         Raises:
-            ScorerError: the output carries no query, the expected value is missing, or the GOLD
-                query errors (a broken oracle, not a candidate failure).
+            ScorerInputError: the output carries no query: this trace's content cannot be scored,
+                and other traces can be.
+            ScorerError: the expected value is missing, or the GOLD query errors (a broken oracle,
+                not a candidate failure).
         """
         if expected is None:
             raise ScorerError("SqlExecutionScorer requires an expected value with the gold query")
         candidate = sql_candidate(output)
         if candidate is None:
-            raise ScorerError(no_candidate("SqlExecutionScorer", output, "sql", "sql"))
+            raise ScorerInputError(no_candidate("SqlExecutionScorer", output, "sql", "sql"))
         gold = _sql_of(expected, "expected value")
         schema_sql = expected.get("schema_sql", "")
         seed_sql = expected.get("seed_sql", "")

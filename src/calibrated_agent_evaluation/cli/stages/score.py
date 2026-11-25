@@ -29,7 +29,11 @@ The expected output of a trace comes from its human labels by default: the ``exp
 recorded on a FAIL for this mode. ``--expected FILE`` reads it from JSONL instead, one
 ``{"trace_id": ..., "expected": {...}}`` per line. A trace in scope with no expected value (or two
 raters who recorded different ones) is counted and named and is not scored; with none in scope the
-command refuses. ``valid-json`` needs no expected value.
+command refuses. ``valid-json`` needs no expected value. In the same way, an execution scorer's
+trace whose output holds nothing it can run (no code or query, or code that is not Python) is
+counted, named and left unscored while the rest are stored, and with none it can run the command
+refuses. A failure that is not about one trace's output (a broken oracle, a sandbox that cannot
+run, the billed-call budget, the identity check) stops the whole run and stores nothing.
 
 Scoring before any human label exists is allowed, with the warning that error analysis comes
 first.
@@ -49,6 +53,7 @@ from calibrated_agent_evaluation.cli.dispatch import EXIT_OK, StageOutcome
 from calibrated_agent_evaluation.cli.errors import CliError, UsageError
 from calibrated_agent_evaluation.scenarios.labels import newest_per_rater, resolve_expected
 from calibrated_agent_evaluation.schema.types import Label, Trace
+from calibrated_agent_evaluation.scorers.errors import ScorerError, ScorerInputError
 
 SCORERS: tuple[str, ...] = (
     "exact",
@@ -148,16 +153,34 @@ def score_handler(args: argparse.Namespace) -> StageOutcome:
                 + _missing_text(missing)
             )
         verdicts = []
+        unscorable: dict[str, list[str]] = {}
         for trace in traces:
             if trace.trace_id not in expected:
                 continue
-            label = _score_trace(scorer, trace, expected[trace.trace_id])
+            try:
+                label = _score_trace(scorer, trace, expected[trace.trace_id])
+            except ScorerInputError as exc:
+                # This trace's own output holds nothing to run: name it and score the rest.
+                unscorable.setdefault(str(exc), []).append(trace.trace_id)
+                continue
+            except ScorerError as exc:
+                # A broken oracle or a sandbox that could not run is not one trace's content: the
+                # whole run stops before anything is written, naming the trace it stopped on.
+                raise ScorerError(
+                    f"could not score trace {trace.trace_id!r}, so nothing was stored: {exc}"
+                ) from exc
             verdicts.append(replace(label, failure_mode=mode, rater_id=rater_id))
+        if not verdicts:
+            raise CliError(
+                f"no trace on {scope} holds output the {name} scorer can run, so nothing was "
+                "stored" + _unscorable_text(unscorable)
+            )
         for label in verdicts:
             backend.put_score(label)
 
     outcomes = Counter(lb.outcome for lb in verdicts)
     n_missing = sum(len(ids) for ids in missing.values())
+    n_unscorable = sum(len(ids) for ids in unscorable.values())
     warning = warn_error_analysis_first(rater_id, n_human)
     summary = [
         f"Scored {len(verdicts)} trace(s) for {mode} with the {name} scorer: "
@@ -167,6 +190,11 @@ def score_handler(args: argparse.Namespace) -> StageOutcome:
         summary.append(
             f"{n_missing} trace(s) in scope had no expected value to compare with and were not "
             "scored; --explain names them."
+        )
+    if n_unscorable:
+        summary.append(
+            f"{n_unscorable} trace(s) in scope held no output the {name} scorer can run and "
+            "were not scored; --explain names them and says why."
         )
     if unknown:
         summary.append(
@@ -180,6 +208,7 @@ def score_handler(args: argparse.Namespace) -> StageOutcome:
         f"{json.dumps(params, sort_keys=True)}) for mode {mode!r} on {scope}",
         f"  expected values from {expected_file or 'the human FAIL labels for the mode'}",
         *_missing_lines(missing),
+        *_unscorable_lines(unscorable),
         *([f"  ignored {len(unknown)} id(s) not in scope: {_shown(unknown)}"] if unknown else []),
         *skip_lines(scan),
     ]
@@ -334,6 +363,19 @@ def _missing_lines(missing: dict[str, list[str]]) -> list[str]:
 def _missing_text(missing: dict[str, list[str]]) -> str:
     lines = _missing_lines(missing)
     return ("\n" + "\n".join(lines)) if lines else ""
+
+
+def _unscorable_lines(unscorable: dict[str, list[str]]) -> list[str]:
+    """One line per reason a trace's output could not be scored, naming the traces it holds for."""
+    return [
+        f"  not scored: {len(ids)} trace(s) whose output the scorer cannot run ({_shown(ids)}): "
+        f"{why}"
+        for why, ids in unscorable.items()
+    ]
+
+
+def _unscorable_text(unscorable: dict[str, list[str]]) -> str:
+    return "\n" + "\n".join(_unscorable_lines(unscorable))
 
 
 # ---- execution scorers (code / sql) ----------------------------------------------------------

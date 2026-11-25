@@ -15,6 +15,7 @@ by a billed-call budget and an optional identity gate.
 from __future__ import annotations
 
 import json
+import re
 from argparse import Namespace
 from pathlib import Path
 
@@ -463,6 +464,149 @@ def test_no_partial_verdict_set_when_scoring_fails_partway(tmp_path, monkeypatch
     # trace's scoring failed.
     assert _code_scores(root, "c1") == []
     assert _code_scores(root, "c2") == []
+
+
+# A run over real replies: two the scorer can run, and two whose output holds nothing it can run
+# (code declared as JavaScript, and a reply with no code at all).
+_MIXED = {
+    "t-good": _ingested(_prose(_GOOD)),
+    "t-js": _ingested(json.dumps({"code": "function add(a, b) {}", "language": "javascript"})),
+    "t-prose": _ingested("I could not work out how to add the numbers."),
+    "t-bad": _old_executor(_bare_json(_BAD)),
+}
+
+
+def _seed_mixed(tmp_path: Path) -> tuple[Path, str]:
+    root = tmp_path / "store"
+    _seed(root, *(_trace(trace_id, output) for trace_id, output in _MIXED.items()))
+    spec = _expected_file(
+        tmp_path / "e.jsonl", [{"trace_id": t, "expected": {"tests": _TESTS}} for t in _MIXED]
+    )
+    return root, spec
+
+
+def test_a_mixed_score_run_names_the_trace_it_could_not_score(tmp_path, capsys):
+    """A trace whose output holds nothing the scorer can run is counted, named with the reason and
+    left unscored, the way a trace with no expected value is; the other traces are stored."""
+    root, spec = _seed_mixed(tmp_path)
+    assert _score_code(root, spec, "--explain") == EXIT_OK
+    stored = {t: [lb.outcome for lb in _code_scores(root, t)] for t in _MIXED}
+    assert stored == {"t-good": ["PASS"], "t-js": [], "t-prose": [], "t-bad": ["FAIL"]}
+    out = capsys.readouterr().out
+    assert "Scored 2 trace(s) for m with the code scorer: 1 FAIL, 1 PASS." in out
+    assert (
+        "2 trace(s) in scope held no output the code scorer can run and were not scored; "
+        "--explain names them and says why."
+    ) in out
+    assert (
+        "  not scored: 1 trace(s) whose output the scorer cannot run ('t-js'): the code scorer "
+        "runs Python only in v1, got language='javascript'"
+    ) in out
+    assert (
+        "  not scored: 1 trace(s) whose output the scorer cannot run ('t-prose'): "
+        "CodeExecutionScorer found no 'code' to run in the output (got keys ['answer'])"
+    ) in out
+
+
+def test_a_sql_run_scores_the_traces_with_a_query_and_names_the_one_without(tmp_path, capsys):
+    root = tmp_path / "store"
+    _seed(
+        root,
+        _trace("q-good", _ingested(f"```sql\n{_GOLD}\n```")),
+        _trace("q-none", _ingested("Every refunded order, as asked.")),
+    )
+    oracle = {"sql": _GOLD, "schema_sql": _SCHEMA, "seed_sql": _SEED}
+    spec = _expected_file(
+        tmp_path / "e.jsonl", [{"trace_id": t, "expected": oracle} for t in ("q-good", "q-none")]
+    )
+    argv = ["--root", str(root), "score", "--scorer", "sql", "--mode", "m", "--expected", spec]
+    assert main([*argv, "--explain"]) == EXIT_OK
+    assert [lb.outcome for lb in _code_scores(root, "q-good")] == ["PASS"]
+    assert _code_scores(root, "q-none") == []
+    out = capsys.readouterr().out
+    assert "('q-none'): SqlExecutionScorer found no 'sql' to run in the output" in out
+
+
+def test_a_run_with_no_trace_the_scorer_can_run_is_refused_naming_each(tmp_path, capsys):
+    root = tmp_path / "store"
+    outputs = {t: _MIXED[t] for t in ("t-js", "t-prose")}
+    _seed(root, *(_trace(t, output) for t, output in outputs.items()))
+    spec = _expected_file(
+        tmp_path / "e.jsonl", [{"trace_id": t, "expected": {"tests": _TESTS}} for t in outputs]
+    )
+    assert _score_code(root, spec) == EXIT_DOMAIN_ERROR
+    err = capsys.readouterr().err
+    assert "holds output the code scorer can run, so nothing was stored" in err
+    assert "('t-js'): the code scorer runs Python only" in err
+    assert "('t-prose'): CodeExecutionScorer found no 'code' to run" in err
+    assert "have the agent reply in one of those shapes" in err
+
+
+def test_a_sandbox_that_cannot_run_still_refuses_the_whole_mixed_run_naming_the_trace(
+    tmp_path, monkeypatch, capsys
+):
+    """An infrastructure failure is not about one trace's output, so it stops the run and stores
+    nothing, even beside traces the scorer left unscored; the refusal names the trace."""
+    from calibrated_agent_evaluation.execute import SandboxError
+
+    class _Unstartable:
+        def run_code(self, code, *, language="python", timeout_s, files=None):
+            raise SandboxError("could not start the sandbox subprocess: no such file")
+
+    monkeypatch.setattr(
+        "calibrated_agent_evaluation.cli.stages.score._code_sandbox", lambda _a, _n: _Unstartable()
+    )
+    root, spec = _seed_mixed(tmp_path)
+    assert _score_code(root, spec) == EXIT_DOMAIN_ERROR
+    assert all(_code_scores(root, t) == [] for t in _MIXED)
+    err = capsys.readouterr().err
+    # The store decides which runnable trace is tried first; either one names itself.
+    assert re.search(
+        r"could not score trace 't-(good|bad)', so nothing was stored: code execution could not "
+        r"be run: could not start the sandbox subprocess",
+        err,
+    ), err
+
+
+def test_a_spent_budget_still_refuses_the_whole_mixed_run(tmp_path, monkeypatch):
+    from calibrated_agent_evaluation.agentcore.errors import BilledCallBudgetExceeded
+
+    calls: list[str] = []
+
+    class _OneCall:
+        def run_code(self, code, *, language="python", timeout_s, files=None):
+            calls.append(code)
+            if len(calls) > 1:
+                raise BilledCallBudgetExceeded("the billed-call budget of 1 is used up")
+            return SandboxResult(_pass_marker(), "", 0, False, True, 0.0)
+
+    monkeypatch.setattr(
+        "calibrated_agent_evaluation.cli.stages.score._code_sandbox", lambda _a, _n: _OneCall()
+    )
+    root, spec = _seed_mixed(tmp_path)
+    assert _score_code(root, spec, "--sandbox", "agentcore") == EXIT_DOMAIN_ERROR
+    assert len(calls) == 2  # the unscorable traces were never sent
+    assert all(_code_scores(root, t) == [] for t in _MIXED)
+
+
+def test_a_trace_whose_oracle_has_no_tests_refuses_the_run_naming_it(tmp_path, capsys):
+    """A row of --expected without the tests is the oracle's fault, not the output's, so the run
+    stops and stores nothing."""
+    root = tmp_path / "store"
+    _seed(root, _trace("c1", _ingested(_prose(_GOOD))), _trace("c2", _ingested(_prose(_GOOD))))
+    spec = _expected_file(
+        tmp_path / "e.jsonl",
+        [
+            {"trace_id": "c1", "expected": {"tests": _TESTS}},
+            {"trace_id": "c2", "expected": {"test": _TESTS}},
+        ],
+    )
+    assert _score_code(root, spec) == EXIT_DOMAIN_ERROR
+    assert _code_scores(root, "c1") == []
+    err = capsys.readouterr().err
+    assert (
+        "could not score trace 'c2', so nothing was stored: CodeExecutionScorer needs the tests"
+    ) in err
 
 
 def test_code_scorer_does_not_require_the_scorers_extra(tmp_path, monkeypatch):

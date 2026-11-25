@@ -236,10 +236,16 @@ shapes:
 
 The scorer reads `code` from the output, or the reply from the output's `answer` or `text` field,
 so it finds the code whether the trace came from `ingest` or `generate --run`. A JSON object wins
-over a Python block beside it, and code with no `language` is taken as Python. The command refuses
-a trace whose output holds none of these, such as prose with unfenced code or a block fenced with
-no language. `--scorer sql` reads the query the same way, from `{"sql": "..."}`, a
-```` ```json ```` block holding one, or a ```` ```sql ```` block.
+over a Python block beside it, and code with no `language` is taken as Python. `--scorer sql` reads
+the query the same way, from `{"sql": "..."}`, a ```` ```json ```` block holding one, or a
+```` ```sql ```` block.
+
+A trace whose output holds none of these (prose with unfenced code, a block fenced with no
+language), or whose code is not Python, is left unscored: the command stores the other verdicts,
+counts the traces it skipped, and `--explain` names each one with the reason. When no trace in scope
+can be scored, the command stops with exit 1. A failure that is not about one trace's output stops
+the whole run and stores nothing: a `--expected` row without `tests`, a sandbox that cannot run,
+the billed-call budget, or the `--role-arn` check.
 
 Each scored trace is one billed `InvokeCodeInterpreter` call, so the run is bounded: a billed-call
 budget (`--max-billed-calls`,

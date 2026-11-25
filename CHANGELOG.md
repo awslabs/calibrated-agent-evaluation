@@ -24,6 +24,13 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   output's `code`/`sql` or in the reply under its `answer` or `text` field. Before, only an output
   that was itself `{"code": ...}` or `{"sql": ...}` was read, so traces from `ingest` of a fenced
   or prose reply, and every trace from `generate --run --executor agentcore`, were refused.
+- One trace whose output `score --scorer code` or `--scorer sql` cannot run (no code or query in
+  it, or code that is not Python) no longer stops the run: the command stores the other verdicts,
+  counts the skipped traces in its summary and names each with the reason under `--explain`, and
+  exits 1 only when no trace in scope can be scored. The scorers raise the new `ScorerInputError`
+  subclass of `ScorerError` for such an output. The billed-call budget and the identity check
+  still stop the whole run with nothing stored, and so do a broken oracle and a sandbox that
+  cannot run, whose refusal now names the trace it stopped on.
 - The Langfuse store keeps each trace, span and label in metadata as a string that starts with
   `calibrated-agent-evaluation-json:`, so a whole-number float such as `149.0` reads back as
   written. Langfuse parsed the envelopes the library wrote as JSON and returned such numbers as
