@@ -300,6 +300,10 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   and `max_tokens` exceed context limit", "too many total text bytes" and "Input Tokens Exceeded",
   as a trace (or a naming prompt) too large. The first was a `DetectorCallError` once a message
   that only mentions `max_tokens` stopped counting, and the other two never counted.
+- `calibrated-agent-evaluation audit arms --backend langfuse` without the `[langfuse]` extra or a
+  `LANGFUSE_*` key is refused before it reads anything from AgentCore. It read the arms and stored
+  the read, then exited 1 saying the Langfuse keys were missing, without saying the read was
+  stored.
 
 ## [0.1.0] - 2026-11-24
 

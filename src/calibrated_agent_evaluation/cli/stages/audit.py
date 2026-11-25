@@ -379,6 +379,7 @@ def _arms(args: argparse.Namespace) -> StageOutcome:
         AgentCoreTraceSource,
         TimeWindow,
     )
+    from calibrated_agent_evaluation.cli.backends import check_backend
     from calibrated_agent_evaluation.cli.records import (
         append_records,
         load_records_of,
@@ -397,6 +398,9 @@ def _arms(args: argparse.Namespace) -> StageOutcome:
         rekey_sessions=bool(args.rekey_sessions),
     )
     versions = {v.name: v.bundle.version_id for v in claim.variants if v.bundle is not None}
+    # The read is stored before the store is counted against it, so a store that cannot be opened
+    # is refused before the read, not after it was paid for and stored.
+    check_backend(args)
     with optimization.audit_clients(args.region, args.profile) as clients:
         reader = (
             OmniReader(clients, config) if config.uses_omni else LogsInsightsReader(clients, config)

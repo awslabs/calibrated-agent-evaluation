@@ -536,6 +536,33 @@ def _langfuse_store(monkeypatch: pytest.MonkeyPatch, trace_ids: list[str]) -> No
         lambda flag, **kw: project if flag == "langfuse" else real(flag, **kw),
     )
     monkeypatch.setenv("LANGFUSE_PUBLIC_KEY", "pk-test")
+    monkeypatch.setenv("LANGFUSE_SECRET_KEY", "sk-test")
+
+
+def test_arms_under_backend_langfuse_without_its_keys_is_refused_before_the_read(
+    tmp_path: Path,
+    aws: Any,
+    monkeypatch: pytest.MonkeyPatch,
+    readers: type[_FakeReader],
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    assert _run_abtest(tmp_path, monkeypatch) == EXIT_OK
+    monkeypatch.setattr(
+        optimization, "audit_clients", lambda region=None, profile=None: _NoClients()
+    )
+    for key in ("LANGFUSE_PUBLIC_KEY", "LANGFUSE_SECRET_KEY"):
+        monkeypatch.delenv(key, raising=False)
+    readers.made = []
+    capsys.readouterr()
+
+    arms = ["--ab-test-id", _TEST_ID, "--runtime", "fixture-runtime", *_WINDOW]
+    code = main(["--backend", "langfuse", "--root", str(tmp_path), "audit", "arms", *arms])
+
+    assert code == EXIT_DOMAIN_ERROR
+    assert "needs LANGFUSE_PUBLIC_KEY / LANGFUSE_SECRET_KEY" in capsys.readouterr().err
+    # Nothing was read from AgentCore, and no read was stored.
+    assert readers.made == []
+    assert _assignments(tmp_path) == []
 
 
 def test_arms_under_backend_langfuse_counts_ids_missing_from_the_langfuse_store(
