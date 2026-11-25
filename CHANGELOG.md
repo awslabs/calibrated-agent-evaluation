@@ -31,6 +31,11 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   subclass of `ScorerError` for such an output. The billed-call budget and the identity check
   still stop the whole run with nothing stored, and so do a broken oracle and a sandbox that
   cannot run, whose refusal now names the trace it stopped on.
+- The local sandbox's `SandboxResult.limits_applied` is `False` when any of its CPU-time, memory
+  and file-size limits was not applied, and `LocalSubprocessSandbox.limits_not_applied` names the
+  missing ones. On macOS, which refuses the memory cap, results said limits were applied while the
+  code ran with no memory limit. `score --scorer code` on the local sandbox now says which limit
+  the code ran without.
 - The Langfuse store keeps each trace, span and label in metadata as a string that starts with
   `calibrated-agent-evaluation-json:`, so a whole-number float such as `149.0` reads back as
   written. Langfuse parsed the envelopes the library wrote as JSON and returned such numbers as

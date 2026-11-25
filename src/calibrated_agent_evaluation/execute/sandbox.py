@@ -15,13 +15,13 @@ accident isolation for benchmark code and is not a security boundary: the networ
 working directory are Python-level measures that code can bypass (it can restore the socket module,
 call the OS directly, or write to any absolute path the user can write). Untrusted model-written
 code should run on the managed AgentCore Code Interpreter backend instead. On a platform without
-POSIX ``resource`` limits the run still proceeds (timeout + network-off) and records that the
-CPU/memory limits were not applied, rather than refusing.
+POSIX ``resource`` limits, or one that refuses a limit (macOS refuses the memory cap), the run still
+proceeds under the limits it has (always the timeout and the network block) and its result records
+that limits were not applied, rather than refusing.
 """
 
 from __future__ import annotations
 
-import contextlib
 import math
 import os
 import signal
@@ -32,7 +32,7 @@ import time
 from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Protocol, runtime_checkable
+from typing import IO, Protocol, runtime_checkable
 
 from calibrated_agent_evaluation.execute.errors import SandboxError
 
@@ -84,15 +84,22 @@ _OUTPUT_CAP_BYTES = 1024 * 1024
 # disk a runaway writer can consume, while staying generous enough for a legitimate output file.
 _MAX_FILE_BYTES = 128 * 1024 * 1024
 
+# The resource limits the local sandbox sets on its child, by the names it reports them under.
+_CPU_TIME, _MEMORY, _FILE_SIZE = "CPU time", "memory", "file size"
+_ALL_LIMITS = (_CPU_TIME, _MEMORY, _FILE_SIZE)
+# Opens the child's report of the limits it could not apply, so a pipe with no report reads as one.
+_REPORT_TAG = "limits-refused:"
+
 
 @dataclass(frozen=True)
 class SandboxResult:
     """The normalized outcome of one sandboxed execution, free of any vendor type.
 
     ``exit_code`` is 0 on clean completion; ``timed_out`` is True when the wall-clock limit fired
-    (``exit_code`` is then non-zero and undefined). ``limits_applied`` is False when the platform
-    offered no POSIX resource limits, so a run on a limit-less host is auditable rather than
-    silently unbounded.
+    (``exit_code`` is then non-zero and undefined). ``limits_applied`` is False when any of the
+    sandbox's resource limits was not applied to the run: on a host with no POSIX limits, or one
+    that refuses a limit (macOS refuses the memory cap), so a partly limited run is auditable too.
+    :attr:`LocalSubprocessSandbox.limits_not_applied` names the missing limits.
     """
 
     stdout: str
@@ -127,11 +134,16 @@ class SandboxBackend(Protocol):
         ...
 
 
-def _posix_limit_setter(timeout_s: float, max_memory_bytes: int) -> Callable[[], None] | None:
-    """Return a ``preexec_fn`` applying POSIX CPU/address-space limits.
+def _posix_limit_setter(
+    timeout_s: float, max_memory_bytes: int, report_fd: int
+) -> Callable[[], None] | None:
+    """Return a ``preexec_fn`` applying POSIX CPU-time, address-space and file-size limits.
 
-    Returns ``None`` when the platform has no ``resource`` module (e.g. Windows), so the caller
-    records that CPU/memory limits were not applied rather than claiming an isolation it lacks.
+    Each limit is tried on its own, since a platform can refuse one and take the others (macOS
+    refuses an address-space cap). Before the child execs, the setter writes the names of the
+    limits it could not apply to ``report_fd``, after :data:`_REPORT_TAG`, so the parent records
+    what the child actually runs under. Returns ``None`` when the platform has no ``resource``
+    module (e.g. Windows): the caller then records that no limit was applied.
     """
     try:
         import resource
@@ -139,18 +151,79 @@ def _posix_limit_setter(timeout_s: float, max_memory_bytes: int) -> Callable[[],
         return None
 
     cpu_seconds = max(1, math.ceil(timeout_s) + 1)
+    limits = (
+        (_CPU_TIME, resource.RLIMIT_CPU, cpu_seconds),
+        (_MEMORY, resource.RLIMIT_AS, max_memory_bytes),
+        # Bounds the bytes the child can write to any file (its captured stdout/stderr too), so a
+        # runaway printer fills disk no further than this before SIGXFSZ stops it.
+        (_FILE_SIZE, resource.RLIMIT_FSIZE, _MAX_FILE_BYTES),
+    )
+    # Bound here, in the parent, so the forked child imports nothing before it execs.
+    setrlimit, write = resource.setrlimit, os.write
 
     def _apply() -> None:  # pragma: no cover - runs in the forked child, not measurable by coverage
-        resource.setrlimit(resource.RLIMIT_CPU, (cpu_seconds, cpu_seconds))
-        # Some platforms refuse an address-space cap; the CPU limit still bounds a runaway.
-        with contextlib.suppress(ValueError, OSError):
-            resource.setrlimit(resource.RLIMIT_AS, (max_memory_bytes, max_memory_bytes))
-        # Bound the bytes the child can write to any file (its captured stdout/stderr too), so a
-        # runaway printer fills disk no further than this before SIGXFSZ stops it.
-        with contextlib.suppress(ValueError, OSError):
-            resource.setrlimit(resource.RLIMIT_FSIZE, (_MAX_FILE_BYTES, _MAX_FILE_BYTES))
+        refused = []
+        for name, which, value in limits:
+            try:
+                setrlimit(which, (value, value))
+            except (ValueError, OSError):
+                refused.append(name)
+        write(report_fd, (_REPORT_TAG + ",".join(refused)).encode("ascii"))
 
     return _apply
+
+
+def _start_limited(
+    argv: list[str],
+    *,
+    cwd: Path,
+    stdout: IO[bytes],
+    stderr: IO[bytes],
+    timeout_s: float,
+    max_memory_bytes: int,
+) -> tuple[subprocess.Popen[bytes], tuple[str, ...]]:
+    """Start the child under the resource limits; return it and the limits it runs without.
+
+    Raises:
+        OSError: the child could not be started.
+    """
+    read_fd, write_fd = os.pipe()
+    try:
+        setter = _posix_limit_setter(timeout_s, max_memory_bytes, write_fd)
+        proc = subprocess.Popen(  # noqa: S603 - executing benchmark code is the feature
+            argv,
+            cwd=str(cwd),
+            env=_child_env(cwd),
+            stdout=stdout,
+            stderr=stderr,
+            preexec_fn=setter,
+            # Own session/process group, so a timeout can kill grandchildren too, not just the
+            # direct child (PID == PGID on POSIX).
+            start_new_session=True,
+        )
+        if setter is None:
+            return proc, _ALL_LIMITS
+        return proc, _refused_limits(read_fd)
+    finally:
+        os.close(write_fd)
+        os.close(read_fd)
+
+
+def _refused_limits(read_fd: int) -> tuple[str, ...]:
+    """The limits the child's setter reported it could not apply; every limit if it never reported.
+
+    ``Popen`` returns only once the child has exec'd, and the setter writes before the exec, so the
+    report is already in the pipe: the read does not wait for anything.
+    """
+    os.set_blocking(read_fd, False)
+    try:
+        report = os.read(read_fd, 4096).decode("ascii", "replace")
+    except BlockingIOError:
+        report = ""
+    if not report.startswith(_REPORT_TAG):
+        return _ALL_LIMITS
+    refused = set(report[len(_REPORT_TAG) :].split(","))
+    return tuple(name for name in _ALL_LIMITS if name in refused)
 
 
 class LocalSubprocessSandbox:
@@ -163,6 +236,17 @@ class LocalSubprocessSandbox:
 
     def __init__(self, *, max_memory_bytes: int = _DEFAULT_MAX_MEMORY_BYTES) -> None:
         self._max_memory_bytes = max_memory_bytes
+        self._not_applied: set[str] = set()
+
+    @property
+    def limits_not_applied(self) -> tuple[str, ...]:
+        """The resource limits this sandbox could not apply on at least one of its runs so far.
+
+        Named ``"CPU time"``, ``"memory"`` and ``"file size"``, in that order; empty while every
+        run had all three. Each result's ``limits_applied`` says whether that run had them all;
+        this names the missing ones, for a caller that reports them once for many runs.
+        """
+        return tuple(name for name in _ALL_LIMITS if name in self._not_applied)
 
     def run_code(
         self,
@@ -183,8 +267,6 @@ class LocalSubprocessSandbox:
                 f"the local sandbox runs Python only, got language={language!r}; use the "
                 "AgentCore Code Interpreter backend for other languages"
             )
-        setter = _posix_limit_setter(timeout_s, self._max_memory_bytes)
-        limits_applied = setter is not None
         program = _PREAMBLE + code
 
         with tempfile.TemporaryDirectory(prefix="calibrated_agent_evaluation_sandbox_") as tmp:
@@ -206,17 +288,15 @@ class LocalSubprocessSandbox:
             # back capped, and RLIMIT_FSIZE bounds what the child can write to them.
             try:
                 with out_path.open("wb") as out_f, err_path.open("wb") as err_f:
-                    proc = subprocess.Popen(  # noqa: S603 - executing benchmark code is the feature
+                    proc, not_applied = _start_limited(
                         [sys.executable, "-I", str(main)],
-                        cwd=str(cwd),
-                        env=_child_env(cwd),
+                        cwd=cwd,
                         stdout=out_f,
                         stderr=err_f,
-                        preexec_fn=setter,
-                        # Own session/process group, so a timeout can kill grandchildren too, not
-                        # just the direct child (PID == PGID on POSIX).
-                        start_new_session=True,
+                        timeout_s=timeout_s,
+                        max_memory_bytes=self._max_memory_bytes,
                     )
+                    self._not_applied.update(not_applied)
                     try:
                         proc.wait(timeout=timeout_s)
                         timed_out = False
@@ -231,7 +311,7 @@ class LocalSubprocessSandbox:
                 stderr=_read_capped(err_path),
                 exit_code=-1 if timed_out else proc.returncode,
                 timed_out=timed_out,
-                limits_applied=limits_applied,
+                limits_applied=not not_applied,
                 duration_s=time.monotonic() - started,
             )
 

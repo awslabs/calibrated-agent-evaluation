@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import inspect
+import sys
 
 import pytest
 
@@ -117,9 +118,86 @@ def test_a_limitless_host_still_runs_and_records_limits_not_applied(monkeypatch)
     monkeypatch.setattr(
         "calibrated_agent_evaluation.execute.sandbox._posix_limit_setter", lambda *a, **k: None
     )
-    result = LocalSubprocessSandbox().run_code("print('ok')", timeout_s=10)
+    sandbox = LocalSubprocessSandbox()
+    result = sandbox.run_code("print('ok')", timeout_s=10)
     assert result.exit_code == 0
     assert result.limits_applied is False
+    assert sandbox.limits_not_applied == ("CPU time", "memory", "file size")
+
+
+_PRINT_CPU_LIMIT = "import resource\nprint(resource.getrlimit(resource.RLIMIT_CPU)[0])\n"
+
+
+def _refuse_on_this_host(monkeypatch, *refused: str) -> None:
+    """Make the child's setrlimit refuse the named limits as a host would, and apply the rest.
+
+    The sandbox's limit setter runs in the forked child, which inherits this patch. A limit not
+    refused is applied for real, except the address-space cap, which macOS always refuses: it is
+    taken as applied, so the test reads the same on every POSIX host.
+    """
+    resource = pytest.importorskip("resource")
+    real = resource.setrlimit
+    names = {resource.RLIMIT_CPU: "CPU time", resource.RLIMIT_AS: "memory"}
+
+    def setrlimit(which, limits):
+        if names.get(which) in refused:
+            raise ValueError("current limit exceeds maximum limit")
+        if which != resource.RLIMIT_AS:
+            real(which, limits)
+
+    monkeypatch.setattr(resource, "setrlimit", setrlimit)
+
+
+def test_a_partly_applied_limit_set_is_recorded(monkeypatch) -> None:
+    """A host that refuses the memory cap but takes the CPU limit (as macOS does) gives a result
+    that says limits were not applied, and the sandbox names the one that is missing."""
+    _refuse_on_this_host(monkeypatch, "memory")
+    sandbox = LocalSubprocessSandbox()
+    result = sandbox.run_code(_PRINT_CPU_LIMIT, timeout_s=10)
+    assert result.exit_code == 0, result.stderr
+    assert int(result.stdout) == 11  # the CPU limit held in the child: timeout + 1 s
+    assert result.limits_applied is False
+    assert sandbox.limits_not_applied == ("memory",)
+
+
+def test_a_refused_cpu_limit_is_recorded_and_the_run_still_completes(monkeypatch) -> None:
+    _refuse_on_this_host(monkeypatch, "CPU time")
+    sandbox = LocalSubprocessSandbox()
+    result = sandbox.run_code("print('ok')", timeout_s=10)
+    assert result.stdout.strip() == "ok", result.stderr
+    assert result.limits_applied is False
+    assert sandbox.limits_not_applied == ("CPU time",)
+
+
+def test_a_run_that_gets_every_limit_records_limits_applied(monkeypatch) -> None:
+    _refuse_on_this_host(monkeypatch)
+    sandbox = LocalSubprocessSandbox()
+    result = sandbox.run_code(_PRINT_CPU_LIMIT, timeout_s=10)
+    assert int(result.stdout) == 11, result.stderr
+    assert result.limits_applied is True
+    assert sandbox.limits_not_applied == ()
+
+
+def test_a_limit_setter_that_never_reports_counts_as_no_limit_applied(monkeypatch) -> None:
+    """With no report from the child, the sandbox cannot say any limit held, so it claims none."""
+    monkeypatch.setattr(
+        "calibrated_agent_evaluation.execute.sandbox._posix_limit_setter",
+        lambda *a, **k: lambda: None,
+    )
+    sandbox = LocalSubprocessSandbox()
+    result = sandbox.run_code("print('ok')", timeout_s=10)
+    assert result.stdout.strip() == "ok"
+    assert result.limits_applied is False
+    assert sandbox.limits_not_applied == ("CPU time", "memory", "file size")
+
+
+@pytest.mark.skipif(sys.platform != "darwin", reason="macOS refuses an address-space cap")
+def test_on_macos_the_memory_cap_is_recorded_as_not_applied() -> None:
+    sandbox = LocalSubprocessSandbox()
+    result = sandbox.run_code(_PRINT_CPU_LIMIT, timeout_s=10)
+    assert int(result.stdout) == 11, result.stderr
+    assert result.limits_applied is False
+    assert sandbox.limits_not_applied == ("memory",)
 
 
 def test_an_unsupported_language_is_refused_locally() -> None:

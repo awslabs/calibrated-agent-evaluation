@@ -59,6 +59,8 @@ def test_a_successful_response_maps_to_a_clean_result() -> None:
     assert result.exit_code == 0
     assert result.stdout == "hi"
     assert result.timed_out is False
+    # The managed session runs under the service's own CPU and memory limits, always applied.
+    assert result.limits_applied is True
 
 
 def test_an_error_response_with_exit_zero_is_forced_to_fail() -> None:

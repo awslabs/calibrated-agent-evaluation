@@ -23,7 +23,8 @@ Bedrock AgentCore Code Interpreter with
 ``--sandbox agentcore`` -- which is bounded: a billed-call budget (``--max-billed-calls``, else
 ``CALIBRATED_AGENT_EVALUATION_AGENTCORE_MAX_BILLED_CALLS``, else one call per scored trace) refuses
 the call past the cap before it is sent, and ``--role-arn`` adds an identity gate. ``sql`` always
-runs locally.
+runs locally. On the local sandbox, a resource limit the host refused (macOS refuses the memory
+cap) is named in the output.
 
 The expected output of a trace comes from its human labels by default: the ``expected`` a human
 recorded on a FAIL for this mode. ``--expected FILE`` reads it from JSONL instead, one
@@ -128,10 +129,12 @@ def score_handler(args: argparse.Namespace) -> StageOutcome:
             scope += f" in the {frame} frame"
         if not traces:
             raise CliError(f"no stored traces to score on {scope}")
+        sandbox: Any = None
         if name == "code":
             # One billed Code Interpreter call per scored trace, so the budget ceiling is the
             # number of traces in scope (the local sandbox ignores the budget).
-            scorer = _code_execution_scorer(args, len(traces))
+            sandbox = _code_sandbox(args, len(traces))
+            scorer = _code_execution_scorer(sandbox)
         labels = {t.trace_id: backend.get_scores(t.trace_id) for t in traces}
         n_human = sum(1 for ls in labels.values() for lb in ls if lb.kind == "human")
         if name not in _NEEDS_EXPECTED:
@@ -200,6 +203,10 @@ def score_handler(args: argparse.Namespace) -> StageOutcome:
         summary.append(
             f"{len(unknown)} trace id(s) in {expected_file} are not in scope and were ignored."
         )
+    # Only the local sandbox sets limits of its own; a host can refuse one (macOS: memory).
+    unlimited = tuple(getattr(sandbox, "limits_not_applied", ()))
+    if unlimited:
+        summary.append(_limits_note(unlimited))
     if warning is not None:
         summary.append(f"Warning: {warning.message} {warning.nudge or ''}".rstrip())
     summary.append(_next_step(traces, verdicts))
@@ -210,6 +217,7 @@ def score_handler(args: argparse.Namespace) -> StageOutcome:
         *_missing_lines(missing),
         *_unscorable_lines(unscorable),
         *([f"  ignored {len(unknown)} id(s) not in scope: {_shown(unknown)}"] if unknown else []),
+        *([f"  local sandbox limits not applied: {', '.join(unlimited)}"] if unlimited else []),
         *skip_lines(scan),
     ]
     from calibrated_agent_evaluation.cli import plain
@@ -429,10 +437,21 @@ def _sql_execution_scorer() -> Any:
     return SqlExecutionScorer()
 
 
-def _code_execution_scorer(args: argparse.Namespace, n_traces: int) -> Any:
+def _code_execution_scorer(sandbox: Any) -> Any:
     from calibrated_agent_evaluation.scorers.execution import CodeExecutionScorer
 
-    return CodeExecutionScorer(_code_sandbox(args, n_traces), timeout_s=_TIMEOUT_S)
+    return CodeExecutionScorer(sandbox, timeout_s=_TIMEOUT_S)
+
+
+def _limits_note(names: tuple[str, ...]) -> str:
+    """Say which resource limits the local sandbox could not apply, and what still bounded it."""
+    listed = names[0] if len(names) == 1 else f"{', '.join(names[:-1])} and {names[-1]}"
+    noun, pronoun = ("limit", "it") if len(names) == 1 else ("limits", "them")
+    return (
+        f"The local sandbox could not apply its {listed} {noun} on this host, so the scored code "
+        f"ran without {pronoun}; each run still had the {_TIMEOUT_S:g}s timeout. Run with "
+        "--sandbox agentcore to score under the Code Interpreter's own limits."
+    )
 
 
 def _code_sandbox(args: argparse.Namespace, n_traces: int) -> Any:

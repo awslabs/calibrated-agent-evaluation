@@ -405,6 +405,71 @@ def test_agentcore_routes_code_execution_to_the_injected_backend(tmp_path, monke
     assert _code_scores(root, "c-bad")[0].outcome == "PASS"
 
 
+def _host_refuses_memory_cap(monkeypatch, refuse: bool) -> None:
+    """Make the sandbox child's setrlimit refuse the address-space cap, as macOS does, or take it.
+
+    The child inherits the patch through fork. Taking the cap means leaving it unset, so the run
+    reads the same on every POSIX host; the CPU and file-size limits are applied for real.
+    """
+    resource = pytest.importorskip("resource")
+    real = resource.setrlimit
+
+    def setrlimit(which, limits):
+        if which != resource.RLIMIT_AS:
+            real(which, limits)
+        elif refuse:
+            raise ValueError("current limit exceeds maximum limit")
+
+    monkeypatch.setattr(resource, "setrlimit", setrlimit)
+
+
+_NO_MEMORY_CAP = (
+    "The local sandbox could not apply its memory limit on this host, so the scored code ran "
+    "without it; each run still had the 30s timeout. Run with --sandbox agentcore to score under "
+    "the Code Interpreter's own limits."
+)
+
+
+def test_score_names_a_resource_limit_the_local_sandbox_could_not_apply(
+    tmp_path, monkeypatch, capsys
+):
+    _host_refuses_memory_cap(monkeypatch, refuse=True)
+    root, spec = _one_code_trace(tmp_path)
+    assert _score_code(root, spec, "--explain") == EXIT_OK
+    out = capsys.readouterr().out
+    assert _NO_MEMORY_CAP in out
+    assert "  local sandbox limits not applied: memory" in out
+    assert [lb.outcome for lb in _code_scores(root, "c1")] == ["PASS"]
+
+
+def test_score_mentions_no_limit_when_the_local_sandbox_applied_them_all(
+    tmp_path, monkeypatch, capsys
+):
+    _host_refuses_memory_cap(monkeypatch, refuse=False)
+    root, spec = _one_code_trace(tmp_path)
+    assert _score_code(root, spec, "--explain") == EXIT_OK
+    out = capsys.readouterr().out
+    assert "could not apply" not in out
+    assert "limits not applied" not in out
+
+
+def test_score_on_the_code_interpreter_mentions_no_local_limit(tmp_path, monkeypatch, capsys):
+    """The Code Interpreter applies its own limits, so the local sandbox's never come up."""
+
+    class _Managed:
+        def run_code(self, code, *, language="python", timeout_s, files=None):
+            return SandboxResult(_pass_marker(), "", 0, False, True, 0.0)
+
+    monkeypatch.setattr(
+        "calibrated_agent_evaluation.cli.stages.score._agentcore_sandbox", lambda _a, _n: _Managed()
+    )
+    root, spec = _one_code_trace(tmp_path)
+    assert _score_code(root, spec, "--sandbox", "agentcore", "--explain") == EXIT_OK
+    out = capsys.readouterr().out
+    assert "could not apply" not in out
+    assert "limits not applied" not in out
+
+
 def test_no_partial_verdict_set_when_scoring_fails_partway(tmp_path, monkeypatch):
     """If a billed-call budget (or any infra failure) trips mid-run, nothing is written — the
     handler scores every trace before it writes any (atomic write-back)."""
