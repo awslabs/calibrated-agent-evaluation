@@ -371,11 +371,12 @@ def _check_execution_flags(args: argparse.Namespace, name: str) -> None:
 
 
 def _score_trace(scorer: Any, trace: Trace, oracle: dict[str, Any] | None) -> Label:
-    """Score one trace: the candidate is the trace's output, the oracle is ``expected``.
+    """Score one trace: the candidate comes from the trace's output, the oracle from ``expected``.
 
-    Both execution scorers take the candidate from the output and the oracle from ``expected`` (for
-    ``code`` the oracle carries the tests, for ``sql`` the gold query + fixture). The output under
-    test never supplies its own oracle.
+    Both execution scorers take the candidate from the output (its ``code``/``sql``, or the agent's
+    reply under ``answer``/``text``; see ``scorers._candidate``) and the oracle from ``expected``
+    (for ``code`` the oracle carries the tests, for ``sql`` the gold query + fixture). The output
+    under test never supplies its own oracle.
     """
     return scorer.score(output=trace.output, expected=oracle, trace_id=trace.trace_id)
 

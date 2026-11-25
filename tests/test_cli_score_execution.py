@@ -24,6 +24,7 @@ from calibrated_agent_evaluation.backends.local import LocalBackend
 from calibrated_agent_evaluation.cli import main
 from calibrated_agent_evaluation.cli.dispatch import EXIT_DOMAIN_ERROR, EXIT_OK, EXIT_USAGE
 from calibrated_agent_evaluation.execute.sandbox import SandboxResult
+from calibrated_agent_evaluation.normalize.content import as_object
 from calibrated_agent_evaluation.schema.types import Trace
 from calibrated_agent_evaluation.scorers.execution import _RESULT_MARKER
 
@@ -75,12 +76,35 @@ def _pass_marker() -> str:
     return _RESULT_MARKER + json.dumps(body) + "\n"
 
 
+# What a collector stores for a coding agent's reply: ingest and the executors run it through the
+# shared normalizer (``as_object``), which decodes a bare JSON object and keeps any other reply as
+# prose under ``answer``; older AgentCore executor traces keep the whole reply under ``text``.
+def _ingested(reply: str) -> dict:
+    return as_object(reply)
+
+
+def _old_executor(reply: str) -> dict:
+    return {"text": reply}
+
+
+def _prose(code: str) -> str:
+    return f"This defines add.\n\n```python\n{code}```\n"
+
+
+def _fenced_json(code: str) -> str:
+    return "```json\n" + json.dumps({"code": code, "language": "python"}) + "\n```"
+
+
+def _bare_json(code: str) -> str:
+    return json.dumps({"code": code, "language": "python"})
+
+
 def test_code_scorer_passes_good_and_fails_bad(tmp_path):
     root = tmp_path / "store"
     _seed(
         root,
-        _trace("c-good", {"code": _GOOD, "language": "python"}),
-        _trace("c-bad", {"code": _BAD, "language": "python"}),
+        _trace("c-good", _ingested(_prose(_GOOD))),
+        _trace("c-bad", _old_executor(_fenced_json(_BAD))),
     )
     spec = _expected_file(
         tmp_path / "e.jsonl",
@@ -114,7 +138,11 @@ def test_code_scorer_passes_good_and_fails_bad(tmp_path):
 
 def test_sql_scorer_matches_the_gold_result_set(tmp_path):
     root = tmp_path / "store"
-    _seed(root, _trace("q-good", {"sql": _GOLD}), _trace("q-bad", {"sql": _WRONG}))
+    _seed(
+        root,
+        _trace("q-good", _ingested(f"The refunded orders:\n```sql\n{_GOLD}\n```")),
+        _trace("q-bad", _old_executor(json.dumps({"sql": _WRONG}))),
+    )
     oracle = {"sql": _GOLD, "schema_sql": _SCHEMA, "seed_sql": _SEED}
     spec = _expected_file(
         tmp_path / "e.jsonl",
@@ -126,6 +154,31 @@ def test_sql_scorer_matches_the_gold_result_set(tmp_path):
     assert rc == EXIT_OK
     assert _code_scores(root, "q-good")[0].outcome == "PASS"
     assert _code_scores(root, "q-bad")[0].outcome == "FAIL"
+
+
+_REPLY_SHAPES = {"bare json": _bare_json, "fenced json": _fenced_json, "prose": _prose}
+
+
+@pytest.mark.parametrize("producer", [_ingested, _old_executor], ids=["ingested", "old executor"])
+def test_score_reads_the_code_from_each_reply_shape_a_collector_stores(tmp_path, producer):
+    """One reply gives the same verdict whichever collector stored it: the scorer reads the code
+    from a bare JSON object, a json-fenced object or the last python block in the reply."""
+    root = tmp_path / "store"
+    traces = [
+        _trace(f"{shape}-{verdict}", producer(make(code)))
+        for shape, make in _REPLY_SHAPES.items()
+        for verdict, code in (("good", _GOOD), ("bad", _BAD))
+    ]
+    _seed(root, *traces)
+    spec = _expected_file(
+        tmp_path / "e.jsonl",
+        [{"trace_id": t.trace_id, "expected": {"tests": _TESTS}} for t in traces],
+    )
+    assert _score_code(root, spec) == EXIT_OK
+    outcomes = {t.trace_id: [lb.outcome for lb in _code_scores(root, t.trace_id)] for t in traces}
+    assert outcomes == {
+        t.trace_id: ["PASS" if t.trace_id.endswith("good") else "FAIL"] for t in traces
+    }
 
 
 def test_code_verdicts_gate_with_run_and_need_no_calibration(tmp_path, capsys):

@@ -18,6 +18,12 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
+- `calibrated-agent-evaluation score --scorer code` and `--scorer sql` read the candidate from the
+  replies coding agents give: a bare JSON object carrying `code` (or `sql`), a ```` ```json ````
+  block holding one, or the last ```` ```python ```` (or ```` ```sql ````) block, found under the
+  output's `code`/`sql` or in the reply under its `answer` or `text` field. Before, only an output
+  that was itself `{"code": ...}` or `{"sql": ...}` was read, so traces from `ingest` of a fenced
+  or prose reply, and every trace from `generate --run --executor agentcore`, were refused.
 - The Langfuse store keeps each trace, span and label in metadata as a string that starts with
   `calibrated-agent-evaluation-json:`, so a whole-number float such as `149.0` reads back as
   written. Langfuse parsed the envelopes the library wrote as JSON and returned such numbers as

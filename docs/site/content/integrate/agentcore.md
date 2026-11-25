@@ -226,8 +226,23 @@ calibrated-agent-evaluation score --scorer code --mode wrong_code --expected tes
 ```
 
 The candidate code is read from each trace's output; the tests come from the `--expected` file (one
-`{"trace_id": ..., "expected": {"tests": ...}}` per line). Each scored trace is one billed
-`InvokeCodeInterpreter` call, so the run is bounded: a billed-call budget (`--max-billed-calls`,
+`{"trace_id": ..., "expected": {"tests": ...}}` per line). The agent's reply can take any of these
+shapes:
+
+- a bare JSON object, `{"code": "...", "language": "python"}`;
+- a ```` ```json ```` block holding that object, with or without prose around it;
+- a ```` ```python ```` (or ```` ```py ````) block, with or without prose around it. When the reply
+  holds several, the last one runs.
+
+The scorer reads `code` from the output, or the reply from the output's `answer` or `text` field,
+so it finds the code whether the trace came from `ingest` or `generate --run`. A JSON object wins
+over a Python block beside it, and code with no `language` is taken as Python. The command refuses
+a trace whose output holds none of these, such as prose with unfenced code or a block fenced with
+no language. `--scorer sql` reads the query the same way, from `{"sql": "..."}`, a
+```` ```json ```` block holding one, or a ```` ```sql ```` block.
+
+Each scored trace is one billed `InvokeCodeInterpreter` call, so the run is bounded: a billed-call
+budget (`--max-billed-calls`,
 else `CALIBRATED_AGENT_EVALUATION_AGENTCORE_MAX_BILLED_CALLS`, else one call per trace) refuses the
 call past the cap before it is sent, and `--role-arn` requires the run to execute as a named IAM
 role. `--region`, `--profile`, `--role-arn` and `--max-billed-calls` apply only with

@@ -33,6 +33,11 @@ from calibrated_agent_evaluation.execute.sandbox import (
     SandboxBackend,
 )
 from calibrated_agent_evaluation.schema.types import Label, Outcome
+from calibrated_agent_evaluation.scorers._candidate import (
+    code_candidate,
+    no_candidate,
+    sql_candidate,
+)
 from calibrated_agent_evaluation.scorers.base import ScorerLane
 from calibrated_agent_evaluation.scorers.errors import ScorerError
 
@@ -303,12 +308,15 @@ def _parse_result_marker(stdout: str) -> dict[str, Any] | None:
 class CodeExecutionScorer:
     """Score an output's code by executing the task's tests against it in a sandbox.
 
-    The candidate code is the trace's output (``output["code"]``, ``output["language"]`` defaulting
-    to ``"python"``). The tests are the oracle and come from ``expected`` (``expected["tests"]`` --
-    from ``--expected``), not from the output: the thing under test must not supply the assertions
-    it is graded by. The scorer wraps both in a harness (see ``_HARNESS_TEMPLATE``) and runs it
-    through the sandbox, so the program is identical on the local and AgentCore backends. The
-    verdict is read from the harness's result marker, never from the process exit code.
+    The candidate code comes from the trace's output: ``output["code"]`` (in
+    ``output["language"]``, default ``"python"``), or the agent's reply under ``answer`` or
+    ``text`` when it is a JSON object carrying ``code``, holds a ```` ```json ```` block with one,
+    or holds a ```` ```python ```` block (the last one counts; see ``_candidate``). The tests are
+    the oracle and come from ``expected`` (``expected["tests"]`` -- from ``--expected``), not from
+    the output: the thing under test must not supply the assertions it is graded by. The scorer
+    wraps both in a harness (see ``_HARNESS_TEMPLATE``) and runs it through the sandbox, so the
+    program is identical on the local and AgentCore backends. The verdict is read from the
+    harness's result marker, never from the process exit code.
 
     The tests run in the same interpreter as the candidate, so a determined candidate can in
     principle subvert them (see ``_RUNNER_SRC``). The harness closes the cheap forgeries: the tests
@@ -336,18 +344,14 @@ class CodeExecutionScorer:
         """Run the oracle tests against the output's code and return a PASS/FAIL Label.
 
         Raises:
-            ScorerError: the output lacks a string ``code``, the language is not Python, the
-                expected value does not carry the string ``tests`` oracle, or the sandbox could not
-                run the program or start its test runner (an infrastructure failure, not a test
-                failure).
+            ScorerError: the output carries no code, the language is not Python, the expected
+                value does not carry the string ``tests`` oracle, or the sandbox could not run the
+                program or start its test runner (an infrastructure failure, not a test failure).
         """
-        code = output.get("code")
-        if not isinstance(code, str):
-            raise ScorerError(
-                f"CodeExecutionScorer needs the output to carry a string 'code' (got keys "
-                f"{sorted(output)})"
-            )
-        language = output.get("language", "python")
+        found = code_candidate(output)
+        if found is None:
+            raise ScorerError(no_candidate("CodeExecutionScorer", output, "code", "python"))
+        code, language = found
         if language != "python":
             raise ScorerError(f"the code scorer runs Python only in v1, got language={language!r}")
         tests = expected.get("tests") if isinstance(expected, dict) else None
@@ -404,7 +408,9 @@ class CodeExecutionScorer:
 class SqlExecutionScorer:
     """Score a candidate SQL query by executing it against a seeded SQLite database.
 
-    ``output`` carries ``{"sql": <candidate>}``; ``expected`` carries
+    ``output`` carries the candidate as ``{"sql": <candidate>}``, or as the agent's reply under
+    ``answer`` or ``text`` when it is a JSON object carrying ``sql``, holds a ```` ```json ````
+    block with one, or holds a ```` ```sql ```` block (the last one counts); ``expected`` carries
     ``{"sql": <gold>, "schema_sql": <DDL>, "seed_sql": <inserts>}``. PASS iff the candidate's result
     set equals the gold's. Comparison is order-insensitive unless the gold query has an ``ORDER BY``
     (then row order must match too). SQL runs locally on stdlib ``sqlite3`` regardless of any code
@@ -438,12 +444,14 @@ class SqlExecutionScorer:
         """Execute the candidate and gold queries and compare result sets.
 
         Raises:
-            ScorerError: inputs are missing, or the GOLD query errors (a broken oracle, not a
-                candidate failure).
+            ScorerError: the output carries no query, the expected value is missing, or the GOLD
+                query errors (a broken oracle, not a candidate failure).
         """
         if expected is None:
             raise ScorerError("SqlExecutionScorer requires an expected value with the gold query")
-        candidate = _sql_of(output, "output")
+        candidate = sql_candidate(output)
+        if candidate is None:
+            raise ScorerError(no_candidate("SqlExecutionScorer", output, "sql", "sql"))
         gold = _sql_of(expected, "expected value")
         schema_sql = expected.get("schema_sql", "")
         seed_sql = expected.get("seed_sql", "")

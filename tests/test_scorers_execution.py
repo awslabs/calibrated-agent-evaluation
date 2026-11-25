@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import contextlib
+import json
 import os
 import signal
 import subprocess
@@ -15,6 +16,7 @@ from pathlib import Path
 import pytest
 
 from calibrated_agent_evaluation.execute import LocalSubprocessSandbox, SandboxError, SandboxResult
+from calibrated_agent_evaluation.normalize.content import as_object
 from calibrated_agent_evaluation.schema.types import Label
 from calibrated_agent_evaluation.scorers import CodeExecutionScorer, SqlExecutionScorer
 from calibrated_agent_evaluation.scorers.base import ScorerLane
@@ -223,6 +225,83 @@ def test_missing_code_is_refused() -> None:
         CodeExecutionScorer().score({}, {"tests": _TESTS}, trace_id="no-code")
 
 
+# --- where the candidate comes from -----------------------------------------------------------
+#
+# A trace's output is what its collector made of the agent's reply: ingest and the executors run
+# it through the shared normalizer (``as_object``), which decodes a bare JSON object and keeps any
+# other reply as prose under ``answer``; older AgentCore executor traces keep the whole reply under
+# ``text``. These tests build each output with those producers from replies coding agents give.
+
+
+def _code_object(code: str) -> str:
+    return json.dumps({"code": code, "language": "python"})
+
+
+_CODE_REPLIES = {
+    "a bare JSON object": _code_object(_GOOD),
+    "a json-fenced object": f"Here is the solution:\n```json\n{_code_object(_GOOD)}\n```\n",
+    "prose and a python block": f"This adds the two numbers.\n\n```python\n{_GOOD}```\n",
+    "prose and a py block": f"Sure.\n```py\n{_GOOD}```\n",
+    "a python block indented under a list item": (
+        "1. Define the function:\n\n   ```python\n   def add(a, b):\n       return a + b\n   ```\n"
+    ),
+    "a first try then a revision": (
+        f"First try:\n```python\n{_BAD}```\nThat subtracts. Fixed:\n```python\n{_GOOD}```\n"
+    ),
+}
+_PRODUCERS = {
+    "the shared normalizer": as_object,
+    "the old executor's text output": lambda reply: {"text": reply},
+}
+
+
+@pytest.mark.parametrize("producer", _PRODUCERS.values(), ids=_PRODUCERS.keys())
+@pytest.mark.parametrize("reply", _CODE_REPLIES.values(), ids=_CODE_REPLIES.keys())
+def test_the_code_is_read_from_every_shape_a_collected_reply_takes(reply, producer) -> None:
+    output = producer(reply)
+    label = CodeExecutionScorer().score(output, {"tests": _TESTS}, trace_id="reply")
+    assert label.outcome == "PASS", (output, label.critique)
+
+
+def test_the_last_python_block_is_the_code_that_runs() -> None:
+    reply = f"Fixed:\n```python\n{_GOOD}```\nOr, shorter:\n```python\n{_BAD}```\n"
+    label = CodeExecutionScorer().score(as_object(reply), {"tests": _TESTS}, trace_id="last")
+    assert label.outcome == "FAIL"
+
+
+def test_a_json_object_with_code_wins_over_a_python_block_beside_it() -> None:
+    reply = f"```python\n{_BAD}```\nAs the requested object:\n```json\n{_code_object(_GOOD)}\n```"
+    label = CodeExecutionScorer().score(as_object(reply), {"tests": _TESTS}, trace_id="json")
+    assert label.outcome == "PASS"
+
+
+@pytest.mark.parametrize(
+    "reply",
+    [
+        "I could not work out how to add the numbers.",
+        f"Here it is, unfenced:\n{_GOOD}",
+        f"```\n{_GOOD}```\n",
+        "```javascript\nfunction add(a, b) { return a + b; }\n```\n",
+        '```json\n{"answer": "add the numbers"}\n```\n',
+    ],
+    ids=["prose only", "unfenced code", "a fence with no language", "a js block", "other json"],
+)
+def test_a_reply_with_no_python_code_is_refused_naming_the_shapes_read(reply) -> None:
+    with pytest.raises(ScorerError) as raised:
+        CodeExecutionScorer().score(as_object(reply), {"tests": _TESTS}, trace_id="none")
+    message = str(raised.value)
+    assert "found no 'code' to run in the output (got keys ['answer'])" in message
+    assert "a reply under 'answer' or 'text'" in message
+    assert "```json block" in message
+    assert "```python block" in message
+
+
+def test_a_json_reply_in_another_language_is_refused_as_not_python() -> None:
+    reply = '```json\n{"code": "function add(a, b) { return a + b; }", "language": "js"}\n```'
+    with pytest.raises(ScorerError, match="Python only"):
+        CodeExecutionScorer().score(as_object(reply), {"tests": _TESTS}, trace_id="js-json")
+
+
 def test_tests_must_come_from_expected_not_the_output_under_test() -> None:
     """The oracle tests are required in ``expected``; the output's own fields cannot supply them,
     so a trace cannot grade itself."""
@@ -290,14 +369,44 @@ def test_a_candidate_query_error_scores_fail_citing_the_error() -> None:
 
 
 def test_a_missing_candidate_query_is_refused_naming_the_output_and_its_keys() -> None:
+    """A query in prose with no fence is not read: the scorer cannot tell which text is SQL."""
     with pytest.raises(ScorerError) as raised:
         SqlExecutionScorer().score(
             {"text": "SELECT id FROM t"}, _sql_expected("SELECT id FROM t"), trace_id="sql-key"
         )
     message = str(raised.value)
-    assert "needs a string 'sql' in the output" in message
+    assert "found no 'sql' to run in the output" in message
     assert "got keys ['text']" in message
+    assert "holds a ```sql block" in message
     assert "expected" not in message.split("(")[0]
+
+
+_GOLD_IDS = "SELECT id FROM t WHERE id > 1"
+_SQL_OBJECT = json.dumps({"sql": _GOLD_IDS})
+_SQL_REPLIES = {
+    "a bare JSON object": _SQL_OBJECT,
+    "a json-fenced object": f"```json\n{_SQL_OBJECT}\n```",
+    "prose and a sql block": f"This keeps the later rows.\n\n```sql\n{_GOLD_IDS};\n```\n",
+    "a first try then a revision": (
+        f"```sql\nSELECT id FROM t\n```\nThat keeps every row. Instead:\n```SQL\n{_GOLD_IDS}\n```"
+    ),
+}
+
+
+@pytest.mark.parametrize("producer", _PRODUCERS.values(), ids=_PRODUCERS.keys())
+@pytest.mark.parametrize("reply", _SQL_REPLIES.values(), ids=_SQL_REPLIES.keys())
+def test_the_query_is_read_from_every_shape_a_collected_reply_takes(reply, producer) -> None:
+    output = producer(reply)
+    label = SqlExecutionScorer().score(output, _sql_expected(_GOLD_IDS), trace_id="reply")
+    assert label.outcome == "PASS", (output, label.critique)
+
+
+def test_the_last_sql_block_is_the_query_that_runs() -> None:
+    reply = f"```sql\n{_GOLD_IDS}\n```\nOr simply:\n```sql\nSELECT id FROM t\n```"
+    label = SqlExecutionScorer().score(
+        as_object(reply), _sql_expected(_GOLD_IDS), trace_id="sql-last"
+    )
+    assert label.outcome == "FAIL"
 
 
 def test_a_missing_gold_query_is_refused_naming_the_expected_value_and_its_keys() -> None:
