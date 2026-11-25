@@ -88,6 +88,25 @@ opt-in:
 
 The variables are listed under [Environment variables](#environment-variables).
 
+### Recording AgentCore span reads
+
+The AgentCore reader tests build their spans with helpers. `scripts/record_agentcore_spans.py`
+records the real reads those spans stand for, from a test account, into `fixtures/raw/agentcore/`:
+a window of a runtime's spans from `aws/spans` and from the runtime's own log group
+(`spans split`, `spans unified` or `spans multi-agent`, checked against the layout it names), or an
+A/B test with its arms' bundle versions (`abtest`). It makes read-only calls only, replaces
+account ids, access key ids and AWS-internal hosts, and refuses a file that would still hold the
+account id or a credential. It writes nothing without `--write`, so run it once without to see
+what it would write:
+
+```bash
+uv run --all-extras python scripts/record_agentcore_spans.py spans unified \
+    --runtime NAME.ENDPOINT --since 2026-11-20T10:00:00+00:00 --until 2026-11-20T10:15:00+00:00
+```
+
+Message content, prompts and bundle configurations are kept as recorded, so read a recording
+before you commit it, and say where it came from in a `PROVENANCE.md` beside it.
+
 ## The checks
 
 Run the full local gate before opening a pull request:
