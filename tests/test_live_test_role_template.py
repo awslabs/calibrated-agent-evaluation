@@ -118,6 +118,11 @@ _LIVE_ONLINE_CONFIG_ARN = _AGENTCORE + "online-evaluation-config/calibrated_agen
 _LIVE_RESULTS_GROUP_ARN = (
     _LOG_GROUP + "/aws/bedrock-agentcore/evaluations/results/calibrated_agent_evaluation_live_*"
 )
+# Batch evaluations write their results to groups AgentCore names under batch-evaluations/results/
+# (default, or one per job), so only that prefix can name them; `ingest --with-scores` reads them.
+_BATCH_RESULTS_GROUP_ARN = (
+    _LOG_GROUP + "/aws/bedrock-agentcore/evaluations/batch-evaluations/results/*"
+)
 _LIVE_PREFIXES = frozenset(
     {
         _LIVE_DATASET_ARN,
@@ -125,6 +130,8 @@ _LIVE_PREFIXES = frozenset(
         _LIVE_ONLINE_CONFIG_ARN,
         _LIVE_RESULTS_GROUP_ARN,
         _LIVE_RESULTS_GROUP_ARN + ":*",
+        _BATCH_RESULTS_GROUP_ARN,
+        _BATCH_RESULTS_GROUP_ARN + ":*",
     }
 )
 
@@ -355,8 +362,8 @@ def test_dataset_statement_names_actions_without_wildcards() -> None:
 def test_logs_reads_reach_only_the_spans_group_the_endpoints_group_and_live_result_groups(
     action: str,
 ) -> None:
-    """The Logs reads reach aws/spans, the endpoint's group and calibrated_agent_evaluation_live_*
-    result groups only."""
+    """The Logs reads reach aws/spans, the endpoint's group, calibrated_agent_evaluation_live_*
+    result groups and the batch-evaluation result groups that `ingest --with-scores` reads."""
     assert _granted_resources(_template(), action) == {
         _SPANS_GROUP_ARN,
         _SPANS_GROUP_ARN + ":*",
@@ -364,6 +371,8 @@ def test_logs_reads_reach_only_the_spans_group_the_endpoints_group_and_live_resu
         _RUNTIME_GROUP_ARN + ":*",
         _LIVE_RESULTS_GROUP_ARN,
         _LIVE_RESULTS_GROUP_ARN + ":*",
+        _BATCH_RESULTS_GROUP_ARN,
+        _BATCH_RESULTS_GROUP_ARN + ":*",
     }
 
 
@@ -420,10 +429,14 @@ def test_a_logs_query_on_star_is_flagged() -> None:
 
 
 @pytest.mark.parametrize("where", ["stack", "role"])
-def test_the_descriptions_name_the_log_group_reads_and_that_aws_spans_holds_every_runtimes_spans(
+def test_the_descriptions_name_the_log_group_reads_and_where_a_runtimes_spans_land(
     where: str,
 ) -> None:
-    """The stack and role descriptions, which console and IAM viewers see, state the Logs grant."""
+    """The stack and role descriptions, which console and IAM viewers see, state the Logs grant.
+
+    A runtime's spans are in aws/spans on split telemetry and in its endpoint's own group on
+    unified, so neither group is said to hold every runtime's spans.
+    """
     template = _template()
     description = (
         template["Description"]
@@ -441,8 +454,10 @@ def test_the_descriptions_name_the_log_group_reads_and_that_aws_spans_holds_ever
     assert group_reads
     assert sorted(a for a in group_reads if a not in description) == []
     assert "aws/spans" in description
-    assert "every runtime's spans" in description
+    assert "every runtime's spans" not in description
     assert "endpoint's own log group" in description
+    assert "unified telemetry" in description
+    assert "batch-evaluation result groups" in description
 
 
 _OMNI_QUERY_ACTIONS = {

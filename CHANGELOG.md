@@ -105,6 +105,10 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   own group, and the ingest reported `0 ingested` with exit 0 over windows with traffic. The
   runtime's group is found from `--runtime` with `logs:DescribeLogGroups`; no match, or two, is
   refused (`AgentCoreLogGroupUnresolved`). A window that holds no trace names the groups it read.
+- The live-test role in `infra/agentcore-live-test-role.yaml` can read the batch-evaluation result
+  groups (`/aws/bedrock-agentcore/evaluations/batch-evaluations/results/*`), which
+  `ingest --with-scores` reads through Logs Insights; the read was denied. Its descriptions no
+  longer say `aws/spans` holds every runtime's spans, which is false under unified telemetry.
 - An AgentCore window read through `--omni` checks its traces against the ones Logs Insights
   holds for the same runtime and window, and is refused (`AgentCorePartialResult`) naming the
   missing traces when Omni returned fewer. Over a period Omni's copy of the account's telemetry

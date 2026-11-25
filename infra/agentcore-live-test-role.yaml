@@ -3,9 +3,9 @@ Description: >-
   Least-privilege role for the opt-in live AgentCore tests of Calibrated Agent Evaluation
   (`just test-agentcore-live`): the read-only `doctor --agentcore` checks; invocations, session
   stops and endpoint reads on one runtime endpoint; span reads (logs:StartQuery,
-  logs:GetQueryResults, logs:FilterLogEvents) on the shared aws/spans group, which holds every
-  runtime's spans in the account and region, and on that endpoint's own log group, and CloudWatch
-  Omni queries in the stack's region; the built-in Code Interpreter;
+  logs:GetQueryResults, logs:FilterLogEvents) on the shared aws/spans group, on that endpoint's
+  own log group, where unified telemetry puts its spans, and on the batch-evaluation result
+  groups, and CloudWatch Omni queries in the stack's region; the built-in Code Interpreter;
   reads and runs of the built-in Correctness and GoalSuccessRate evaluators and the Price List
   lookup; creating, editing, versioning and deleting calibrated_agent_evaluation_live_* datasets;
   and, for the online judge, calibrated_agent_evaluation_live_* evaluators, online configs and
@@ -94,8 +94,8 @@ Resources:
       Description: >-
         Calibrated Agent Evaluation live AgentCore tests (read-only account checks; invoke, stop sessions on and read
         the named runtime endpoint; logs:StartQuery, logs:GetQueryResults and logs:FilterLogEvents
-        on the shared aws/spans group, which holds every runtime's spans in the account and region,
-        and on the named endpoint's own log group; Omni telemetry queries; read and run the built-in
+        on aws/spans, on the named endpoint's own log group (unified telemetry's spans) and on the
+        batch-evaluation result groups; Omni telemetry queries; read and run the built-in
         Correctness and GoalSuccessRate evaluators and look up their Price List rates; create
         datasets, and edit, version and delete calibrated_agent_evaluation_live_* ones; create, run, read and delete
         calibrated_agent_evaluation_live_* evaluators and online configs, read their result log groups, pass the one
@@ -147,10 +147,11 @@ Resources:
                 Resource:
                   - !Sub "arn:${AWS::Partition}:bedrock-agentcore:${AWS::Region}:${AWS::AccountId}:runtime/${AgentRuntimeId}"
                   - !Sub "arn:${AWS::Partition}:bedrock-agentcore:${AWS::Region}:${AWS::AccountId}:runtime/${AgentRuntimeId}/runtime-endpoint/${AgentRuntimeEndpointName}"
-              # The span reader's Logs Insights reads. Spans come from aws/spans, the group
-              # Transaction Search writes for every runtime in the account, so this grant reads
-              # every runtime's spans there; IAM cannot narrow it to one runtime. Content comes
-              # from the named endpoint's own log group. Each group is named as is and with ":*",
+              # The span reader's Logs Insights reads. A runtime on split telemetry writes its
+              # spans to aws/spans, the group Transaction Search writes for every split runtime and
+              # Gateway in the account, so this grant reads all of those; IAM cannot narrow it to
+              # one runtime. A runtime on unified telemetry writes its spans to the spans stream of
+              # its endpoint's own log group, and its content goes there on either layout. Each group is named as is and with ":*",
               # the form CloudWatch Logs checks some calls against, which covers only that group's
               # own streams. FilterLogEvents lets the reader tell a lagging Logs Insights index
               # from a group with no content, and the Service Authorization Reference lists it
@@ -298,6 +299,8 @@ Resources:
                     iam:PassedToService: bedrock-agentcore.amazonaws.com
               # AgentCore writes an online config's results to a log group named after its id; the
               # read-back reads those of calibrated_agent_evaluation_live_* configs only, as the span reader reads spans.
+              # Batch evaluations write their results under batch-evaluations/results/, to groups
+              # AgentCore names (default, or one per job), which `ingest --with-scores` reads too.
               - Sid: ReadTheLiveTestOnlineEvaluationResults
                 Effect: Allow
                 Action:
@@ -307,6 +310,8 @@ Resources:
                 Resource:
                   - !Sub "arn:${AWS::Partition}:logs:${AWS::Region}:${AWS::AccountId}:log-group:/aws/bedrock-agentcore/evaluations/results/calibrated_agent_evaluation_live_*"
                   - !Sub "arn:${AWS::Partition}:logs:${AWS::Region}:${AWS::AccountId}:log-group:/aws/bedrock-agentcore/evaluations/results/calibrated_agent_evaluation_live_*:*"
+                  - !Sub "arn:${AWS::Partition}:logs:${AWS::Region}:${AWS::AccountId}:log-group:/aws/bedrock-agentcore/evaluations/batch-evaluations/results/*"
+                  - !Sub "arn:${AWS::Partition}:logs:${AWS::Region}:${AWS::AccountId}:log-group:/aws/bedrock-agentcore/evaluations/batch-evaluations/results/*:*"
               # PutMetricData takes an optional dataset ARN that a metric publish names no value
               # for, so it is granted on "*" like GetMetricData; the namespace condition limits it
               # to the corrected pass-rate metrics Calibrated Agent Evaluation publishes. No alarm, dashboard or SNS call is
