@@ -451,6 +451,86 @@ def test_after_the_region_check_fails_the_agentcore_checks_say_agentcore_is_not_
         assert "network" not in result.next_step
 
 
+_GLOBAL_ARN = "arn:aws:sts::000000000000:assumed-role/calibrated-agent-evaluation-live/g"
+
+
+def _sts_refuses_in_the_region(account: Account, code: str, *, globally: bool) -> Account:
+    """STS in the target region refuses with ``code``; the global endpoint does too, or answers."""
+    from calibrated_agent_evaluation.agentcore.session import GLOBAL_STS_REGION
+
+    account.stubs["sts"] = Stubber(account.clients.client("sts"))
+    account.fail("sts", "get_caller_identity", code)
+    worldwide = Stubber(account.clients.client("sts", region=GLOBAL_STS_REGION))
+    if globally:
+        worldwide.add_client_error(
+            "get_caller_identity", service_error_code=code, http_status_code=403
+        )
+    else:
+        worldwide.add_response(
+            "get_caller_identity",
+            {"UserId": "AROA:g", "Account": "000000000000", "Arn": _GLOBAL_ARN},
+        )
+    account.stubs["sts-global"] = worldwide
+    return account
+
+
+def test_a_disabled_opt_in_region_fails_the_region_check_not_the_credentials() -> None:
+    # STS in an opt-in region the account has not enabled refuses credentials that work: seen
+    # live as "no AWS credentials", with no check run.
+    account = _sts_refuses_in_the_region(Account(), "InvalidClientTokenId", globally=False)
+
+    report = account.run(_target())
+
+    results = _by_name(report)
+    assert report.identity == _GLOBAL_ARN
+    assert results["region"].status == "fail"
+    assert f"{_REGION} is not enabled for this account" in results["region"].observed
+    assert results["region"].next_step is not None
+    assert "--region" in results["region"].next_step
+    # Every other check would be refused the same way, so none is run.
+    for name, result in results.items():
+        if name != "region":
+            assert result.status == "unknown", result
+            assert f"{_REGION} isn't enabled for this account" in result.observed
+    for stub in account.stubs.values():
+        stub.assert_no_pending_responses()
+
+
+def test_credentials_both_sts_endpoints_refuse_are_reported_as_the_credentials() -> None:
+    from calibrated_agent_evaluation.agentcore.errors import AwsCredentialsMissing
+
+    account = _sts_refuses_in_the_region(Account(), "ExpiredToken", globally=True)
+
+    with pytest.raises(AwsCredentialsMissing, match="expired or invalid"):
+        account.run(_target())
+
+
+def test_a_disabled_region_is_named_in_the_plain_output_not_missing_credentials(
+    monkeypatch: pytest.MonkeyPatch, capsys: Any
+) -> None:
+    account = _sts_refuses_in_the_region(Account(), "InvalidClientTokenId", globally=False)
+
+    code, out = _cli(account, monkeypatch, capsys)
+
+    assert code == 1
+    assert f"[fail] region: {_REGION} isn't enabled for this account" in out.err
+    assert "No AWS credentials" not in out.err
+
+
+def test_an_expired_token_is_not_called_missing_credentials_in_the_plain_message(
+    monkeypatch: pytest.MonkeyPatch, capsys: Any
+) -> None:
+    monkeypatch.delenv("CALIBRATED_AGENT_EVALUATION_EXPLAIN", raising=False)
+    account = _sts_refuses_in_the_region(Account(), "ExpiredToken", globally=True)
+
+    code, out = _cli(account, monkeypatch, capsys)
+
+    assert code == 1
+    assert "expired or invalid" in out.err
+    assert "No AWS credentials were found" not in out.err
+    assert "aws sso login" in out.err
+
+
 class _FakeEndpointClient:
     def __init__(self, error: Exception | None) -> None:
         self.error = error

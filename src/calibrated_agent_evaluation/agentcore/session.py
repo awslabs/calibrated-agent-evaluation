@@ -34,11 +34,15 @@ from calibrated_agent_evaluation.agentcore.guards import BilledCallBudget
 
 __all__ = [
     "DEFAULT_CLIENT_CONFIG",
+    "GLOBAL_STS_REGION",
     "AwsClients",
     "BeforeCallHandler",
     "caller_is_role",
     "require_role",
 ]
+
+GLOBAL_STS_REGION = "aws-global"
+"""The region botocore resolves to the global STS endpoint, ``sts.amazonaws.com``."""
 
 # Explicit, so a dead endpoint fails in seconds and a botocore default change can't lengthen it.
 DEFAULT_CLIENT_CONFIG = Config(
@@ -188,10 +192,16 @@ class AwsClients:
         self._clients[key] = built
         return built
 
-    def caller_identity(self) -> str:
-        """The caller's ARN, which also proves credentials resolve before any other call."""
+    def caller_identity(self, *, region: str | None = None) -> str:
+        """The caller's ARN, which also proves credentials resolve before any other call.
+
+        Args:
+            region: Ask STS in this region instead of this set's, such as
+                :data:`GLOBAL_STS_REGION` for the global endpoint, which answers whatever regions
+                the account has enabled.
+        """
         try:
-            identity = self.client("sts").get_caller_identity()  # pyright: ignore[reportAttributeAccessIssue]
+            identity = self.client("sts", region=region).get_caller_identity()  # pyright: ignore[reportAttributeAccessIssue]
         except NoCredentialsError as exc:
             raise no_credentials() from exc
         except (SSOError, TokenRetrievalError) as exc:

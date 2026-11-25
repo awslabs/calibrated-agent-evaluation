@@ -171,7 +171,10 @@ spans land: in the `spans` stream of that group (unified telemetry), or in `aws/
 group has no `spans` stream (split). The ingest reads both. An Omni read queries the account's
 default telemetry and names no domain, so when `ListDomains` lists no domain at all the Omni check
 is unknown ("no Omni domain listed; Omni reads may still work"), not failed; telling the two apart
-would take a billed query. Each check prints pass, fail or unknown
+would take a billed query. The doctor first confirms who you are with STS in the region; when STS
+there refuses the credentials and the global STS endpoint accepts them, the region is one the
+account has not enabled, such as an opt-in region, so the region check fails saying so and no
+other check runs. Each check prints pass, fail or unknown
 with the next step; `--explain` adds what it observed. Every call is
 read-only: the command makes no other call and changes no setting, including the ones it reports. It exits 0 only when every check passes. `--runtime` takes the runtime's name or
 its id. `--runtime` and `--omni-domain` are

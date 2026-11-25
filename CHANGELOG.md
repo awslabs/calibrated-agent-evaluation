@@ -254,6 +254,10 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - `calibrated-agent-evaluation doctor --agentcore` reports an empty CloudWatch Omni domain listing
   as unknown ("no Omni domain listed; Omni reads may still work"). It failed the check, though Omni
   reads name no domain and worked in an account that listed none.
+- `calibrated-agent-evaluation doctor --agentcore --region` with a region the account has not
+  enabled, such as an opt-in one, fails the region check saying the region isn't enabled: when STS
+  there refuses the credentials, the doctor asks the global STS endpoint, and only credentials both
+  refuse are reported as the credentials' fault. It said no AWS credentials were found.
 
 ## [0.1.0] - 2026-11-24
 

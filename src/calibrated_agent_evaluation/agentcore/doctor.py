@@ -582,10 +582,26 @@ _AGENTCORE_SERVICES = frozenset(
 def run_checks(checks: Sequence[Check], clients: AwsClients, target: DoctorTarget) -> DoctorReport:
     """Confirm the identity, then run every check, isolating each one's AWS failures.
 
-    Once the region check finds AgentCore isn't offered in the region, the checks that call an
-    AgentCore service are not run: each is unknown, saying AgentCore isn't offered there.
+    When STS in the target region refuses the credentials and the global STS endpoint accepts
+    them, the region is one the account has not enabled: the region check fails saying so, and no
+    other check runs, since every regional call would be refused the same way. Once the region
+    check finds AgentCore isn't offered in the region, the checks that call an AgentCore service
+    are not run: each is unknown, saying AgentCore isn't offered there.
+
+    Raises:
+        AwsCredentialsMissing: No credentials were found, or both STS endpoints refused them.
+        AgentCoreError: The identity could not be confirmed for another reason.
     """
-    identity = clients.caller_identity()
+    identity, not_enabled = _identity(clients, target)
+    if not_enabled is not None:
+        return DoctorReport(
+            target=target,
+            identity=identity,
+            results=tuple(
+                not_enabled if isinstance(c, RegionCheck) else _region_not_enabled(c, target)
+                for c in checks
+            ),
+        )
     results: list[CheckResult] = []
     offered = True
     for check in checks:
@@ -597,6 +613,56 @@ def run_checks(checks: Sequence[Check], clients: AwsClients, target: DoctorTarge
             offered = False
         results.append(result)
     return DoctorReport(target=target, identity=identity, results=tuple(results))
+
+
+def _identity(clients: AwsClients, target: DoctorTarget) -> tuple[str, CheckResult | None]:
+    """The caller's ARN, and the region check's failure when the region is not enabled.
+
+    STS in a region the account has not enabled refuses credentials that work everywhere else,
+    which reads as no credentials at all. So a refusal from STS there (an answer, not a missing
+    credential or a dead network) is asked again of the global endpoint; when that one accepts
+    the credentials, the region is what is wrong, and the global identity is the caller's.
+    """
+    from calibrated_agent_evaluation.agentcore.session import GLOBAL_STS_REGION
+
+    try:
+        return clients.caller_identity(), None
+    except AgentCoreError as exc:
+        refusal = exc.__cause__
+        if not isinstance(refusal, ClientError):
+            raise
+        regional = exc
+    try:
+        identity = clients.caller_identity(region=GLOBAL_STS_REGION)
+    except AgentCoreError:
+        # Refused everywhere: the credentials are what is wrong, as the regional answer said.
+        raise regional from refusal
+    code = refusal.response.get("Error", {}).get("Code") or "an error"
+    region = target.region
+    return identity, CheckResult(
+        name=RegionCheck.name,
+        status="fail",
+        observed=(
+            f"STS in {region} refused the credentials ({code}), and the global STS endpoint "
+            f"accepted them as {identity}: {region} is not enabled for this account"
+        ),
+        next_step=(
+            f"{region} isn't enabled for this account: enable it (an opt-in region, in the "
+            "account's AWS Regions settings), or pass --region a region the account has enabled"
+        ),
+    )
+
+
+def _region_not_enabled(check: Check, target: DoctorTarget) -> CheckResult:
+    return CheckResult(
+        name=check.name,
+        status="unknown",
+        observed=f"not checked: {target.region} isn't enabled for this account",
+        next_step=(
+            f"{target.region} isn't enabled for this account; enable it, or pass --region a "
+            "region the account has enabled"
+        ),
+    )
 
 
 def _not_offered(check: Check, target: DoctorTarget) -> CheckResult:
