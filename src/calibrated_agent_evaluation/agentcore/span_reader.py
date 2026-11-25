@@ -47,6 +47,7 @@ from calibrated_agent_evaluation.agentcore.adot import adot_to_otlp, agent_spans
 from calibrated_agent_evaluation.agentcore.errors import (
     AgentCoreContentMissing,
     AgentCoreError,
+    AgentCoreLogGroupMissing,
     AgentCoreMixedSession,
     AgentCoreSettlingLag,
 )
@@ -273,6 +274,29 @@ class AgentCoreSpanReader:
         while True:
             try:
                 spans, content, sessions = self._read_once(config, w3c)
+            except AgentCoreLogGroupMissing as gone:
+                # The endpoint's group is created as its runtime first writes to it, so a run on a
+                # new endpoint can find none at first; one still missing at the deadline names
+                # the qualifier, since the group is named from it.
+                if time.monotonic() >= deadline:
+                    raise AgentCoreLogGroupMissing(
+                        gone.group,
+                        reason=(
+                            f"run {w3c!r} was invoked on qualifier {query.qualifier!r} of runtime "
+                            f"{query.runtime_arn}, and that endpoint's log group {gone.group} did "
+                            f"not exist within {self._settle_deadline_seconds:g}s, so the run's "
+                            "spans could not be read from it"
+                        ),
+                        next_step=(
+                            "check that the qualifier names an endpoint the runtime has (`aws "
+                            "bedrock-agentcore-control list-agent-runtime-endpoints "
+                            "--agent-runtime-id <runtime id>` lists them), that the invocation "
+                            "reached it, and that --region is the runtime's region"
+                        ),
+                    ) from gone
+                previous = None
+                time.sleep(self._poll_interval_seconds)
+                continue
             except _IndexBehindStore as behind:
                 # Two equal index reads can both miss a batch the index has not served yet, so a
                 # read the store contradicts never counts toward the two in a row.

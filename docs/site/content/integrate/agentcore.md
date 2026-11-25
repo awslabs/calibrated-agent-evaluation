@@ -79,7 +79,8 @@ Python, pass the executor a span reader as `span_reader=`, such as `AgentCoreSpa
 The reader queries Logs Insights by default, in `aws/spans` and in the runtime's own log group for
 the endpoint invoked, `/aws/bedrock-agentcore/runtimes/<runtime id>-<qualifier>`, and merges the
 two: a unified runtime's spans are only in its own group, and a run that calls a Gateway has the
-Gateway's spans in `aws/spans`. With `--omni` on `generate` or `dataset run` (from
+Gateway's spans in `aws/spans`. When the endpoint's group still does not exist at the read's
+deadline, the read is refused naming the qualifier and the group, and what to check. With `--omni` on `generate` or `dataset run` (from
 Python, `use_omni=True`) it queries CloudWatch Omni instead, whose queries are billed: up to 62 for
 each run, which the plan names and the billed-call cap counts. A cassette replay reads no spans
 through either reader, so it refuses `--omni`.

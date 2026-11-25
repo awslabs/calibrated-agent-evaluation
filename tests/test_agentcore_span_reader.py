@@ -257,6 +257,47 @@ def test_a_tree_still_growing_is_not_returned_until_it_is_stable() -> None:
     assert len(result[0].tool_calls) == 3  # the complete tree, not the 7-span partial
 
 
+def test_a_qualifier_with_no_log_group_is_refused_naming_the_qualifier_and_the_group() -> None:
+    pytest.importorskip("boto3")
+    import boto3
+    from botocore.stub import Stubber
+
+    from calibrated_agent_evaluation.agentcore.errors import AgentCoreLogGroupMissing
+    from calibrated_agent_evaluation.agentcore.session import AwsClients
+
+    clients = AwsClients(
+        boto3.Session(
+            region_name="us-east-1", aws_access_key_id="testing", aws_secret_access_key="testing"
+        )
+    )
+    group = f"/aws/bedrock-agentcore/runtimes/{_RUNTIME_ID}-live"
+    stub = Stubber(clients.client("logs"))
+    # Each poll reads aws/spans, then the qualifier's own group, which does not exist.
+    for _ in range(2):
+        stub.add_response("start_query", {"queryId": "q"})
+        stub.add_response(
+            "get_query_results",
+            {"status": "Complete", "results": [], "statistics": {"recordsMatched": 0.0}},
+        )
+        stub.add_client_error(
+            "start_query",
+            service_error_code="ResourceNotFoundException",
+            service_message="The specified log group does not exist.",
+            http_status_code=400,
+        )
+    reader = _reader(clients, settle_deadline_seconds=1.0, poll_interval_seconds=1.0)
+
+    with stub, pytest.raises(AgentCoreLogGroupMissing) as refused:
+        reader.read_spans(_query(qualifier="live"))
+
+    message = str(refused.value)
+    assert "qualifier 'live'" in message
+    assert group in message
+    assert "list-agent-runtime-endpoints" in message
+    assert "ResourceNotFoundException" not in message
+    stub.assert_no_pending_responses()
+
+
 def test_a_tree_that_never_appears_is_refused_with_settling_lag() -> None:
     reader = _reader(settle_deadline_seconds=1.0, poll_interval_seconds=1.0)
     reader._read_once = lambda _config, _w3c: ([], [], set())  # type: ignore[method-assign]

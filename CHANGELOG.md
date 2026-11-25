@@ -259,6 +259,10 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   verdicts that overlap the calibration. A recorded group that does not exist is refused
   (`AgentCoreLogGroupMissing`) naming the group, with what to check and `online attach` as the way
   out, rather than with the raw `ResourceNotFoundException`.
+- The AgentCore run span reader (`generate --run --executor agentcore`) refuses a run whose
+  qualifier has no log group by the read's deadline with `AgentCoreLogGroupMissing`, naming the
+  qualifier, the group and how to list the runtime's endpoints; it failed with the raw
+  `ResourceNotFoundException` of the query.
 - A refusal of the CLI's own (`CliError`) no longer prints its class name under `--explain` or
   `CALIBRATED_AGENT_EVALUATION_EXPLAIN=1`: the message is printed as it is, followed by the type of
   the error it wraps, `(from AgentCoreError)`. It read `CliError: ...`.
