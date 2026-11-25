@@ -483,11 +483,37 @@ def _ab_subject(
     read = resolve_arms_read(
         load_records_of(root, "agentcore-arms"), claim.ab_test_arn, args.arms_read
     )
+    if read is not None:
+        _refuse_empty_read(read)
     development = root_development(args.development_root)
     before, after = arms["C"].bundle, arms["T1"].bundle
     if before is None or after is None:  # both checked above; keeps the types exact
         raise AgentCoreNotReplayable(f"A/B test {test_id!r} has an arm with no bundle version")
     return claim, before, after, read, development
+
+
+def _refuse_empty_read(read: list[ArmAssignment]) -> None:
+    """Refuse an arms read that assigned no trace to either arm, before anything is stored.
+
+    Raises:
+        AgentCoreArmsMissing: The read assigned none; the audit record's arms side would be empty.
+    """
+    from calibrated_agent_evaluation.agentcore.arms import arm_counts
+    from calibrated_agent_evaluation.agentcore.audit_report import assigned_any
+    from calibrated_agent_evaluation.agentcore.errors import AgentCoreArmsMissing
+
+    counts = arm_counts(read)
+    if assigned_any(counts):
+        return
+    first = read[0]
+    raise AgentCoreArmsMissing(
+        f"arms read {first.read_id} ({first.window_start} to {first.window_end}) assigned no "
+        f"trace to either arm: {counts.get('refused', 0)} refused, "
+        f"{counts.get('unassigned', 0)} unassigned, {counts.get('other-experiment', 0)} another "
+        f"experiment's, {counts.get('unread', 0)} unread. An audit record resting on it would "
+        "count no traffic in either arm; read the arms again with `calibrated-agent-evaluation "
+        "audit arms` and name the read that assigns traces with --arms-read"
+    )
 
 
 def _recommendation_subject(

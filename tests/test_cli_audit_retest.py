@@ -553,6 +553,44 @@ def test_the_pre_registration_order_is_recorded_not_enforced_for_ab_tests(
     ) == order
 
 
+def test_a_retest_on_an_arms_read_with_no_assigned_trace_is_refused(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    from calibrated_agent_evaluation.agentcore.arms import read_arms
+
+    root = _ab_root(tmp_path, monkeypatch)
+    # A required bundle value no trace carries: the read assigns none and refuses the rest.
+    empty = read_arms(
+        Double(deliver(MAIN)),
+        ab_test_arn=AB_TEST_ARN,
+        runtime="fixture-runtime",
+        window=Window(),
+        bundle_versions=VERSIONS,
+        applied_bundle_attribute="config.bundle_version",
+        applied_bundle_require=[("config.source", "no-such-source")],
+    )
+    append_records(root, "agentcore-arms", list(empty.assignments))
+    h1 = _H1(tmp_path)
+    capsys.readouterr()
+
+    args = [*h1.args(), "--arms-read", empty.read_id]
+    assert _retest(root, args, "--verdicts", "human") == EXIT_DOMAIN_ERROR
+
+    err = capsys.readouterr().err
+    assert "AgentCoreArmsMissing" in err
+    assert f"arms read {empty.read_id}" in err
+    assert f"assigned no trace to either arm: {empty.counts['refused']} refused" in err
+    assert "--arms-read" in err
+    assert _improves(root) == []
+    assert _audits(root) == []
+    assert not list((root / "records" / "agentcore-audit").glob("development/*.txt"))
+
+    # The read that assigns traces still re-tests.
+    [stored] = {a.read_id for a in load_records_of(root, "agentcore-arms")} - {empty.read_id}
+    args = [*h1.args(), "--arms-read", stored]
+    assert _retest(root, args, "--verdicts", "human") == EXIT_OK
+
+
 def test_a_target_variant_test_cannot_be_retested(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:

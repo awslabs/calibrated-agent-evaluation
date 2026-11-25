@@ -148,6 +148,10 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   the runtime sessions the arms read counted, and notes another stored A/B test whose claim names
   the same online evaluation configuration. An A/A test run on a Gateway and configuration an
   earlier test used was reported with the earlier test's figures, and nothing pointed it out.
+- `calibrated-agent-evaluation audit retest` refuses, before it stores anything, an arms read that
+  assigned no trace to either arm, naming the read and how many traces it refused. It re-tested on
+  such a read and stored an audit record whose arms side was empty, and the slice it decided could
+  not be re-tested with a corrected read.
 
 ## [0.1.0] - 2026-11-24
 
