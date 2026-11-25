@@ -435,7 +435,9 @@ def reading(attach, monkeypatch: pytest.MonkeyPatch, tmp_path: Path):
 
     ``state["traces"]`` is what the span reader returns; ``state["results"]`` the records the
     config's result group holds; ``state["control"]`` and ``state["cloudwatch"]`` the stubbed
-    replies of those services, in order.
+    replies of those services, in order. With ``state["span_reads"]`` a list of queues for the
+    logs stub, the real Logs Insights reader reads the traces through them instead, before the
+    result group is read.
     """
     from decimal import Decimal
 
@@ -444,6 +446,7 @@ def reading(attach, monkeypatch: pytest.MonkeyPatch, tmp_path: Path):
         OnlineEvaluationRecord,
     )
     from calibrated_agent_evaluation.agentcore.pricing import EvaluationRates
+    from calibrated_agent_evaluation.agentcore.readers import LogsInsightsReader
     from calibrated_agent_evaluation.agentcore.session import AwsClients
     from calibrated_agent_evaluation.cli.records import append_records
     from test_agentcore_online import _CONFIG_ID, _EVALUATOR_ARN, _EVALUATOR_ID, _WHEN
@@ -484,6 +487,8 @@ def reading(attach, monkeypatch: pytest.MonkeyPatch, tmp_path: Path):
         "cloudwatch": [],
         "opened": False,
         "handlers": [],
+        "span_reads": None,
+        "reader_configs": [],
     }
     session = boto3.Session(
         region_name="us-east-1", aws_access_key_id="testing", aws_secret_access_key="testing"
@@ -498,6 +503,9 @@ def reading(attach, monkeypatch: pytest.MonkeyPatch, tmp_path: Path):
             queue(control)
         control.activate()
         logs = Stubber(clients.client("logs"))
+        state["logs"] = logs
+        for queue in state["span_reads"] or ():
+            queue(logs)
         logs.add_response("start_query", {"queryId": "q-1"})
         logs.add_response(
             "get_query_results",
@@ -520,10 +528,14 @@ def reading(attach, monkeypatch: pytest.MonkeyPatch, tmp_path: Path):
         "calibrated_agent_evaluation.agentcore.session.AwsClients.from_profile",
         classmethod(from_profile),
     )
-    monkeypatch.setattr(
-        "calibrated_agent_evaluation.agentcore.readers.LogsInsightsReader",
-        lambda clients, config: _Reader(state["traces"]),
-    )
+
+    def reader(clients: Any, config: Any) -> Any:
+        state["reader_configs"].append(config)
+        if state["span_reads"] is None:
+            return _Reader(state["traces"])
+        return LogsInsightsReader(clients, config)
+
+    monkeypatch.setattr("calibrated_agent_evaluation.agentcore.readers.LogsInsightsReader", reader)
     return state
 
 
@@ -1485,3 +1497,210 @@ def test_publish_refuses_an_unknown_gold_source_before_any_aws_call(reading, cap
     assert "calibrate the judge again" in err
     assert not reading["opened"]
     assert seen == []
+
+
+# --- where the read reads the agent's spans, and a read that found none of them ------------------
+
+_RUNTIME_GROUP = (
+    "/aws/bedrock-agentcore/runtimes/calibrated_agent_evaluation_orderbot-AbCdEf1234-DEFAULT"
+)
+
+
+def test_attach_records_the_log_group_it_sent(attach, capsys) -> None:
+    from calibrated_agent_evaluation.cli.records import load_records_of
+    from test_agentcore_online import _create, _listed, _runtime, _status
+
+    attach["queue"] = [
+        _evaluator_read(),
+        _runtime,
+        lambda s: _listed(s, []),
+        _create,  # expects this group in the request's logGroupNames
+        lambda s: _status(s, "ACTIVE"),
+    ]
+
+    assert main(_attach_argv(attach, "--sampling", "100", "--yes")) == EXIT_OK, (
+        capsys.readouterr().err
+    )
+
+    (record,) = load_records_of(attach["root"], "agentcore-online")
+    assert record.log_group == _RUNTIME_GROUP
+
+
+def _record_the_group(state: dict[str, Any]) -> None:
+    """Store the config's record as attach writes it now, naming the runtime's own group."""
+    from calibrated_agent_evaluation.agentcore.online_record import dump_online_records
+    from calibrated_agent_evaluation.cli.records import records_dir
+
+    state["record"] = state["record"].model_copy(update={"log_group": _RUNTIME_GROUP})
+    dump_online_records([state["record"]], records_dir(state["root"], "agentcore-online"))
+
+
+def _span_reads(state: dict[str, Any], layout: str, *, discover: bool = False) -> None:
+    """Serve ``state["traces"]`` through the real Logs Insights reader, laid out as ``layout``."""
+    from test_agentcore_readback import _group_rows, _query, _stored_spans
+
+    spans: list[dict[str, Any]] = []
+    content: list[dict[str, Any]] = []
+    for raw in state["traces"]:
+        trace_spans, trace_content = _stored_spans(raw)
+        spans += trace_spans
+        content += trace_content
+    shared = _group_rows(spans, None) if layout == "split" else []
+    own = _group_rows(content, "otel-rt-logs")
+    if layout == "unified":
+        own = _group_rows(spans, "spans") + own
+
+    def queue(logs: Stubber) -> None:
+        if discover:
+            logs.add_response(
+                "describe_log_groups",
+                {"logGroups": [{"logGroupName": _RUNTIME_GROUP}]},
+                {
+                    "logGroupNamePrefix": (
+                        "/aws/bedrock-agentcore/runtimes/calibrated_agent_evaluation_orderbot-"
+                    )
+                },
+            )
+        _query(logs, "aws/spans", shared, "q-shared")
+        _query(logs, _RUNTIME_GROUP, own, "q-own")
+        if not spans and not content:
+            # An empty read is checked against the runtime's spans stream before it is trusted.
+            logs.add_response("filter_log_events", {"events": []})
+
+    state["span_reads"] = [queue]
+
+
+@pytest.mark.parametrize("layout", ["split", "unified"])
+def test_online_read_reads_spans_from_the_recorded_group(reading, capsys, layout: str) -> None:
+    from calibrated_agent_evaluation.cli.records import load_records_of
+
+    _record_the_group(reading)
+    _traffic(reading, 2)
+    _span_reads(reading, layout)
+    reading["control"] = [_evaluator_doc_queue()]
+
+    code = main(_online_argv(reading, "read", *_WINDOW))
+
+    out = capsys.readouterr()
+    assert code == EXIT_OK, out.err
+    assert "Stored 2 verdict(s)" in out.out
+    assert [c.log_group for c in reading["reader_configs"]] == [_RUNTIME_GROUP]
+    reading["logs"].assert_no_pending_responses()
+    (read,) = load_records_of(reading["root"], "agentcore-read")
+    assert len(read.verdicts) == 2
+
+
+def test_a_record_written_before_the_log_group_field_still_reads(reading, capsys) -> None:
+    # The fixture's record names no group, as attach wrote it before the field: the read finds
+    # the group by listing, a call the read's clients allow.
+    assert reading["record"].log_group is None
+    _traffic(reading, 1)
+    _span_reads(reading, "unified", discover=True)
+    reading["control"] = [_evaluator_doc_queue()]
+
+    code = main(_online_argv(reading, "read", *_WINDOW))
+
+    assert code == EXIT_OK, capsys.readouterr().err
+    reading["logs"].assert_no_pending_responses()
+
+
+def test_a_read_that_returned_no_trace_while_results_name_traces_exits_domain_error(
+    reading, capsys
+) -> None:
+    from calibrated_agent_evaluation.cli.records import load_records_of
+
+    _record_the_group(reading)
+    _traffic(reading, 2)
+    # The config scored both sessions, and the read finds neither of their traces.
+    traces, reading["traces"] = reading["traces"], []
+    _span_reads(reading, "unified")
+    reading["traces"] = traces
+    reading["control"] = [_evaluator_doc_queue()]
+
+    code = main(_online_argv(reading, "read", *_WINDOW))
+
+    out = capsys.readouterr()
+    assert code == EXIT_DOMAIN_ERROR
+    headline = out.err.splitlines()[0]
+    assert "the Logs Insights read" in headline
+    assert "returned no trace from log group(s) aws/spans, " + _RUNTIME_GROUP in headline
+    assert "2 result(s)" in headline
+    assert "--omni" in headline
+    assert "outside this window" not in out.err
+    assert "Next: publish" not in out.err + out.out
+    # The read is still recorded, naming no verdict, so publish can refuse it by name.
+    (read,) = load_records_of(reading["root"], "agentcore-read")
+    assert read.verdicts == ()
+    assert read.read_id in headline
+
+
+def test_a_read_that_missed_some_results_traces_exits_0_with_the_split_counts(
+    reading, capsys
+) -> None:
+    from dataclasses import replace
+
+    _traffic(reading, 3)
+    # One trace is never returned, one comes back cut off and is refused by the ingest.
+    reading["traces"] = [
+        reading["traces"][0],
+        replace(reading["traces"][1], incomplete="its root span was not read"),
+    ]
+    reading["control"] = [_evaluator_doc_queue()]
+
+    code = main(_online_argv(reading, "read", *_WINDOW))
+
+    out = capsys.readouterr().out
+    assert code == EXIT_OK
+    assert "Stored 1 verdict(s)" in out
+    assert "1 result(s) were for traces the read returned and the ingest did not store" in out
+    assert "1 result(s) were for traces the Logs Insights read never returned" in out
+    assert "read it again with --omni" in out
+    assert "outside this window." not in out
+    assert "Next: publish" in out
+
+
+def test_a_read_that_stored_no_verdict_does_not_suggest_publish(reading, capsys) -> None:
+    _traffic(reading, 1)
+    reading["results"] = []  # the session has no result yet
+
+    reading["control"] = [_evaluator_doc_queue()]
+    code = main(_online_argv(reading, "read", *_WINDOW))
+
+    out = capsys.readouterr().out
+    assert code == EXIT_OK
+    assert "Stored 0 verdict(s)" in out
+    assert "Next: publish" not in out
+    assert "nothing from this read" in out
+
+
+def test_a_confirmed_empty_window_with_no_results_still_exits_0(reading, capsys) -> None:
+    reading["control"] = [_evaluator_doc_queue()]
+
+    code = main(_online_argv(reading, "read", *_WINDOW))
+
+    out = capsys.readouterr().out
+    assert code == EXIT_OK
+    assert "Read 0 trace(s)" in out
+    assert "Next: publish" not in out
+
+
+def test_publish_over_reads_that_stored_no_verdict_is_refused_naming_the_empty_read(
+    reading, capsys
+) -> None:
+    from calibrated_agent_evaluation.cli.records import load_records_of
+
+    reading["control"] = [_evaluator_doc_queue()]
+    assert main(_online_argv(reading, "read", *_WINDOW)) == EXIT_OK
+    capsys.readouterr()
+    (read,) = load_records_of(reading["root"], "agentcore-read")
+    reading["opened"] = False
+
+    code = main(_online_argv(reading, "publish"))
+
+    err = capsys.readouterr().err
+    assert code == EXIT_DOMAIN_ERROR
+    assert f"read {read.read_id}, {_WINDOW[1]} to {_WINDOW[3]}" in err
+    assert "name no verdict" in err
+    assert "nothing was published" in err
+    assert "online read" in err
+    assert not reading["opened"]

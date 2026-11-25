@@ -234,6 +234,15 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   assigned no trace to either arm, naming the read and how many traces it refused. It re-tested on
   such a read and stored an audit record whose arms side was empty, and the slice it decided could
   not be re-tested with a corrected read.
+- `calibrated-agent-evaluation online read` counts a result whose trace it did not store as one
+  whose trace the ingest refused or one whose trace the read never returned, naming the read path,
+  the log groups read and `--omni`; it called both "outside this window". A read that returned no
+  trace while the config has results for the window exits 1, naming the read path, the groups and
+  `--omni`, and a read that read no verdict no longer suggests `online publish`. `online attach`
+  records the runtime's own log group on the online record, and `online read` reads the agent's
+  spans from it (a record written before finds it with `logs:DescribeLogGroups`). `online publish`
+  refuses, naming each read, when the reads recorded name no verdict; it gave the reason for
+  verdicts that overlap the calibration.
 
 ## [0.1.0] - 2026-11-24
 

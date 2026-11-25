@@ -563,16 +563,26 @@ the judge is built, before any billed call, since nothing says which of its labe
 Create the evaluator with a numerical scale instead.
 
 `read` reads the config's results from its own log group and stores each as the judge's verdict.
-It leaves out the sessions the judge's own calibration and bias runs sent, stores nothing for a
-result AgentCore could not score (it counts them by error type), and says how many sessions went
-idle long enough ago to have a result and have none. It always checks each judge for staleness
-against the calibration it was attached with.
+It reads the agent's traces for the window as `ingest --source agentcore` does, from `aws/spans`
+and from the runtime's own log group, which `attach` records with the config (a config attached
+before the group was recorded has it found by listing, with `logs:DescribeLogGroups`). It leaves
+out the sessions the judge's own calibration and bias runs sent, stores nothing for a result
+AgentCore could not score (it counts them by error type), and says how many sessions went idle
+long enough ago to have a result and have none. A result whose trace the read did not store is
+counted one of two ways: its trace came back and the ingest refused it, or the read never
+returned it, which is a trace outside the window or one the reader did not find in the groups it
+names; the second count suggests reading the window again with `--omni` (or without it, after an
+Omni read). A read that returned no trace at all while the config has results for the window
+looked in the wrong place, not at a window with no traffic: it exits 1, naming the read path, the
+groups it read and `--omni`. A read that stored or found no verdict doesn't suggest `publish`. It
+always checks each judge for staleness against the calibration it was attached with.
 
 `publish` corrects the online failure rate with the judge's measured errors and publishes three
 metrics to the `CalibratedAgentEvaluation/Judges` namespace: `CorrectedPassRate`,
 `CorrectedPassRateLower95` and `CorrectedPassRateUpper95`, with `JudgeId`, `EvaluatorFingerprint`
 and `GoldSource` dimensions. It uses only the verdicts a `read` recorded, so verdicts the same judge
-gave on demand (`calibrated-agent-evaluation judge`) are never mixed in. It needs at least 150
+gave on demand (`calibrated-agent-evaluation judge`) are never mixed in, and it refuses, naming
+each read, when the reads recorded name no verdict. It needs at least 150
 online verdicts and publishes nothing below that; the raw pass rate is never published, since
 AgentCore's own evaluation metrics carry it. `GoldSource` is where the calibration's gold came from
 (`synthetic-rule` for the quickstart, `human` for your own labels). `calibrated-agent-evaluation

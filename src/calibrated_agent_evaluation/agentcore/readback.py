@@ -85,14 +85,21 @@ class ReadBackReport:
             none).
         unreadable: Records that are not a result, or that named no trace, no attached
             evaluator, no verdict or a value off the evaluator's scale.
-        outside_window: Results for traces this read did not pull (outside the window, or refused
-            by the ingest).
+        refused_traces: Results for traces the trace read returned and the ingest did not store
+            (refused, or left out as incomplete).
+        never_read: Results for traces the trace read never returned: traces outside the window,
+            or ones the reader did not find where it looked.
         unscored_sessions: Sessions idle longer than the session timeout plus the wait, with no
             result.
         pending_sessions: Sessions with no result yet that are still inside that time.
         every_session_scored: Whether the config scores every session (100% sampling and no
             filters); when it does not, a session with no result may simply not have been
             sampled, so ``unscored_sessions`` is an upper bound on what went unscored.
+        traces_read: How many traces the trace read returned, the ones of the calibration and
+            bias sessions included.
+        reader: The read path the traces came through, ``Logs Insights`` or ``CloudWatch Omni``.
+        groups_read: The log groups the trace read read, in order; empty for a reader that
+            reports none.
     """
 
     config_id: str
@@ -106,10 +113,24 @@ class ReadBackReport:
     not_stored: dict[str, int] = field(default_factory=dict)
     errors: dict[str, int] = field(default_factory=dict)
     unreadable: int = 0
-    outside_window: int = 0
+    refused_traces: int = 0
+    never_read: int = 0
     unscored_sessions: tuple[str, ...] = ()
     pending_sessions: tuple[str, ...] = ()
     every_session_scored: bool = True
+    traces_read: int = 0
+    reader: str = "Logs Insights"
+    groups_read: tuple[str, ...] = ()
+
+    @property
+    def read_nothing(self) -> bool:
+        """Whether the trace read returned no trace while results name traces it never read.
+
+        The config scored sessions, so the agent ran; a read that found none of them looked in
+        the wrong place (another read path, or a log group the agent does not write to), not at
+        a window with no traffic.
+        """
+        return self.traces_read == 0 and self.never_read > 0
 
 
 def results_group(config_id: str) -> str:
@@ -118,7 +139,7 @@ def results_group(config_id: str) -> str:
 
 
 class _SessionRecorder:
-    """A reader that notes each trace's sessions and last span end.
+    """A reader that notes each trace's sessions and last span end, and every trace it returned.
 
     It holds back the traces of sessions Calibrated Agent Evaluation sent itself, which are not the
     agent's traffic.
@@ -130,13 +151,23 @@ class _SessionRecorder:
         self.sessions: dict[str, set[str]] = {}
         self.ended: dict[str, datetime | None] = {}
         self.held_back = 0
+        # Every trace the wrapped reader returned, held back or not, so a result whose trace the
+        # ingest refused is told apart from one whose trace was never read.
+        self.read_ids: set[str] = set()
+
+    @property
+    def groups_read(self) -> tuple[str, ...]:
+        """The log groups the wrapped reader's last read read, in order."""
+        return tuple(getattr(self._reader, "groups_read", ()))
 
     def read_traces(self) -> Iterator[RawTrace]:
         # A window read soon after it ends is read more than once; what is noted is the last read.
         self.sessions = {}
         self.ended = {}
         self.held_back = 0
+        self.read_ids = set()
         for raw in self._reader.read_traces():
+            self.read_ids.add(raw.trace_id)
             sessions = {s for s in raw.session_ids if s.strip()}
             if sessions & self._excluded:
                 self.held_back += 1
@@ -167,11 +198,13 @@ def read_back(
 
     The agent's traces are pulled for the window (Logs Insights, or CloudWatch Omni with ``omni``)
     and stamped ``production-representative`` when the config has no filters, since its sessions
-    are then a random sample of the agent's traffic. The results come from the config's own
-    result group only. Each result for an attached, certified evaluator, on a trace this read
-    pulled, is stored as an advisory verdict read with its judge's scale and direction and
-    stamped with ``<judge_id>@<fingerprint>`` and the judge file's failure mode; a verdict already
-    stored is not stored twice.
+    are then a random sample of the agent's traffic. Logs Insights reads the runtime's own log
+    group that ``record`` names, as attach recorded it, beside ``aws/spans``. The results come from
+    the config's own result group only. Each result for an attached, certified evaluator, on a
+    trace this read pulled, is stored as an advisory verdict read with its judge's scale and
+    direction and stamped with ``<judge_id>@<fingerprint>`` and the judge file's failure mode; a
+    verdict already stored is not stored twice. A result on a trace this read did not pull is
+    counted as the ingest's refusal when the reader returned the trace, else as never read.
 
     Args:
         record: The online config, as ``calibrated-agent-evaluation online attach`` recorded it.
@@ -211,10 +244,13 @@ def read_back(
             f"no judge was given for evaluator(s) {', '.join(missing)}, which online config "
             f"{record.config_id} attached; name each attached judge's file"
         )
+    # The runtime's own group, as attach recorded it; a record written before attach recorded it
+    # names none, and the reader finds the group from the service name.
     config = AgentCoreSourceConfig(
         runtime=record.runtime_service_name,
         window=TimeWindow(start=since, end=until),
         omni=omni,
+        log_group=record.log_group,
     )
     if reader is None:
         reader = OmniReader(clients, config) if omni else LogsInsightsReader(clients, config)
@@ -255,7 +291,7 @@ def read_back(
     by_arn = {e.evaluator_arn: judges[e.evaluator_id] for e in record.evaluators}
     stored: list[Label] = []
     verdicts: list[ReadVerdict] = []
-    already = skipped = unreadable = outside = 0
+    already = skipped = unreadable = refused = never_read = 0
     not_stored: Counter[str] = Counter()
     errors: Counter[str] = Counter()
     scored_sessions: set[str] = set()
@@ -297,7 +333,12 @@ def read_back(
             unreadable += 1
             continue
         if label.trace_id not in pulled:
-            outside += 1
+            # Returned by the reader and not stored is the ingest's refusal; never returned is a
+            # trace outside the window, or one the reader did not find where it looked.
+            if label.trace_id in recorder.read_ids:
+                refused += 1
+            else:
+                never_read += 1
             continue
         if not _store(label, backend, known, stored):
             already += 1
@@ -324,10 +365,14 @@ def read_back(
         not_stored=dict(not_stored),
         errors=dict(errors),
         unreadable=unreadable,
-        outside_window=outside,
+        refused_traces=refused,
+        never_read=never_read,
         unscored_sessions=unscored,
         pending_sessions=pending,
         every_session_scored=record.sampling_percentage >= 100.0 and not record.filtered,
+        traces_read=len(recorder.read_ids),
+        reader="CloudWatch Omni" if omni else "Logs Insights",
+        groups_read=recorder.groups_read,
     )
 
 

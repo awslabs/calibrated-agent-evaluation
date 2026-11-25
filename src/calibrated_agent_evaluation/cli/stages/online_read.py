@@ -39,13 +39,15 @@ if TYPE_CHECKING:
     from calibrated_agent_evaluation.schema.types import Label
 
 _CONTROL = "bedrock-agentcore-control"
-# The calls each action makes; its clients refuse any other.
+# The calls each action makes; its clients refuse any other. DescribeLogGroups finds the
+# runtime's own log group for a record written before attach recorded it.
 _READ_OPERATIONS = frozenset(
     {
         (_CONTROL, "GetEvaluator"),
         ("logs", "StartQuery"),
         ("logs", "GetQueryResults"),
         ("logs", "FilterLogEvents"),
+        ("logs", "DescribeLogGroups"),
     }
 )
 # CloudWatch Omni's own service, which boto3 names ``cloudwatchomni`` (not ``logs``).
@@ -147,10 +149,23 @@ def online_read(args: argparse.Namespace) -> StageOutcome:
     stale_plain, stale_detail = _staleness(record, judges, calibs, drift_report)
     summary += stale_plain
     detail += stale_detail
-    summary.append(
-        "Next: publish the corrected pass rate with `calibrated-agent-evaluation online publish "
-        "--judge " + " --judge ".join(str(f.path) for f in files.values()) + "`."
-    )
+    if report.read_nothing:
+        # The config scored sessions the read found none of: it looked in the wrong place, so
+        # this is not a window with no traffic, and the read is not reported as having worked.
+        summary.insert(0, _read_nothing(record, report, since, until, read.read_id))
+        return StageOutcome(
+            stage="online",
+            exit_code=EXIT_DOMAIN_ERROR,
+            summary="\n".join(summary),
+            detail="\n".join(detail),
+        )
+    if report.verdicts:
+        summary.append(
+            "Next: publish the corrected pass rate with `calibrated-agent-evaluation online "
+            "publish --judge " + " --judge ".join(str(f.path) for f in files.values()) + "`."
+        )
+    else:
+        summary.append("No verdict was read, so `online publish` has nothing from this read.")
     return StageOutcome(
         stage="online", exit_code=EXIT_OK, summary="\n".join(summary), detail="\n".join(detail)
     )
@@ -181,6 +196,14 @@ def online_publish(args: argparse.Namespace) -> StageOutcome:
             f"no read record of online config {record.config_id} for the {backend_name} store; "
             "run `calibrated-agent-evaluation online read` first, so there are online verdicts to "
             "correct"
+        )
+    if not any(r.verdicts for r in reads):
+        raise CliError(
+            f"the read record(s) of online config {record.config_id} for the {backend_name} store "
+            f"name no verdict ({_named_reads(reads)}), so there is no online verdict to correct "
+            "and nothing was published. Read a window the config scored sessions in with "
+            "`calibrated-agent-evaluation online read` (with --omni if the Logs Insights read "
+            "returned none of the agent's traces), then publish"
         )
     calibs = _calibrations(root)
     summary: list[str] = []
@@ -226,6 +249,13 @@ def online_publish(args: argparse.Namespace) -> StageOutcome:
             )
         )
         for attached in record.evaluators:
+            if not labels[attached.evaluator_id]:
+                summary.append(
+                    f"Published nothing for evaluator {attached.evaluator_id}: no read record "
+                    f"names a verdict of it ({_named_reads(reads)})."
+                )
+                refused = True
+                continue
             try:
                 judge = build_agentcore_judge(files[attached.evaluator_id], clients=clients)
             except AgentCoreError as exc:
@@ -514,10 +544,18 @@ def _read_summary(
         )
     else:
         lines.append("No error results.")
-    if report.unreadable or report.outside_window:
+    if report.unreadable:
+        lines.append(f"{report.unreadable} record(s) could not be read as a verdict.")
+    if report.refused_traces:
         lines.append(
-            f"{report.unreadable} record(s) could not be read as a verdict, and "
-            f"{report.outside_window} result(s) were for traces outside this window."
+            f"{report.refused_traces} result(s) were for traces the read returned and the ingest "
+            "did not store, so their verdicts were not stored."
+        )
+    if report.never_read and not report.read_nothing:
+        lines.append(
+            f"{report.never_read} result(s) were for traces the {report.reader} read never "
+            f"returned: traces outside this window, or ones it did not find{_where(report)}. If "
+            f"those sessions ran in this window, {_other_path(report)}."
         )
     if report.unscored_sessions:
         note = (
@@ -532,6 +570,34 @@ def _read_summary(
     if report.pending_sessions:
         lines.append(f"{len(report.pending_sessions)} session(s) may still be scored.")
     return lines
+
+
+def _where(report: ReadBackReport) -> str:
+    """`` in <the groups read>``, or nothing for a read that names none."""
+    return f" in {', '.join(report.groups_read)}" if report.groups_read else ""
+
+
+def _other_path(report: ReadBackReport) -> str:
+    """What to read the window through instead of the read path ``report`` used."""
+    if report.reader == "CloudWatch Omni":
+        return "read it again without --omni, through Logs Insights"
+    return "read it again with --omni, through CloudWatch Omni"
+
+
+def _read_nothing(
+    record: OnlineEvaluationRecord, report: ReadBackReport, since: str, until: str, read_id: str
+) -> str:
+    """The refusal of a read that returned no trace while results name traces it never read."""
+    groups = f" from log group(s) {', '.join(report.groups_read)}" if report.groups_read else ""
+    other = _other_path(report)
+    return (
+        f"the {report.reader} read of {record.runtime_service_name} from {since} to {until} "
+        f"returned no trace{groups}, yet online config {record.config_id} has "
+        f"{report.never_read} result(s) over the window, for traces this read never returned: "
+        f"the agent ran, and the read did not find its traces. No verdict was stored, and read "
+        f"record {read_id} names none. {other[:1].upper()}{other[1:]}, or check that "
+        f"{record.runtime_service_name} writes its spans to the groups named."
+    )
 
 
 def _drift(
@@ -669,6 +735,13 @@ def _named_verdicts(
             )
         labels.append(found[0])
     return labels
+
+
+def _named_reads(reads: Sequence[OnlineReadRecord]) -> str:
+    """Each read record by id and window, the three newest when there are more."""
+    shown = [f"read {r.read_id}, {r.since} to {r.until}" for r in reads[-3:]]
+    more = f", and {len(reads) - 3} earlier" if len(reads) > 3 else ""
+    return "; ".join(shown) + more
 
 
 def _sessions(labels: Sequence[Label], backend: TraceStoreBackend) -> list[str]:
