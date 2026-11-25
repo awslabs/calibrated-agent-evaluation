@@ -1078,9 +1078,10 @@ def test_context_exit_wedged_flush_neither_hangs_nor_raises() -> None:
 
 
 def test_multiple_backends_same_key_reused_do_not_wedge() -> None:
-    # The end-to-end regression: opening a FRESH backend per operation (as the demo does per stage)
-    # must not wedge later operations. With flush-only __exit__ (no shutdown), a shared stub client
-    # stays usable across many enter/exit cycles — each flush returns, none block.
+    # The end-to-end regression: opening a FRESH backend per operation (as a pipeline of CLI
+    # commands does, one per command) must not wedge later operations. With flush-only __exit__
+    # (no shutdown), a shared stub client stays usable across many enter/exit cycles — each flush
+    # returns, none block.
     client = StubLangfuseClient()  # one shared client, like the SDK's public_key singleton
     for i in range(6):
         with LangfuseBackend(cast("LangfuseLike", client)) as backend:
