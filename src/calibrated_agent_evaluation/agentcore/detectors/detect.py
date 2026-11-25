@@ -38,7 +38,11 @@ from strands_evals.detectors.constants import CONFIDENCE_MAP
 
 from calibrated_agent_evaluation._provenance import capture_provenance
 from calibrated_agent_evaluation.agentcore.detectors._payload import PayloadPickError, pick_one_json
-from calibrated_agent_evaluation.agentcore.detectors.models import call_error, prepare_model
+from calibrated_agent_evaluation.agentcore.detectors.models import (
+    OUTPUT_LIMIT_STOP_REASON,
+    call_error,
+    prepare_model,
+)
 from calibrated_agent_evaluation.agentcore.detectors.session import (
     ConvertedSession,
     canonical_json,
@@ -61,6 +65,7 @@ from calibrated_agent_evaluation.agentcore.errors import (
     DetectorCallError,
     DetectorConfigError,
     DetectorError,
+    DetectorOutputCutOff,
     DetectorOutputError,
     DetectorSessionTooLarge,
 )
@@ -181,6 +186,8 @@ class FailureDetector:
                 original error is chained.
             DetectorConfigError: The model's config now names another model id than the one the
                 detector was built for, or cannot be read; nothing was sent.
+            DetectorOutputCutOff: The model stopped its answer at its output limit, so the answer
+                is incomplete; it is refused whatever it holds.
             DetectorOutputError: The library returned without its model call, or the model's
                 answer cannot be read faithfully: not one JSON object with an ``errors`` key, a
                 malformed entry, an unknown category or location, or a reading the library's own
@@ -232,6 +239,15 @@ class FailureDetector:
                 f"the detector library returned for trace {trace_id!r} without making its model "
                 "call, so its empty result says nothing about the trace; it does this when it "
                 "decides a trace must be split. Detect a smaller trace"
+            )
+        if model.cut_off:
+            # Refused whatever it holds: a whole object in it is no sign the model had finished.
+            raise DetectorOutputCutOff(
+                f"the detector's answer for trace {trace_id!r} was cut off at the model's output "
+                f"limit (stop reason {OUTPUT_LIMIT_STOP_REASON!r}), so it is incomplete and no "
+                "detection is returned. Asked again under the same limit, the model would stop "
+                "at the same point. Raise the limit, for example with "
+                "detector_bedrock_model(model_id, max_tokens=...), then detect the trace again"
             )
         findings = _strict_findings(model.text, trace_id)
         _check_known(findings, vocabulary, converted, trace_id)

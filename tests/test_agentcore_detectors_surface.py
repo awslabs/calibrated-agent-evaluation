@@ -192,14 +192,15 @@ _BY_KEYWORD = (inspect.Parameter.POSITIONAL_OR_KEYWORD, inspect.Parameter.KEYWOR
 
 # The calls the adapter makes: ``detect_failures(session, confidence_threshold=..., model=...)``
 # in detect.py, and ``BedrockModel(boto_client_config=..., region_name=..., model_id=...,
-# temperature=...)`` in models.py, where model_id and temperature belong in ``**model_config``.
+# temperature=..., max_tokens=...)`` in models.py, where model_id, temperature and max_tokens
+# belong in ``**model_config``.
 _DETECT_FAILURES_CALL: dict[str, tuple[str, ...]] = {
     "positional": ("session",),
     "named": ("confidence_threshold", "model"),
 }
 _BEDROCK_MODEL_CALL: dict[str, tuple[str, ...]] = {
     "named": ("boto_client_config", "region_name"),
-    "through_kwargs": ("model_id", "temperature"),
+    "through_kwargs": ("model_id", "temperature", "max_tokens"),
 }
 
 
@@ -302,6 +303,9 @@ def test_the_installed_detector_matches_the_verified_surface() -> None:
     # Only the parameters the adapter passes are checked: a release may add optional ones.
     assert call_problems(detect_failures, **_DETECT_FAILURES_CALL) == []
     assert call_problems(BedrockModel, **_BEDROCK_MODEL_CALL) == []
+    # What goes through **model_config is read only under a name the model's config declares.
+    declared = set(BedrockModel.BedrockConfig.__annotations__)
+    assert set(_BEDROCK_MODEL_CALL["through_kwargs"]) <= declared
     # The adapter relies on this one's default size limit, so the whole signature is pinned.
     assert _parameters(would_exceed_context) == [
         ("prompt_text", positional, empty),
@@ -399,6 +403,7 @@ def test_the_surface_check_ignores_an_added_bedrockmodel_keyword_and_reports_a_d
         "BedrockModel takes neither 'model_id' nor **kwargs, and the adapter passes 'model_id'",
         "BedrockModel takes neither 'temperature' nor **kwargs, and the adapter passes "
         "'temperature'",
+        "BedrockModel takes neither 'max_tokens' nor **kwargs, and the adapter passes 'max_tokens'",
     ]
 
 

@@ -25,6 +25,7 @@ import pytest
 pytest.importorskip("strands_evals")
 
 from botocore.exceptions import EndpointConnectionError, ReadTimeoutError
+from strands.types.event_loop import StopReason
 from strands.types.exceptions import ContextWindowOverflowException
 from strands_evals.detectors import failure_detector
 from strands_evals.detectors.chunking import would_exceed_context
@@ -45,6 +46,7 @@ from calibrated_agent_evaluation.agentcore.errors import (
     DetectorCallError,
     DetectorCallLimitExceeded,
     DetectorConfigError,
+    DetectorOutputCutOff,
     DetectorOutputError,
     DetectorSessionTooLarge,
     SessionConversionError,
@@ -89,9 +91,12 @@ def _answer(*entries: dict[str, Any]) -> str:
 
 
 def _detector(
-    *responses: str | BaseException, config: dict[str, Any] | None = None, **options: Any
+    *responses: str | BaseException,
+    config: dict[str, Any] | None = None,
+    stop_reason: StopReason = "end_turn",
+    **options: Any,
 ) -> tuple[FailureDetector, ScriptedModel]:
-    scripted = ScriptedModel(responses, config=config)
+    scripted = ScriptedModel(responses, config=config, stop_reason=stop_reason)
     options.setdefault("max_live_calls", 1)
     options.setdefault("now", NOW)
     return FailureDetector(scripted, **options), scripted
@@ -481,6 +486,45 @@ def test_unreadable_or_malformed_responses_are_refused(
         _detect(corpus_ord, response)
     assert problem in str(refused.value)
     assert "Detect the trace again" in str(refused.value)
+
+
+@pytest.mark.parametrize(
+    "response",
+    [
+        '{"errors": [{"location": "ORD-1001/orderbot", "category": ["' + PREMATURE,
+        _answer(_entry("ORD-1001/orderbot", _finding(PREMATURE, "low", "refunded"))),
+    ],
+    ids=["cut off inside the object", "cut off after a whole object"],
+)
+def test_a_reply_cut_off_at_max_tokens_is_reported_as_cut_off(
+    corpus_ord: Trace, response: str
+) -> None:
+    # A whole object in the answer is no sign the model had finished: it may have gone on.
+    detector, scripted = _detector(response, stop_reason="max_tokens")
+
+    with pytest.raises(DetectorOutputCutOff, match="ORD-1001") as refused:
+        detector.detect(corpus_ord)
+
+    message = str(refused.value)
+    assert isinstance(refused.value, DetectorOutputError)
+    assert "cut off at the model's output limit (stop reason 'max_tokens')" in message
+    assert "detector_bedrock_model(model_id, max_tokens=...)" in message
+    assert len(scripted.calls) == 1
+
+
+def test_a_reply_cut_off_at_max_tokens_does_not_advise_detecting_again_as_it_was(
+    corpus_ord: Trace,
+) -> None:
+    # Asked again under the same limit, the model is cut off the same way.
+    detector, _ = _detector('{"errors": [', stop_reason="max_tokens")
+
+    with pytest.raises(DetectorOutputCutOff) as refused:
+        detector.detect(corpus_ord)
+
+    message = str(refused.value)
+    assert "cannot be read as one JSON object" not in message
+    assert "a model can answer in another shape" not in message
+    assert "Raise the limit" in message
 
 
 def test_a_quoted_response_fragment_is_cut_to_200_characters(corpus_ord: Trace) -> None:

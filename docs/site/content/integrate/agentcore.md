@@ -195,6 +195,10 @@ What to expect when a trace or an answer does not fit:
   `DetectorOutputError`. A `Detection` with no failures means the model listed none, or that each
   one it listed fell below your `confidence_threshold` (counted in `below_threshold`). An unreadable
   answer raises `DetectorOutputError` instead.
+- An answer the model stopped at its output limit raises `DetectorOutputCutOff`, a
+  `DetectorOutputError`, from the detector or the namer, whatever the answer holds. Asking again
+  under the same limit stops at the same point, so raise it, for example with
+  `detector_bedrock_model(model_id, max_tokens=8192)`.
 - Traces where any span lacks a time (hand-written fixtures, Inspect logs, datasets) are sent with
   placeholder times on every span, which keep only the span order, and the `Detection` says so. A
   timeout found on such a trace rests on the messages alone.

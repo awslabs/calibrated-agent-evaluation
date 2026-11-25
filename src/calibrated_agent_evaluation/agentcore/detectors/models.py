@@ -67,6 +67,7 @@ from calibrated_agent_evaluation.execute.strands_cassette_model import CassetteM
 
 __all__ = [
     "CONTEXT_SUBSTRINGS",
+    "OUTPUT_LIMIT_STOP_REASON",
     "PreparedModel",
     "call_error",
     "detector_bedrock_model",
@@ -86,6 +87,10 @@ CONTEXT_SUBSTRINGS: tuple[str, ...] = (
     "input_limit",
     "input too large",
 )
+
+#: The stop reason a Bedrock ``ConverseStream`` reply carries when the model stopped it at its
+#: output limit, before it was complete.
+OUTPUT_LIMIT_STOP_REASON = "max_tokens"
 
 # A local copy: the vendor-free types module, which names the levels too, may not import this one.
 _CONFIDENCE_LEVELS = ("low", "medium", "high")
@@ -171,9 +176,10 @@ class _CapturingModel(Model):
     After ``arm(expected_prompt)``, the next ``stream`` call goes through only if it is the first
     call since then and its messages are exactly one user message whose one content block is the
     text ``expected_prompt``. Any other call raises ``_CallRefused`` before it reaches the model.
-    ``text`` holds the call's joined text deltas and ``completed`` says whether its stream ended
-    without an error. A :class:`~calibrated_agent_evaluation.agentcore.DetectorError` from below
-    passes through; any other exception is carried as ``_CallFailed("stack")``.
+    ``text`` holds the call's joined text deltas, ``stop_reason`` the reason its ``messageStop``
+    event gave (``None`` without one), and ``completed`` says whether its stream ended without an
+    error. A :class:`~calibrated_agent_evaluation.agentcore.DetectorError` from below passes
+    through; any other exception is carried as ``_CallFailed("stack")``.
     """
 
     def __init__(self, inner: Model) -> None:
@@ -181,6 +187,7 @@ class _CapturingModel(Model):
         self._expected: str | None = None
         self._calls_since_arm = 0
         self.text = ""
+        self.stop_reason: str | None = None
         self.completed = False
 
     def arm(self, expected_prompt: str) -> None:
@@ -188,7 +195,13 @@ class _CapturingModel(Model):
         self._expected = expected_prompt
         self._calls_since_arm = 0
         self.text = ""
+        self.stop_reason = None
         self.completed = False
+
+    @property
+    def cut_off(self) -> bool:
+        """Whether the model stopped the call's answer at its output limit."""
+        return self.stop_reason == OUTPUT_LIMIT_STOP_REASON
 
     def get_config(self) -> Any:
         """The configuration of the stack below, which carries the resolved model id."""
@@ -235,6 +248,9 @@ class _CapturingModel(Model):
                     raise _CallFailed("stack", cause=exc) from exc
                 if text is not None:
                     chunks.append(text)
+                reason = _stop_reason(event)
+                if reason is not None:
+                    self.stop_reason = reason
                 yield event
         finally:
             # Recorded whether or not the stream finished; ``completed`` tells the two apart.
@@ -276,6 +292,7 @@ def detector_bedrock_model(
     region: str | None = None,
     timeout_seconds: float = _DEFAULT_TIMEOUT_SECONDS,
     temperature: float | None = None,
+    max_tokens: int | None = None,
 ) -> Model:
     """A Bedrock model for the detector or the namer, built only when a live call needs it.
 
@@ -290,14 +307,18 @@ def detector_bedrock_model(
         region: The AWS region of the Bedrock runtime; ``None`` uses the configured default.
         timeout_seconds: The connect and read timeout of the Bedrock client, in seconds.
         temperature: The sampling temperature; ``None`` leaves it out of the request.
+        max_tokens: The most tokens the model may write in one answer; ``None`` leaves it out of
+            the request, so the model's own limit applies. Raise it when an answer is refused as
+            cut off at the output limit.
 
     Returns:
         A strands ``Model`` whose configuration is ``{"model_id": model_id}``, plus
-        ``temperature`` when one is given.
+        ``temperature`` and ``max_tokens`` when they are given.
 
     Raises:
         DetectorConfigError: ``region`` is neither ``None`` nor a non-empty, lower-case string
-            with no whitespace; or ``timeout_seconds`` is not a positive, finite number.
+            with no whitespace; ``timeout_seconds`` is not a positive, finite number; or
+            ``max_tokens`` is neither ``None`` nor a whole number, 1 or more.
     """
     # Checked here, not left to the first call: an empty region would silently fall back to the
     # default one, and an upper-case or non-string one fails only once a billed call is attempted.
@@ -320,9 +341,19 @@ def detector_bedrock_model(
             f"timeout_seconds={timeout_seconds!r} is not a usable timeout: pass a positive number "
             f"of seconds (the default is {_DEFAULT_TIMEOUT_SECONDS:g})"
         )
+    if max_tokens is not None and (
+        isinstance(max_tokens, bool) or not isinstance(max_tokens, int) or max_tokens < 1
+    ):
+        raise DetectorConfigError(
+            f"max_tokens={max_tokens!r} is not an output limit: pass a whole number of tokens, 1 "
+            "or more, or leave max_tokens out to use the model's own limit"
+        )
     # A null temperature is left out rather than sent: the models that refuse an explicit
-    # temperature refuse a null one too.
+    # temperature refuse a null one too. A limit left out is left to the model, and a recording
+    # made without one keeps replaying.
     decoding: dict[str, Any] = {} if temperature is None else {"temperature": temperature}
+    if max_tokens is not None:
+        decoding["max_tokens"] = max_tokens
 
     def build() -> Model:
         # Bounded connect and read, so an unreachable Bedrock endpoint raises within the window
@@ -626,6 +657,15 @@ def _is_one_user_prompt(messages: object, expected: str) -> bool:
         return False
     block = content[0]
     return isinstance(block, Mapping) and set(block) == {"text"} and block["text"] == expected
+
+
+def _stop_reason(event: object) -> str | None:
+    """The stop reason of a ``messageStop`` event, as Bedrock's ``ConverseStream`` sends it."""
+    if not isinstance(event, Mapping) or "messageStop" not in event:
+        return None
+    stop = event["messageStop"]
+    reason = stop.get("stopReason") if isinstance(stop, Mapping) else None
+    return reason if isinstance(reason, str) else None
 
 
 def _text_delta(event: object) -> str | None:

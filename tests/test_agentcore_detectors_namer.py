@@ -39,6 +39,8 @@ from calibrated_agent_evaluation.agentcore.errors import (
     DetectorCallError,
     DetectorCallLimitExceeded,
     DetectorConfigError,
+    DetectorOutputCutOff,
+    DetectorOutputError,
     DraftNamingError,
 )
 from calibrated_agent_evaluation.cluster import (
@@ -239,6 +241,35 @@ def test_a_bad_namer_response_is_refused_and_no_draft_is_built(
 
     cause = refused.value.__cause__
     assert (None if cause is None else type(cause)) is cause_type
+    assert namer.results == []
+
+
+@pytest.mark.parametrize(
+    "response",
+    [
+        pytest.param(
+            lambda names: f'["{names[0]}", "{names[1]}", "{names[2][:9]}',
+            id="cut-off-inside-the-array",
+        ),
+        pytest.param(lambda names: _answer(*names[:3]), id="cut-off-after-a-whole-array"),
+    ],
+)
+def test_a_namer_reply_cut_off_at_max_tokens_is_reported_as_cut_off(
+    vocabulary: FailureVocabulary, response: Callable[[tuple[str, ...]], str]
+) -> None:
+    scripted = ScriptedModel([response(vocabulary.names())], stop_reason="max_tokens")
+    namer = _namer(scripted, vocabulary)
+
+    with pytest.raises(DetectorOutputCutOff) as refused:
+        namer.name_clusters([["one"], ["two"], ["three"]])
+
+    message = str(refused.value)
+    assert isinstance(refused.value, DetectorOutputError)
+    assert "for 3 clusters was cut off at the model's output limit" in message
+    assert "detector_bedrock_model(model_id, max_tokens=...)" in message
+    assert "pass fewer clusters" in message
+    assert "cannot be read as cluster names" not in message
+    assert len(scripted.calls) == 1
     assert namer.results == []
 
 

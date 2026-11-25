@@ -36,6 +36,7 @@ from strands.types.content import Messages
 from calibrated_agent_evaluation._provenance import capture_provenance
 from calibrated_agent_evaluation.agentcore.detectors._payload import PayloadPickError, pick_one_json
 from calibrated_agent_evaluation.agentcore.detectors.models import (
+    OUTPUT_LIMIT_STOP_REASON,
     call_error,
     prepare_model,
     run_stream,
@@ -46,7 +47,11 @@ from calibrated_agent_evaluation.agentcore.detectors.types import (
     NamingResult,
 )
 from calibrated_agent_evaluation.agentcore.detectors.vocabulary import template_provenance
-from calibrated_agent_evaluation.agentcore.errors import DetectorConfigError, DraftNamingError
+from calibrated_agent_evaluation.agentcore.errors import (
+    DetectorConfigError,
+    DetectorOutputCutOff,
+    DraftNamingError,
+)
 from calibrated_agent_evaluation.execute.cassette import Mode
 
 __all__ = ["NAMER_PROMPT_SHA256", "NAMER_PROMPT_VERSION", "DetectorDraftNamer"]
@@ -185,6 +190,8 @@ class DetectorDraftNamer:
             DraftNamingError: ``clusters`` is empty or holds an empty cluster (refused before
                 any call), or the response holds no JSON array of exactly one vocabulary name
                 per cluster.
+            DetectorOutputCutOff: The model stopped its answer at its output limit, so the answer
+                is incomplete; it is refused whatever it holds.
             DetectorCallLimitExceeded: The call would be a live call past ``max_live_calls``;
                 it was not sent.
             DetectorCallError: The model or the cassette failed; the original error is chained.
@@ -209,6 +216,15 @@ class DetectorDraftNamer:
                 if error is exc:
                     raise
                 raise error from error.__cause__
+            if stack.cut_off:
+                # Refused whatever it holds: a whole array in it is no sign the model had finished.
+                raise DetectorOutputCutOff(
+                    f"the namer's answer for {_count(len(clusters), 'cluster')} was cut off at the "
+                    f"model's output limit (stop reason {OUTPUT_LIMIT_STOP_REASON!r}), so it is "
+                    "incomplete and no draft names were made: raise the limit, for example with "
+                    "detector_bedrock_model(model_id, max_tokens=...), or pass fewer clusters, "
+                    "then name the clusters again"
+                )
             names = _suffix_repeats(_parse_names(text, known=self._known, count=len(clusters)))
             self.results.append(
                 NamingResult(

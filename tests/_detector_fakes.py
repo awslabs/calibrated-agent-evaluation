@@ -21,6 +21,7 @@ import pytest
 from pydantic import BaseModel
 from strands.models.model import Model
 from strands.types.content import Messages, SystemContentBlock
+from strands.types.event_loop import StopReason, Usage
 from strands.types.streaming import StreamEvent
 from strands.types.tools import ToolChoice, ToolSpec
 
@@ -44,11 +45,11 @@ class ScriptedModel(Model):
         responses: Sequence[str | BaseException] = (),
         *,
         config: dict[str, Any] | None = None,
-        stop_reason: str = "end_turn",
+        stop_reason: StopReason = "end_turn",
     ) -> None:
         self._responses = list(responses)
         self._config = dict(DEFAULT_CONFIG if config is None else config)
-        self._stop_reason = stop_reason
+        self._stop_reason: StopReason = stop_reason
         self.calls: list[Messages] = []
 
     def get_config(self) -> dict[str, Any]:
@@ -95,13 +96,13 @@ class ScriptedModel(Model):
         prompt = "".join(
             block.get("text", "") for message in messages for block in message["content"]
         )
-        usage = {"inputTokens": len(prompt) // 3, "outputTokens": len(response) // 3}
-        yield {
-            "metadata": {
-                "usage": {**usage, "totalTokens": sum(usage.values())},
-                "metrics": {"latencyMs": 0},
-            }
-        }
+        input_tokens, output_tokens = len(prompt) // 3, len(response) // 3
+        usage = Usage(
+            inputTokens=input_tokens,
+            outputTokens=output_tokens,
+            totalTokens=input_tokens + output_tokens,
+        )
+        yield {"metadata": {"usage": usage, "metrics": {"latencyMs": 0}}}
 
 
 def spy_connections(monkeypatch: pytest.MonkeyPatch) -> list[Any]:

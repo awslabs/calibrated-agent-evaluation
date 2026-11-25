@@ -150,6 +150,34 @@ def test_the_bedrock_model_is_built_with_explicit_timeouts(bedrock: _RecordingBe
     assert built_custom["boto_client_config"].read_timeout == 7.5
 
 
+def test_an_output_limit_is_sent_to_bedrock_and_recorded_in_the_config(
+    bedrock: _RecordingBedrock,
+) -> None:
+    limited = models.detector_bedrock_model("m-bedrock", max_tokens=8192)
+    unlimited = models.detector_bedrock_model("m-bedrock")
+
+    _call(_wrap(limited, model_id="m-bedrock", max_live_calls=1))
+    _call(_wrap(unlimited, model_id="m-bedrock", max_live_calls=1))
+
+    built_limited, built_unlimited = bedrock.builds
+    assert built_limited["max_tokens"] == 8192
+    # Left out, the model's own default limit applies, and the config records none.
+    assert "max_tokens" not in built_unlimited
+    assert limited.get_config() == {"model_id": "m-bedrock", "max_tokens": 8192}
+    assert unlimited.get_config() == {"model_id": "m-bedrock"}
+
+
+@pytest.mark.parametrize("max_tokens", [0, -1, 2.5, True, "4096"])
+def test_an_output_limit_that_is_not_a_positive_whole_number_is_refused(max_tokens: Any) -> None:
+    with pytest.raises(DetectorConfigError) as refused:
+        models.detector_bedrock_model("m-bedrock", max_tokens=max_tokens)
+
+    assert str(refused.value) == (
+        f"max_tokens={max_tokens!r} is not an output limit: pass a whole number of tokens, 1 or "
+        "more, or leave max_tokens out to use the model's own limit"
+    )
+
+
 def test_a_throttled_live_call_is_sent_once_whatever_retries_the_environment_sets(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

@@ -66,6 +66,7 @@ __all__ = [
     "DetectorCallLimitExceeded",
     "DetectorConfigError",
     "DetectorError",
+    "DetectorOutputCutOff",
     "DetectorOutputError",
     "DetectorSessionTooLarge",
     "DraftNamingError",
@@ -221,9 +222,10 @@ class AgentCoreScoreIncomplete(AgentCoreError):
 
 
 # The failure detector reads any exception a model call raises as a context overflow when its text
-# holds one of a few substrings, and then retries in chunks instead of re-raising. The detector
-# errors can reach it from inside the model stack, so none of their fixed messages may hold any of
-# those substrings, in any letter case.
+# holds one of a few substrings ("max_tokens" and "too long" among them), and then retries in chunks
+# instead of re-raising. The detector errors raised inside the model stack can reach it, so none of
+# their fixed messages may hold any of those substrings, in any letter case. An error raised only
+# after the library has returned, such as DetectorOutputCutOff, may name the max_tokens option.
 
 
 class DetectorError(AgentCoreError):
@@ -240,6 +242,15 @@ class DetectorSessionTooLarge(DetectorError):
 
 class DetectorOutputError(DetectorError):
     """The detector's model returned a response that cannot be read faithfully."""
+
+
+class DetectorOutputCutOff(DetectorOutputError):
+    """The model stopped its answer at its output limit, so the answer is incomplete.
+
+    The detector and the namer both raise it, whatever the cut-off answer holds: an answer the model
+    did not finish is never read as a whole one. Asking again with the same limit is cut off the
+    same way; the message says to raise the limit.
+    """
 
 
 class DetectorCallError(DetectorError):

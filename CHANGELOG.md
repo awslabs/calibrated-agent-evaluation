@@ -86,6 +86,10 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - The code scorer raises `ScorerError`, naming the cause, when the sandbox cannot start the
   process that runs the candidate's tests, and stores no verdict. Before, it scored the trace FAIL
   with a critique that blamed the candidate, which never ran.
+- The failure detector and the draft namer refuse an answer the model stopped at its output limit
+  with the new `DetectorOutputCutOff`, a `DetectorOutputError`, whose message says it was cut off
+  and to raise the limit. Before, the cut-off answer was reported as unreadable, with advice to ask
+  again that hit the same limit. `detector_bedrock_model` takes `max_tokens=` to set the limit.
 
 ## [0.1.0] - 2026-11-24
 
