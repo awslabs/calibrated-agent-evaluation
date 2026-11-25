@@ -23,7 +23,12 @@ import pytest
 
 from calibrated_agent_evaluation.backends.local import LocalBackend
 from calibrated_agent_evaluation.cli import main
-from calibrated_agent_evaluation.cli.dispatch import EXIT_DOMAIN_ERROR, EXIT_OK, EXIT_USAGE
+from calibrated_agent_evaluation.cli.dispatch import (
+    EXIT_DOMAIN_ERROR,
+    EXIT_INTERRUPTED,
+    EXIT_OK,
+    EXIT_USAGE,
+)
 from calibrated_agent_evaluation.execute.sandbox import SandboxResult
 from calibrated_agent_evaluation.normalize.content import as_object
 from calibrated_agent_evaluation.schema.types import Trace
@@ -481,6 +486,49 @@ def test_score_on_the_code_interpreter_mentions_no_local_limit(tmp_path, monkeyp
     out = capsys.readouterr().out
     assert "could not apply" not in out
     assert "limits not applied" not in out
+
+
+def test_ctrl_c_during_score_prints_one_line_and_stores_no_verdict(tmp_path, monkeypatch, capsys):
+    root = tmp_path / "store"
+    ids = ("c1", "c2", "c3")
+    _seed(root, *(_trace(i, {"code": _GOOD, "language": "python"}) for i in ids))
+    spec = _expected_file(
+        tmp_path / "e.jsonl", [{"trace_id": i, "expected": {"tests": _TESTS}} for i in ids]
+    )
+
+    class _InterruptedOnTheSecond:
+        def __init__(self):
+            self.n = 0
+
+        def run_code(self, code, *, language="python", timeout_s, files=None):
+            self.n += 1
+            if self.n == 2:  # Ctrl-C while the second trace's code runs
+                raise KeyboardInterrupt
+            return SandboxResult(
+                stdout=_pass_marker(),
+                stderr="",
+                exit_code=0,
+                timed_out=False,
+                limits_applied=True,
+                duration_s=0.0,
+            )
+
+    sandbox = _InterruptedOnTheSecond()
+    monkeypatch.setattr(
+        "calibrated_agent_evaluation.cli.stages.score._agentcore_sandbox", lambda _a, _n: sandbox
+    )
+    argv = ["--root", str(root), "score", "--scorer", "code", "--mode", "m", "--expected", spec]
+
+    rc = main([*argv, "--sandbox", "agentcore"])
+
+    assert rc == EXIT_INTERRUPTED
+    assert sandbox.n == 2
+    err = capsys.readouterr().err
+    assert "Traceback" not in err
+    assert err.splitlines() == [
+        "calibrated-agent-evaluation score: interrupted (Ctrl-C) before it finished."
+    ]
+    assert all(_code_scores(root, i) == [] for i in ids)
 
 
 def test_no_partial_verdict_set_when_scoring_fails_partway(tmp_path, monkeypatch):

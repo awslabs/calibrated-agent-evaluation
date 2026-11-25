@@ -10,11 +10,9 @@ a bare parse traceback.
 
 from __future__ import annotations
 
-import pytest
-
 from calibrated_agent_evaluation.backends.local import LocalBackend
 from calibrated_agent_evaluation.cli import main
-from calibrated_agent_evaluation.cli.dispatch import EXIT_DOMAIN_ERROR, EXIT_OK
+from calibrated_agent_evaluation.cli.dispatch import EXIT_DOMAIN_ERROR, EXIT_INTERRUPTED, EXIT_OK
 
 
 def test_dump_then_load_round_trips(seeded_local_root, tmp_path, capsys):
@@ -116,10 +114,11 @@ def test_a_dump_interrupted_before_its_manifest_is_refused(
     out_dir = tmp_path / "dump"
     with monkeypatch.context() as patched:
         patched.setattr(dumpload_io, "_write_manifest", interrupted)
-        with pytest.raises(KeyboardInterrupt):
-            main(["dump", str(out_dir)])
+        assert main(["dump", str(out_dir)]) == EXIT_INTERRUPTED
     assert (out_dir / "trace.json").is_file()
-    capsys.readouterr()
+    assert capsys.readouterr().err.splitlines() == [
+        "calibrated-agent-evaluation dump: interrupted (Ctrl-C) before it finished."
+    ]
 
     fresh = tmp_path / "fresh"
     assert main(["--root", str(fresh), "load", str(out_dir)]) == EXIT_DOMAIN_ERROR

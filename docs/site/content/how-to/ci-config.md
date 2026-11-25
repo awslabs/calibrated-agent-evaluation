@@ -166,6 +166,7 @@ rater in the store.
 | 1 | With `--ci`, a mode failed the gate. Also any refusal, and a failed `--publish`. |
 | 2 | A usage error: an unknown flag or value. |
 | 3 | With `--fail-on-drift`, input drift or a stale judge was flagged and the gate did not fail. |
+| 130 | The command was stopped with Ctrl-C (SIGINT); it printed one line saying so. |
 
 A failing gate exits 1 even when drift is flagged too, so a job that treats any non-zero code as a
 failure needs no special case. A job that wants drift to warn without blocking can allow exit 3.

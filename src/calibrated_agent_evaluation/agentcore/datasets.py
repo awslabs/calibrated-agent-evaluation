@@ -41,6 +41,7 @@ from botocore.exceptions import (
     TokenRetrievalError,
 )
 
+from calibrated_agent_evaluation._errors import Interrupted
 from calibrated_agent_evaluation.agentcore.datasets_codec import (
     VERSION_PATTERN,
     content_digest,
@@ -322,7 +323,12 @@ def publish(
     sleep: Callable[[float], None] = time.sleep,
     clock: Callable[[], float] = time.monotonic,
 ) -> PublishedVersion:
-    """Create or version the dataset the plan names and return where the slice now lives."""
+    """Create or version the dataset the plan names and return where the slice now lives.
+
+    Raises:
+        Interrupted: Ctrl-C stopped the publish; its message says what AgentCore may hold at that
+            point and that publishing again finishes it.
+    """
     if plan.unchanged and slice_.published is not None:
         return slice_.published
     if plan.existing_version is not None:
@@ -353,96 +359,124 @@ def publish(
             clock,
         )
 
-    if plan.existing_id is None:
-        created = _call(
-            "CreateDataset",
-            control.create_dataset,
-            datasetName=plan.name,
-            schemaType=plan.schema_type,
-            source=source,
-            clientToken=_token(),
-        )
-        dataset_id = str(created["datasetId"])
-        try:
-            wait(dataset_id, "creating the dataset", draft_touched=False, count=len(examples))
-        except _WaitFailed:
-            raise
-        except AgentCoreError as exc:
-            raise DatasetPublishError(
-                f"{exc}; dataset {dataset_id} was created but holds no version yet; publish "
+    named = repr(plan.name)
+    # What AgentCore holds if Ctrl-C stops the publish here, and how to finish. Each write moves
+    # it on before it is sent, since a write cut off in flight may still be applied.
+    held = "nothing was written to AgentCore; publish again"
+    try:
+        if plan.existing_id is None:
+            held = (
+                f"AgentCore may now hold a new dataset {named} with no version yet; publish "
                 "again to finish (the same --name picks it up)"
-            ) from exc
-    else:
-        dataset_id = plan.existing_id
-        draft_ids = [
-            str(e["exampleId"])
-            for page in _pages(
-                control, "list_dataset_examples", datasetId=dataset_id, datasetVersion="DRAFT"
             )
-            for e in page.get("examples", [])
-            if isinstance(e, dict) and "exampleId" in e
-        ]
-        try:
-            for chunk in _chunks(draft_ids, MAX_EXAMPLES_PER_REQUEST):
-                _call(
-                    "DeleteDatasetExamples",
-                    control.delete_dataset_examples,
-                    datasetId=dataset_id,
-                    exampleIds=chunk,
-                    clientToken=_token(),
-                )
-            if draft_ids:
-                wait(dataset_id, "clearing the draft", draft_touched=True, count=0)
-            _call(
-                "AddDatasetExamples",
-                control.add_dataset_examples,
-                datasetId=dataset_id,
+            created = _call(
+                "CreateDataset",
+                control.create_dataset,
+                datasetName=plan.name,
+                schemaType=plan.schema_type,
                 source=source,
                 clientToken=_token(),
             )
-            wait(dataset_id, "adding the slice's examples", draft_touched=True, count=len(examples))
-        except _WaitFailed:
-            raise
-        except AgentCoreError as exc:
-            # Publishing the same slice again would be refused the same way; its message already
-            # says to split it.
-            then = "" if isinstance(exc, _TooLarge) else "; publish again to finish"
-            raise DatasetPublishError(
-                f"{exc}; dataset {dataset_id}'s draft may now differ from its last version, which "
-                f"is unchanged{then}"
-            ) from exc
-        if plan.refills_draft and slice_.published is not None:
-            # The draft holds the slice again, which its version already holds: no new version.
-            return slice_.published
+            dataset_id = str(created["datasetId"])
+            held = (
+                f"dataset {named} ({dataset_id}) was created but holds no version yet; publish "
+                "again to finish (the same --name picks it up)"
+            )
+            try:
+                wait(dataset_id, "creating the dataset", draft_touched=False, count=len(examples))
+            except _WaitFailed:
+                raise
+            except AgentCoreError as exc:
+                raise DatasetPublishError(
+                    f"{exc}; dataset {dataset_id} was created but holds no version yet; publish "
+                    "again to finish (the same --name picks it up)"
+                ) from exc
+        else:
+            dataset_id = plan.existing_id
+            draft_ids = [
+                str(e["exampleId"])
+                for page in _pages(
+                    control, "list_dataset_examples", datasetId=dataset_id, datasetVersion="DRAFT"
+                )
+                for e in page.get("examples", [])
+                if isinstance(e, dict) and "exampleId" in e
+            ]
+            held = (
+                f"dataset {named} ({dataset_id})'s draft may now differ from the slice, and its "
+                "published versions are unchanged; publish again to finish"
+            )
+            try:
+                for chunk in _chunks(draft_ids, MAX_EXAMPLES_PER_REQUEST):
+                    _call(
+                        "DeleteDatasetExamples",
+                        control.delete_dataset_examples,
+                        datasetId=dataset_id,
+                        exampleIds=chunk,
+                        clientToken=_token(),
+                    )
+                if draft_ids:
+                    wait(dataset_id, "clearing the draft", draft_touched=True, count=0)
+                _call(
+                    "AddDatasetExamples",
+                    control.add_dataset_examples,
+                    datasetId=dataset_id,
+                    source=source,
+                    clientToken=_token(),
+                )
+                wait(
+                    dataset_id,
+                    "adding the slice's examples",
+                    draft_touched=True,
+                    count=len(examples),
+                )
+            except _WaitFailed:
+                raise
+            except AgentCoreError as exc:
+                # Publishing the same slice again would be refused the same way; its message
+                # already says to split it.
+                then = "" if isinstance(exc, _TooLarge) else "; publish again to finish"
+                raise DatasetPublishError(
+                    f"{exc}; dataset {dataset_id}'s draft may now differ from its last version, "
+                    f"which is unchanged{then}"
+                ) from exc
+            if plan.refills_draft and slice_.published is not None:
+                # The draft holds the slice again, which its version already holds: no version.
+                return slice_.published
 
-    try:
-        versioned = _call(
-            "CreateDatasetVersion",
-            control.create_dataset_version,
-            datasetId=dataset_id,
-            clientToken=_token(),
+        held = (
+            f"dataset {named} ({dataset_id}) may now hold a new version of the slice's examples "
+            "that the slice file does not record; publish again to finish"
         )
-    except AgentCoreError as exc:
-        raise DatasetPublishError(
-            f"{exc}; dataset {dataset_id} holds the slice's examples in its draft but no new "
-            "version was created; publish again to finish (the same --name picks it up)"
-        ) from exc
-    # Done only when the draft matches the new version; a poll right after the call can still
-    # show the old draft as MODIFIED, so keep polling until the bound instead of failing on it.
-    wait(dataset_id, "creating the version", draft_touched=True, unmodified=True)
-    return PublishedVersion(
-        dataset_arn=str(versioned["datasetArn"]),
-        dataset_id=dataset_id,
-        dataset_name=plan.name,
-        version=str(versioned["datasetVersion"]),
-        region=plan.region,
-        content_digest=plan.digest,
-        # Read back from the version list, as pull does: CreateDatasetVersion's own createdAt is
-        # a few seconds earlier than the time AgentCore lists for the finished version.
-        published_at=_version_time(
-            _version_created(control, dataset_id, str(versioned["datasetVersion"]))
-        ),
-    )
+        try:
+            versioned = _call(
+                "CreateDatasetVersion",
+                control.create_dataset_version,
+                datasetId=dataset_id,
+                clientToken=_token(),
+            )
+        except AgentCoreError as exc:
+            raise DatasetPublishError(
+                f"{exc}; dataset {dataset_id} holds the slice's examples in its draft but no new "
+                "version was created; publish again to finish (the same --name picks it up)"
+            ) from exc
+        # Done only when the draft matches the new version; a poll right after the call can still
+        # show the old draft as MODIFIED, so keep polling until the bound instead of failing on it.
+        wait(dataset_id, "creating the version", draft_touched=True, unmodified=True)
+        return PublishedVersion(
+            dataset_arn=str(versioned["datasetArn"]),
+            dataset_id=dataset_id,
+            dataset_name=plan.name,
+            version=str(versioned["datasetVersion"]),
+            region=plan.region,
+            content_digest=plan.digest,
+            # Read back from the version list, as pull does: CreateDatasetVersion's own createdAt
+            # is a few seconds earlier than the time AgentCore lists for the finished version.
+            published_at=_version_time(
+                _version_created(control, dataset_id, str(versioned["datasetVersion"]))
+            ),
+        )
+    except KeyboardInterrupt as exc:
+        raise Interrupted(held) from exc
 
 
 def pull(clients: AwsClients, dataset_id: str, version: str) -> DatasetSlice:

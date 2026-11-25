@@ -630,3 +630,122 @@ def test_a_publish_that_cannot_record_its_version_names_it(aws, slice_file, monk
     assert "arn:aws:bedrock-agentcore:us-west-2:111122223333:dataset/" in err
     assert "pull that version" in err
     assert read_slice(slice_file).published is None
+
+
+# --- Ctrl-C during publish --------------------------------------------------------------------
+
+
+# The stub takes only a queued call, so each builder queues the interrupted call's answer too; the
+# interrupt comes before the stub answers it, as Ctrl-C cuts off a call in flight.
+
+
+def _stopped_before_any_write():
+    from agentcore_dataset_stubs import Account
+
+    return Account(fail={"ListDatasets": KeyboardInterrupt()}).no_datasets(), None
+
+
+def _stopped_sending_create_dataset():
+    from agentcore_dataset_stubs import Account
+
+    return Account(fail={"CreateDataset": KeyboardInterrupt()}).no_datasets().create(), None
+
+
+def _stopped_waiting_for_the_new_dataset():
+    from agentcore_dataset_stubs import Account
+
+    account = Account(fail={"GetDataset": KeyboardInterrupt()})
+    return account.no_datasets().create().get("ACTIVE", count=3), None
+
+
+def _stopped_changing_the_draft():
+    from agentcore_dataset_stubs import Account, pointer
+
+    account = Account(fail={"AddDatasetExamples": KeyboardInterrupt()})
+    return account.existing().versions(1).examples([]).add(3), pointer("1")
+
+
+def _stopped_creating_the_version():
+    from agentcore_dataset_stubs import Account
+
+    account = Account(fail={"CreateDatasetVersion": KeyboardInterrupt()})
+    return account.no_datasets().create().get("ACTIVE", count=3).version("1"), None
+
+
+@pytest.mark.parametrize(
+    ("stopped", "held"),
+    [
+        (_stopped_before_any_write, "nothing was written to AgentCore or {slice}; publish again"),
+        (
+            _stopped_sending_create_dataset,
+            "AgentCore may now hold a new dataset 'orderbot_regressions' with no version yet; "
+            "publish again to finish (the same --name picks it up)",
+        ),
+        (
+            _stopped_waiting_for_the_new_dataset,
+            "dataset 'orderbot_regressions' (orderbot_regressions-AbCdEf1234) was created but "
+            "holds no version yet; publish again to finish (the same --name picks it up)",
+        ),
+        (
+            _stopped_changing_the_draft,
+            "dataset 'orderbot_regressions' (orderbot_regressions-AbCdEf1234)'s draft may now "
+            "differ from the slice, and its published versions are unchanged; publish again to "
+            "finish",
+        ),
+        (
+            _stopped_creating_the_version,
+            "dataset 'orderbot_regressions' (orderbot_regressions-AbCdEf1234) may now hold a new "
+            "version of the slice's examples that the slice file does not record; publish again "
+            "to finish",
+        ),
+    ],
+    ids=["plan", "create-dataset", "dataset-wait", "draft", "create-version"],
+)
+def test_ctrl_c_during_publish_exits_without_a_traceback_naming_what_aws_holds(
+    monkeypatch, tmp_path, capsys, stopped, held
+):
+    from agentcore_dataset_stubs import a_slice
+    from calibrated_agent_evaluation.cli.dispatch import EXIT_INTERRUPTED
+
+    account, recorded = stopped()
+    path = tmp_path / "slice.json"
+    write_slice(path, a_slice(3, published=recorded))
+    monkeypatch.setattr(
+        "calibrated_agent_evaluation.agentcore.session.AwsClients.from_profile",
+        classmethod(lambda cls, **_kw: account.clients),
+    )
+    argv = ["dataset", "publish", str(path), "--name", "orderbot_regressions", "--yes"]
+
+    assert main([*argv, "--region", "us-west-2"]) == EXIT_INTERRUPTED
+
+    err = capsys.readouterr().err
+    assert "Traceback" not in err
+    assert err.splitlines() == [
+        "calibrated-agent-evaluation dataset: interrupted (Ctrl-C) before it finished; "
+        + held.format(slice=path)
+    ]
+    assert read_slice(path).published == recorded
+
+
+def test_ctrl_c_while_recording_the_new_version_names_it(aws, slice_file, monkeypatch, capsys):
+    from calibrated_agent_evaluation.cli.dispatch import EXIT_INTERRUPTED
+
+    account = aws.account()
+    account.no_datasets().create().get("ACTIVE").version("1").get("ACTIVE").versions(1)
+
+    def interrupted(*_args, **_kwargs):
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr("calibrated_agent_evaluation.scenarios.slicefile.write_slice", interrupted)
+    argv = ["dataset", "publish", str(slice_file), "--name", "orderbot_regressions", "--yes"]
+
+    assert main([*argv, "--region", "us-west-2"]) == EXIT_INTERRUPTED
+
+    err = capsys.readouterr().err
+    assert "Traceback" not in err
+    assert err.splitlines() == [
+        "calibrated-agent-evaluation dataset: interrupted (Ctrl-C) before it finished; AgentCore "
+        "holds version 1 of dataset 'orderbot_regressions' (orderbot_regressions-AbCdEf1234), "
+        f"which {slice_file} may not record yet; publish again to finish"
+    ]
+    account.done()

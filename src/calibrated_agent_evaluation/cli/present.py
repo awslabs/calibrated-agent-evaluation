@@ -19,6 +19,8 @@ from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, TextIO
 
+from calibrated_agent_evaluation._errors import Interrupted
+
 if TYPE_CHECKING:
     from calibrated_agent_evaluation.cli.dispatch import StageOutcome
 
@@ -95,6 +97,21 @@ class Presenter:
             print(typed, file=self.err)
         else:
             print("(Run with --explain for the details.)", file=self.err)
+
+    def interrupted(self, command: str, exc: KeyboardInterrupt) -> None:
+        """Print the one line a command stopped by Ctrl-C ends with.
+
+        The line says the command was interrupted; when the interrupt is an
+        :class:`~calibrated_agent_evaluation.schema.errors.Interrupted`, it goes on with what the
+        stopped work left behind and how to finish it.
+
+        Args:
+            command: The subcommand that was interrupted.
+            exc: The interrupt.
+        """
+        line = f"calibrated-agent-evaluation {command}: interrupted (Ctrl-C) before it finished"
+        left = str(exc) if isinstance(exc, Interrupted) else ""
+        print(f"{line}; {left}" if left else f"{line}.", file=self.err)
 
     def _explainer_for(self, exc: BaseException) -> ErrorExplainer | None:
         for cls in type(exc).__mro__:

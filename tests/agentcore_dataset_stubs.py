@@ -80,10 +80,13 @@ def close_all() -> None:
 class Account:
     """Guarded clients for one region with a stubbed control plane.
 
-    ``fail`` maps an operation name to the transport error it raises.
+    ``fail`` maps an operation name to the transport error, or the Ctrl-C, it raises. The stub
+    takes only a queued call, so queue that call's answer too; the failure comes before it.
     """
 
-    def __init__(self, *, region: str | None = REGION, fail: dict[str, Exception] | None = None):
+    def __init__(
+        self, *, region: str | None = REGION, fail: dict[str, BaseException] | None = None
+    ):
         session = boto3.Session(
             region_name=region, aws_access_key_id="testing", aws_secret_access_key="testing"
         )

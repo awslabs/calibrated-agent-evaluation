@@ -17,12 +17,18 @@ from __future__ import annotations
 import argparse
 from collections.abc import Sequence
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 from calibrated_agent_evaluation._model import replace
 from calibrated_agent_evaluation.cli.dispatch import EXIT_OK, StageOutcome
 from calibrated_agent_evaluation.cli.errors import CliError, UsageError
 from calibrated_agent_evaluation.scenarios.errors import ScenarioError
 from calibrated_agent_evaluation.schema.types import Label, Trace
+
+if TYPE_CHECKING:
+    # Only for annotations: the datasets module imports botocore, which the offline actions lack.
+    from calibrated_agent_evaluation.agentcore.datasets import DatasetPlan
+    from calibrated_agent_evaluation.scenarios.types import DatasetSlice, PublishedVersion
 
 _SHOW = 5
 
@@ -247,61 +253,96 @@ def _build(args: argparse.Namespace) -> StageOutcome:
 
 def _publish(args: argparse.Namespace) -> StageOutcome:
     from calibrated_agent_evaluation import agentcore
-    from calibrated_agent_evaluation.scenarios.slicefile import read_slice, write_slice
+    from calibrated_agent_evaluation._errors import Interrupted
+    from calibrated_agent_evaluation.scenarios.slicefile import read_slice
 
     slice_path = Path(args.slice)
     slice_ = read_slice(slice_path)
+    recorded = slice_.published
     name = str(args.name)
-    with agentcore.AwsClients.from_profile(
-        region=args.region, profile=args.profile, handlers=[agentcore.dataset_guard()]
-    ) as clients:
-        plan = agentcore.plan_publish(clients, slice_, name)
-        recorded = slice_.published
-        found = plan.existing_version
-        if plan.creates_dataset:
-            what = f"creates a new dataset {name!r}"
-        elif found is not None:
-            what = (
-                f"records version {found.version} of dataset {name!r} ({plan.existing_id}) in the "
-                "slice file: that version already holds this slice's examples, so nothing is "
-                "written to AgentCore"
+    # What a Ctrl-C leaves at each point, for the one line the CLI prints; while it writes,
+    # agentcore.publish says what AgentCore holds itself.
+    left = f"nothing was written to AgentCore or {slice_path}; publish again"
+    try:
+        with agentcore.AwsClients.from_profile(
+            region=args.region, profile=args.profile, handlers=[agentcore.dataset_guard()]
+        ) as clients:
+            plan = agentcore.plan_publish(clients, slice_, name)
+            plan_lines = [
+                f"  dataset: {name} in {plan.region}",
+                f"  schema: {plan.schema_type}",
+                f"  scenarios: {plan.n_scenarios} ({plan.n_with_assertions} with assertions, "
+                f"{plan.n_with_trajectory} with an expected tool order)",
+            ]
+            if plan.unchanged and recorded is not None:
+                summary = [
+                    f"{slice_path} is unchanged since version {recorded.version} of "
+                    f"{recorded.dataset_name}, and the dataset's draft still matches it, so "
+                    "nothing was written.",
+                ]
+                return _outcome(summary, plan_lines)
+            if not args.yes:
+                summary = [
+                    f"Publishing {slice_path} {_planned(plan, recorded)}:",
+                    *plan_lines,
+                    "Nothing was written. Run the same command with --yes to publish.",
+                ]
+                return _outcome(summary, [])
+            published = agentcore.publish(clients, slice_, plan)
+            left = (
+                f"the draft of dataset {name!r} ({published.dataset_id}) holds the slice again, "
+                "and nothing is left to do"
+                if plan.refills_draft
+                else f"AgentCore holds version {published.version} of dataset {name!r} "
+                f"({published.dataset_id}), which {slice_path} may not record yet; publish again "
+                "to finish"
             )
-        elif plan.refills_draft and recorded is not None:
-            what = (
-                f"refills the draft of dataset {name!r} ({plan.existing_id}), which no longer "
-                f"matches version {recorded.version}; the slice is unchanged since that version, "
-                "so no new version is created"
-            )
-        else:
-            what = f"creates a new version of dataset {name!r} ({plan.existing_id})"
-        plan_lines = [
-            f"  dataset: {name} in {plan.region}",
-            f"  schema: {plan.schema_type}",
-            f"  scenarios: {plan.n_scenarios} ({plan.n_with_assertions} with assertions, "
-            f"{plan.n_with_trajectory} with an expected tool order)",
-        ]
-        if plan.unchanged and recorded is not None:
+        if plan.refills_draft and recorded is not None:
             summary = [
-                f"{slice_path} is unchanged since version {recorded.version} of "
-                f"{recorded.dataset_name}, and the dataset's draft still matches it, so nothing "
-                "was written.",
+                f"Refilled the draft of dataset {recorded.dataset_name} ({recorded.dataset_id}) "
+                f"from {slice_path}, which is unchanged since version {recorded.version}, so no "
+                "new version was created.",
             ]
             return _outcome(summary, plan_lines)
-        if not args.yes:
-            summary = [
-                f"Publishing {slice_path} {what}:",
-                *plan_lines,
-                "Nothing was written. Run the same command with --yes to publish.",
-            ]
-            return _outcome(summary, [])
-        published = agentcore.publish(clients, slice_, plan)
+        return _record(
+            slice_path, slice_, published, plan_lines, found=plan.existing_version is not None
+        )
+    except Interrupted:
+        raise
+    except KeyboardInterrupt as exc:
+        raise Interrupted(left) from exc
+
+
+def _planned(plan: DatasetPlan, recorded: PublishedVersion | None) -> str:
+    """What the publish plan does, as its first line says it."""
+    named = f"dataset {plan.name!r} ({plan.existing_id})"
+    found = plan.existing_version
+    if plan.creates_dataset:
+        return f"creates a new dataset {plan.name!r}"
+    if found is not None:
+        return (
+            f"records version {found.version} of {named} in the slice file: that version already "
+            "holds this slice's examples, so nothing is written to AgentCore"
+        )
     if plan.refills_draft and recorded is not None:
-        summary = [
-            f"Refilled the draft of dataset {recorded.dataset_name} ({recorded.dataset_id}) from "
-            f"{slice_path}, which is unchanged since version {recorded.version}, so no new version "
-            "was created.",
-        ]
-        return _outcome(summary, plan_lines)
+        return (
+            f"refills the draft of {named}, which no longer matches version {recorded.version}; "
+            "the slice is unchanged since that version, so no new version is created"
+        )
+    return f"creates a new version of {named}"
+
+
+def _record(
+    slice_path: Path,
+    slice_: DatasetSlice,
+    published: PublishedVersion,
+    plan_lines: list[str],
+    *,
+    found: bool,
+) -> StageOutcome:
+    """Write the version the slice now lives in into its file, and say where that is."""
+    from calibrated_agent_evaluation.scenarios.slicefile import write_slice
+
     try:
         write_slice(slice_path, replace(slice_, published=published), force=True)
     except ScenarioError as exc:
@@ -310,13 +351,12 @@ def _publish(args: argparse.Namespace) -> StageOutcome:
             f"({published.dataset_arn}), but could not record it in {slice_path}: {exc}; pull "
             f"that version to recover the slice file"
         ) from exc
+    where = f"dataset {published.dataset_name} ({published.dataset_id}) in {published.region}"
     done = (
-        f"Version {published.version} of dataset {published.dataset_name} "
-        f"({published.dataset_id}) in {published.region} already held {slice_path}'s examples, "
-        "so no new version was created."
-        if found is not None
-        else f"Published {slice_path} as version {published.version} of dataset "
-        f"{published.dataset_name} ({published.dataset_id}) in {published.region}."
+        f"Version {published.version} of {where} already held {slice_path}'s examples, so no "
+        "new version was created."
+        if found
+        else f"Published {slice_path} as version {published.version} of {where}."
     )
     summary = [
         done,

@@ -46,6 +46,7 @@ from calibrated_agent_evaluation.agentcore.errors import (
     ReadOnlyViolation,
 )
 from calibrated_agent_evaluation.scenarios.types import DatasetSlice, PublishedVersion, Turn
+from calibrated_agent_evaluation.schema.errors import Interrupted
 
 _NO_SLEEP: dict[str, Any] = {"sleep": lambda _s: None}
 
@@ -546,8 +547,11 @@ def test_a_publish_interrupted_after_create_dataset_version_is_picked_up_by_the_
     first.get("ACTIVE", draft="MODIFIED", count=3)
     plan = plan_publish(first.clients, slice_, NAME)
     # Ctrl-C while waiting for the new version: AgentCore holds version 1, the slice records none.
-    with pytest.raises(KeyboardInterrupt):
+    with pytest.raises(Interrupted, match="may now hold a new version") as stopped:
         publish(first.clients, slice_, plan, clock=_Clock(), sleep=_interrupted)
+    # Still a KeyboardInterrupt, so anything that stops on Ctrl-C stops on it.
+    assert isinstance(stopped.value, KeyboardInterrupt)
+    assert "publish again to finish" in str(stopped.value)
     first.done()
 
     # The version lists the slice's examples in another order, each with a service id. Nothing

@@ -432,10 +432,12 @@ Publishing an unchanged slice creates no version. While the dataset's draft stil
 slice's version, it writes nothing. When the draft no longer matches (a publish that stopped part
 way can empty it), the plan says so, and `--yes` refills the draft from the slice.
 
-A publish stopped after AgentCore created the version, before the slice file recorded it, is
-finished by publishing again. When the slice records no version of the dataset its `--name` names,
-`publish` reads that dataset's newest version, and if it holds the slice's examples in any order,
-`--yes` records that version in the slice file and writes nothing to AgentCore.
+When you stop a publish with Ctrl-C, it prints one line saying what AgentCore may hold at that
+point, exits 130, and publishing again finishes it. A publish stopped after AgentCore created the
+version, before the slice file recorded it, is finished the same way: when the slice records no
+version of the dataset its `--name` names, `publish` reads that dataset's newest version, and if
+it holds the slice's examples in any order, `--yes` records that version in the slice file and
+writes nothing to AgentCore.
 
 `calibrated-agent-evaluation dataset pull --dataset-id ID --version N --out FILE` reads a published
 version back into a slice file. It refuses the editable draft, a version that does not exist, a
@@ -631,6 +633,7 @@ The messages below are specific to AgentCore. The rest are on
 | `has field(s) ... that ... does not define; refusing rather than dropping them` | an example holds a field the codec can't map | remove the field in AgentCore, or keep it under `metadata` |
 | `draft may now differ from its last version` | a publish stopped after it changed the draft | publish again, with the new slice or the one the last version holds (an unchanged slice refills the draft); published versions are never changed |
 | `was created but holds no version yet` | a first publish stopped after creating the dataset | publish again with the same `--name`; the new dataset is picked up and versioned |
+| `dataset: interrupted (Ctrl-C) before it finished; ...` | you stopped a publish; the rest of the line says what AgentCore may hold | publish again with the same `--name` |
 
 ??? failure "Output"
 

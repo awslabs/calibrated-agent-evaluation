@@ -53,6 +53,11 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   stopped after AgentCore created the version, before the slice file recorded it, was refused on
   every later publish as a name conflict that said the slice "was not published to it". A
   newest version holding other examples is still refused, naming that version.
+- Ctrl-C stops any command with one line on stderr saying it was interrupted, and exit code 130,
+  instead of a Python traceback. `dataset publish` goes on to say what AgentCore may hold at that
+  point and that publishing again finishes it; `publish` in the library raises that as
+  `Interrupted`, a `KeyboardInterrupt` exported from `calibrated_agent_evaluation.schema.errors`.
+  The interactive `probe` setup keeps its own refusal.
 - The Langfuse store keeps each trace, span and label in metadata as a string that starts with
   `calibrated-agent-evaluation-json:`, so a whole-number float such as `149.0` reads back as
   written. Langfuse parsed the envelopes the library wrote as JSON and returned such numbers as

@@ -1,7 +1,9 @@
 # Troubleshooting
 
 When a command can't give you an answer, it exits 1 and says what to collect or change. A usage
-mistake exits 2. A Python traceback is a bug; please
+mistake exits 2. A command you stop with Ctrl-C prints one line saying it was interrupted and exits
+130; `dataset publish` also says what AgentCore holds and how to finish. A Python traceback is a
+bug; please
 [report it](https://github.com/awslabs/calibrated-agent-evaluation/issues). Add `--explain` (or set
 `CALIBRATED_AGENT_EVALUATION_EXPLAIN=1`) to see the numbers and record paths behind a result.
 In the library, errors derive from `calibrated_agent_evaluation.schema.CalibratedAgentEvaluationDataError`;
