@@ -17,6 +17,7 @@ import pytest
 
 from _replay_fixture import BUNDLE_ARN, CONTROL
 from _replay_fixture import run_record as agentcore_run_record
+from calibrated_agent_evaluation.agentcore.audit_types import IngestRefusal
 from calibrated_agent_evaluation.cli import main
 from calibrated_agent_evaluation.cli.dispatch import EXIT_DOMAIN_ERROR, EXIT_OK
 from calibrated_agent_evaluation.cli.records import (
@@ -68,6 +69,14 @@ _SAMPLES = {
     "agentcore-session": session_log,
     "agentcore-read": read_record,
     "agentcore": lambda: agentcore_run_record("h1-c00", BUNDLE_ARN, CONTROL),
+    "agentcore-refused": lambda: IngestRefusal(
+        source_id="late-1",
+        status="refused",
+        runtime="fixture-runtime",
+        window_start="2026-10-28T19:00:00+00:00",
+        window_end="2026-10-28T20:00:00+00:00",
+        reason="source carried 3 tool-execution span(s) but the normalized trace recovered 0",
+    ),
 }
 
 

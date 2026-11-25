@@ -76,6 +76,8 @@ RECORD_KINDS: tuple[str, ...] = (
     # unless given another log directory; a replay root's run provenance when it holds no
     # agentcore-run-provenance records.
     "agentcore",
+    # The traces an AgentCore window ingest refused or skipped, so the root does not hold them.
+    "agentcore-refused",
 )
 
 # Records are read from the JSON file, the lossless one of the pair every store writes.
@@ -331,17 +333,29 @@ def _import_codec(kind: str) -> _Codec:
             dump=lambda rs, p: RUN_RECORD_STORE.dump(rs, p, _FMT),
             # A run manifest is a log: one trace id may be run more than once, so a run is known
             # by its whole content, and only an identical copy of a run is a repeat.
-            id_of=_run_id,
+            id_of=_content_id,
+        )
+    if kind == "agentcore-refused":
+        from calibrated_agent_evaluation.agentcore.audit_types import (
+            dump_ingest_refusals,
+            load_ingest_refusals,
+        )
+
+        return _Codec(
+            load=lambda p: load_ingest_refusals(p, fmt=_FMT),
+            dump=lambda rs, p: dump_ingest_refusals(rs, p, fmt=_FMT),
+            # A window ingested again may refuse a trace again, for another reason.
+            id_of=_content_id,
         )
     raise CliError(f"unknown record kind {kind!r} (expected one of {list(RECORD_KINDS)})")
 
 
-def _run_id(record: Any) -> str:
-    """A run manifest record's id: its trace id and the digest of its whole content."""
+def _content_id(record: Any) -> str:
+    """The id of a record kind that is a log: the digest of the record's whole content."""
     import json
 
     content = json.dumps(record.model_dump(mode="json"), sort_keys=True, separators=(",", ":"))
-    return f"{record.trace_id}|{hashlib.sha256(content.encode('utf-8')).hexdigest()}"
+    return hashlib.sha256(content.encode("utf-8")).hexdigest()
 
 
 def records_dir(root: Path, kind: str) -> Path:

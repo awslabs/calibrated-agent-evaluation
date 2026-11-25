@@ -185,8 +185,13 @@ def _labels_of(root: Path) -> dict[str, list[Label]]:
 def root_development(root: str | Path) -> DevelopmentSet:
     """Every trace of the store at ``root``, as a change's development set.
 
+    A trace an AgentCore ingest into the root refused or skipped is recorded under
+    ``records/agentcore-refused``; while the store does not hold it, the stored traces are not the
+    whole development set, so the root is refused naming it.
+
     Raises:
-        AgentCoreDevelopmentInputMissing: The store holds no trace.
+        AgentCoreDevelopmentInputMissing: The store holds no trace, or the root's ingest left out
+            a trace it still does not hold.
     """
     path = Path(root)
     traces = _traces_of(path)
@@ -195,7 +200,34 @@ def root_development(root: str | Path) -> DevelopmentSet:
             f"the development store {path} holds no trace, so nothing can show the confirmation "
             "slice is held out from it"
         )
+    _refuse_left_out(path, traces)
     return DevelopmentSet(source=f"root:{path}", traces=traces)
+
+
+def _refuse_left_out(path: Path, traces: Mapping[str, Trace]) -> None:
+    from calibrated_agent_evaluation.agentcore.audit_types import load_ingest_refusals
+
+    directory = path / "records" / "agentcore-refused"
+    if not directory.exists():
+        return
+    missing: dict[str, str] = {}
+    for refusal in load_ingest_refusals(directory, fmt="json"):
+        if refusal.source_id not in traces:
+            missing.setdefault(
+                refusal.source_id,
+                f"{refusal.source_id} ({refusal.status} from {refusal.runtime}, window "
+                f"{refusal.window_start} to {refusal.window_end})",
+            )
+    if missing:
+        listed = "; ".join(missing[s] for s in sorted(missing))
+        raise AgentCoreDevelopmentInputMissing(
+            f"the development store {path} does not hold {len(missing)} trace(s) its AgentCore "
+            f"ingest left out: {listed}. The held-out check can't compare a confirmation "
+            "question with a trace it does not hold, so the slice can't be shown to be held out. "
+            f"Their reasons are in {directory}; ingest a window that stores them (one that ends "
+            "after they did, for a trace cut off at the window's end), or pass a development "
+            "root whose ingest stored every trace"
+        )
 
 
 class ProvenanceStore:

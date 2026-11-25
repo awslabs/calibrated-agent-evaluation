@@ -448,6 +448,86 @@ def test_an_ab_retest_needs_a_development_root_that_holds_traces(
     assert _audits(root) == []
 
 
+class _LateWindow:
+    """An AgentCore window read holding one trace, delivered as the outcome-only copy or whole."""
+
+    rekeyed: tuple[tuple[str, str], ...] = ()
+
+    def __init__(self, *, whole: bool) -> None:
+        self.whole = whole
+
+    def pull(self) -> Any:
+        from calibrated_agent_evaluation.backends.base import SourceTrace
+        from calibrated_agent_evaluation.schema.types import Span, Trace
+
+        question = {"question": "Which regions grew fastest last quarter?"}
+        spans = [
+            Span(
+                span_id="sp-1",
+                trace_id="late-1",
+                agent="nl_sql_agent",
+                role="specialist",
+                parent=None,
+                seq=0,
+                status="completed",
+                input=question,
+                output={"answer": "EMEA"},
+            )
+        ]
+        yield SourceTrace(
+            source_id="late-1",
+            trace=Trace(
+                trace_id="late-1",
+                frame="production-representative",
+                ownership="owned" if self.whole else "probed",
+                input=question,
+                output={"answer": "EMEA"},
+                taxonomy_cell={"feature": "analytics"},
+                spans=spans if self.whole else [],
+            ),
+        )
+
+    def read_scores(self) -> Any:
+        return iter(())
+
+
+def _ingest_window(root: Path, monkeypatch: pytest.MonkeyPatch, *, whole: bool) -> int:
+    import calibrated_agent_evaluation.agentcore as agentcore
+
+    monkeypatch.setattr(agentcore, "agentcore_source", lambda _c, _cfg: _LateWindow(whole=whole))
+    window = ["--since", "2026-10-30T09:00:00+00:00", "--until", "2026-10-30T10:00:00+00:00"]
+    source = ["--source", "agentcore", "--runtime", "fixture-runtime", *window]
+    return main(["--root", str(root), "ingest", *source, "--require-owned"])
+
+
+def test_a_development_root_whose_ingest_refused_traces_is_refused(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    root = _ab_root(tmp_path, monkeypatch)
+    h1 = _H1(tmp_path)
+    capsys.readouterr()
+
+    assert _ingest_window(h1.development, monkeypatch, whole=False) == EXIT_DOMAIN_ERROR
+    out = capsys.readouterr()
+    assert "[REFUSED] agentcore:late-1" in out.err
+    assert "[recorded] the 1 trace(s) left out" in out.err
+
+    assert _retest(root, h1.args(), "--verdicts", "human") == EXIT_DOMAIN_ERROR
+    err = capsys.readouterr().err
+    assert "AgentCoreDevelopmentInputMissing" in err
+    assert "does not hold 1 trace(s) its AgentCore ingest left out" in err
+    assert "late-1 (refused from fixture-runtime, window 2026-10-30T09:00:00+00:00" in err
+    assert str(h1.development / "records" / "agentcore-refused") in err
+    assert _improves(root) == []
+    assert _audits(root) == []
+
+    # A later ingest that stores the trace leaves nothing out of the development set.
+    assert _ingest_window(h1.development, monkeypatch, whole=True) == EXIT_OK
+    assert _retest(root, h1.args(), "--verdicts", "human") == EXIT_OK
+    [audit] = _audits(root)
+    assert audit.development_digest_count == 11
+
+
 @pytest.mark.parametrize(
     ("frozen", "order"),
     [

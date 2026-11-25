@@ -387,7 +387,52 @@ def _ingest_agentcore(
     )
     if lines:
         outcome = dataclasses.replace(outcome, summary=outcome.summary + "\n" + "\n".join(lines))
-    return outcome
+    window = (str(config.window.start), str(config.window.end))
+    return _record_left_out(args, outcome, report, config.runtime, window, dry_run=dry_run)
+
+
+def _record_left_out(
+    args: argparse.Namespace,
+    outcome: StageOutcome,
+    report: IngestReport,
+    runtime: str,
+    window: tuple[str, str],
+    *,
+    dry_run: bool,
+) -> StageOutcome:
+    """Record under the root each trace the AgentCore ingest refused or skipped, and say so.
+
+    The root's store does not hold those traces, so ``audit retest`` would otherwise take what it
+    does hold as the whole development set; the records let it refuse the root, naming them.
+    """
+    import dataclasses
+
+    from calibrated_agent_evaluation.agentcore.audit_types import IngestRefusal
+    from calibrated_agent_evaluation.cli.backends import local_root
+    from calibrated_agent_evaluation.cli.records import append_records, records_dir
+
+    left_out = [r for r in report.results if r.status in ("refused", "skipped")]
+    if dry_run or not left_out:
+        return outcome
+    records = [
+        IngestRefusal(
+            source_id=r.source.removeprefix("agentcore:"),
+            status="refused" if r.status == "refused" else "skipped",
+            runtime=runtime,
+            window_start=window[0],
+            window_end=window[1],
+            reason=r.reason or "no reason was given",
+        )
+        for r in left_out
+    ]
+    root = local_root(args)
+    append_records(root, "agentcore-refused", records)
+    line = (
+        f"  [recorded] the {len(records)} trace(s) left out, in "
+        f"{records_dir(root, 'agentcore-refused')}: `calibrated-agent-evaluation audit retest` "
+        "refuses this root as a development root until a later ingest stores them"
+    )
+    return dataclasses.replace(outcome, summary=f"{outcome.summary}\n{line}")
 
 
 def _require_project(source: object, project: str) -> None:

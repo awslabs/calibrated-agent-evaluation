@@ -497,7 +497,11 @@ class AgentCoreReplayProvenanceError(AgentCoreError):
 
 
 class AgentCoreDevelopmentInputMissing(AgentCoreError):
-    """A development set names a trace with no stored input, or holds no trace at all."""
+    """A development set names a trace with no stored input, or holds no trace at all.
+
+    Also raised for a development root whose AgentCore ingest left out a trace (refused or
+    skipped it) that the root's store still does not hold.
+    """
 
 
 class AgentCoreDevelopmentSourceUnread(AgentCoreError):

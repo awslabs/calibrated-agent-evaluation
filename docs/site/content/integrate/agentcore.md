@@ -370,7 +370,11 @@ Before the before/after guard runs, `retest` checks that every replayed trace ra
 that both stores ask the same prompt per trace id, that no confirmation question is one the change
 was developed on (compared by prompt text, whatever the input key), that the slice has not decided
 another change, and, for judge verdicts, that one certified, unbiased judge scored each mode in
-both stores. It stores the guard's improve record and an audit record of what the verdict rests on.
+both stores. The development set is every trace in `--development-root`, so a trace the store does
+not hold can't be checked: `ingest --source agentcore` records each trace it refused or skipped
+under `<root>/records/agentcore-refused` (which `dump` and `load` carry), and `retest` refuses a
+development root while it lacks one of them, naming it. It stores the guard's improve record and an
+audit record of what the verdict rests on.
 `report` prints that verdict beside AgentCore's claim, from stored records only:
 
 --8<-- "fixtures/expected/docs/integrate-agentcore-audit-report.txt"
@@ -686,6 +690,7 @@ The messages below are specific to AgentCore. The rest are on
 | `calibrated-agent-evaluation audit retest ... needs --development-root` | a re-test must show its held-out slice was not what the change was developed on | pass the store of the development traces; a session-span recommendation names them by trace id |
 | `--development-root is not taken for recommendation ...` | a CloudWatch Logs or online-evaluation recommendation names its own window, which the audit reads | drop the flag |
 | `AgentCoreDevelopmentInputMissing` | the development store holds no trace, or a trace the recommendation read is not in it (a store ingested with `--rekey-sessions` keys traces by session id) | pass the store that holds those trace ids, ingested without re-keying |
+| `the development store ... does not hold ... trace(s) its AgentCore ingest left out` | an `ingest --source agentcore` into the development root refused or skipped those traces, so the held-out check can't see them | ingest a window that stores them (for a trace cut off at the window's end, one that ends later), or pass a development root whose ingest stored every trace |
 | `AgentCoreDevelopmentSourceUnread` | the development read did not cover a log group the recommendation names, or the source names a group by prefix | read the window with every group readable; a prefix source can't be checked |
 | `AgentCoreDevelopmentSourceChanged` | the online evaluation was updated after the widened development window began, so its traces may have followed another configuration | re-test against a recommendation started after the last change |
 | `AgentCoreReplayProvenanceError` | a replayed trace has no run provenance, names another bundle version, asks a different prompt in the two stores, or has no single prompt text | replay both arms from one input set with an executor that records the bundle each run used |

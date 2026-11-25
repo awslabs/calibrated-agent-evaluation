@@ -123,6 +123,12 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   manifest under `<root>/records/agentcore`, so a replay root moved with them keeps the run
   provenance `audit retest` checks. A reloaded executor replay root had none, and the re-test
   refused every trace in it.
+- `calibrated-agent-evaluation ingest --source agentcore` records each trace it refused or skipped
+  under `<root>/records/agentcore-refused`, which `dump` and `load` carry, and `audit retest`
+  refuses a `--development-root` that still lacks one of them, naming it. The held-out check took
+  the stored traces as the whole development set, so a development trace the ingest refused (one
+  cut off at the window's end, say) could be a confirmation question and the change still be
+  accepted.
 
 ## [0.1.0] - 2026-11-24
 
