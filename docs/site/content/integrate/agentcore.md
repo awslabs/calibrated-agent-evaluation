@@ -367,8 +367,10 @@ but cannot read its spans.
   after a reply the probe waits for the run's root span to reach the log store before it stops the
   session: it reads the run's trace from `aws/spans` and the endpoint's own log group with
   `FilterLogEvents` (unbilled) every 5 seconds, for about 60. When the root span isn't there by
-  then, or the log store can't be read, the probe stops the session anyway, records on the run's
-  record that its spans may be incomplete (`spans_incomplete`), and its summary counts those runs.
+  then, or the log store can't be read, or the wait is interrupted (Ctrl-C), the probe stops the
+  session anyway, records on the run's record that its spans may be incomplete
+  (`spans_incomplete`), and its summary counts those runs. Each read covers only the run's own
+  minutes, padded by a minute each side.
   A prompt whose invocation got no reply is stopped at once. Each trace ID holds the run's W3C
   trace ID, so probing again adds traces and never replaces earlier ones.
 - Both `--authorized` and `--yes` are required. Without `--authorized` the probe is refused before

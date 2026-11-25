@@ -440,6 +440,34 @@ def test_an_interrupted_wait_for_the_root_span_still_stops_the_session(
     [record] = adapter.run_records
     assert stopped_by_the_prompt == [record.session_id]
     assert record.error_code == "KeyboardInterrupt"
+    # The record says the wait ended before the root span was seen.
+    assert record.spans_incomplete is not None
+    assert "was interrupted (KeyboardInterrupt)" in record.spans_incomplete
+    assert _manifest(tmp_path)[0].spans_incomplete == record.spans_incomplete
+
+
+def test_each_log_store_read_of_the_wait_is_bounded_to_the_runs_own_minutes(
+    tmp_path: Path, clients: StubbedAwsClients
+) -> None:
+    # aws/spans holds every runtime's spans: a read of the run's trace that was not bounded in
+    # time would page through all of it.
+    add_preflight_responses(clients)
+    add_invocation_response(clients)
+    add_store_read(clients)
+    add_stop_response(clients)
+
+    with _adapter(clients, tmp_path) as adapter:
+        adapter.send(_PROMPT)
+
+    [record] = adapter.run_records
+    started = datetime.fromisoformat(record.started_at).timestamp() * 1000
+    ended = datetime.fromisoformat(record.ended_at).timestamp() * 1000
+    reads = clients.calls_to("FilterLogEvents")
+    assert [c.params["logGroupName"] for c in reads] == ["aws/spans", RUNTIME_GROUP]
+    for call in reads:
+        # The run's minutes, padded by a minute each side.
+        assert started - 61_000 <= call.params["startTime"] <= started
+        assert ended <= call.params["endTime"] <= ended + 61_000
 
 
 def test_a_reply_with_an_agent_error_waits_for_the_root_span_then_is_refused(

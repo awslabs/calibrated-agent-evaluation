@@ -299,7 +299,9 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   run record (the new `spans_incomplete` field; earlier manifests still load), and the summary
   counts those runs. It stopped each session as soon as the reply was read, which ended the
   runtime before it sent the run's last spans, so AWS kept traces without their root span.
-  `RuntimeProbeAdapter` takes `span_wait_seconds` and `span_poll_seconds`.
+  `RuntimeProbeAdapter` takes `span_wait_seconds` and `span_poll_seconds`. A wait interrupted
+  (Ctrl-C) still stops the session and records that its spans may be incomplete, and each read
+  of the wait covers only the run's own minutes.
 - A simulated multi-turn conversation (`generate --multi-turn`, `dataset run`) whose agent replies
   with a JSON object keeps that reply as JSON, every key with it, in its stored transcript and in
   the message the simulated user answers, and stores a last reply that is a JSON object as that

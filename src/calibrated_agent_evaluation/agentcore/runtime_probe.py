@@ -397,25 +397,36 @@ class RuntimeProbeAdapter:
             log_group=self._runtime_group,
         )
         groups = f"{SHARED_SPANS_GROUP} or {self._runtime_group}"
-        for poll in range(self._span_polls):
-            if poll:
-                self._sleep(self._span_poll)
-            try:
-                read = read_span_groups_from_store(
-                    self._clients.client("logs"),
-                    self._runtime_group,
-                    config,
-                    run.ids.w3c_trace_id,
-                )
-            except AgentCoreError as exc:
-                self._spans_unconfirmed(
-                    run,
-                    f"the log store of {groups} could not be read for its root span "
-                    f"({_cause_named(exc)}), so its session was stopped without seeing it",
-                )
-                return
-            if root_span(read.spans) is not None:
-                return
+        try:
+            for poll in range(self._span_polls):
+                if poll:
+                    self._sleep(self._span_poll)
+                try:
+                    # Each read is of the run's own minutes, padded, never of a whole group.
+                    read = read_span_groups_from_store(
+                        self._clients.client("logs"),
+                        self._runtime_group,
+                        config,
+                        run.ids.w3c_trace_id,
+                    )
+                except AgentCoreError as exc:
+                    self._spans_unconfirmed(
+                        run,
+                        f"the log store of {groups} could not be read for its root span "
+                        f"({_cause_named(exc)}), so its session was stopped without seeing it",
+                    )
+                    return
+                if root_span(read.spans) is not None:
+                    return
+        except BaseException as exc:
+            # Ctrl-C, or anything else that ends the wait: the session is still stopped (the
+            # boundary stops it whatever the wait raises), and the record says the wait ended.
+            self._spans_unconfirmed(
+                run,
+                f"the wait for its root span in the log store of {groups} was interrupted "
+                f"({type(exc).__name__}), so its session was stopped without seeing it",
+            )
+            raise
         self._spans_unconfirmed(
             run,
             f"its root span was not in the log store of {groups} about {self._span_wait:g} s "
@@ -438,12 +449,16 @@ class RuntimeProbeAdapter:
 
 
 def _cause_named(exc: BaseException) -> str:
-    """The AWS error code under ``exc``, else its cause's type name: never an error's text."""
-    cause = exc.__cause__ or exc
-    response = getattr(cause, "response", None)
-    error = response.get("Error") if isinstance(response, dict) else None
-    code = error.get("Code") if isinstance(error, dict) else None
-    return code if isinstance(code, str) and code else type(cause).__name__
+    """The AWS error code in ``exc``'s cause chain, else its cause's type name, never any text."""
+    link: BaseException | None = exc
+    while link is not None:
+        response = getattr(link, "response", None)
+        error = response.get("Error") if isinstance(response, dict) else None
+        code = error.get("Code") if isinstance(error, dict) else None
+        if isinstance(code, str) and code:
+            return code
+        link = link.__cause__
+    return type(exc.__cause__ or exc).__name__
 
 
 def _seconds(value: object) -> float | None:
