@@ -531,14 +531,15 @@ Publishing a slice unchanged since the dataset's newest version creates no versi
 dataset's draft still matches that version, it writes nothing. When the draft no longer matches (a
 publish that stopped part way can empty it), the plan says so, and `--yes` refills the draft from
 the slice. A slice that records an older version, or one since deleted, is published as a new
-version, and the plan says the dataset's newest version differs from the one the slice records.
+version when the dataset's newest version holds other examples, and the plan says the newest
+version differs from the one the slice records.
 
 When you stop a publish with Ctrl-C, it prints one line saying what AgentCore may hold at that
 point, exits 130, and publishing again finishes it. A publish stopped after AgentCore created the
 version, before the slice file recorded it, is finished the same way: when the slice records no
-version of the dataset its `--name` names, `publish` reads that dataset's newest version, and if
-it holds the slice's examples in any order, `--yes` records that version in the slice file and
-writes nothing to AgentCore.
+version of the dataset its `--name` names, or a version other than its newest, `publish` reads
+that dataset's newest version, and if it holds the slice's examples in any order, `--yes` records
+that version in the slice file and writes nothing to AgentCore.
 
 `calibrated-agent-evaluation dataset pull --dataset-id ID --version N --out FILE` reads a published
 version back into a slice file. It refuses the editable draft, a version that does not exist, a

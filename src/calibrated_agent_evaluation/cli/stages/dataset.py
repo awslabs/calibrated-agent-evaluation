@@ -343,7 +343,7 @@ def _planned(plan: DatasetPlan, recorded: PublishedVersion | None) -> str:
         return (
             f"creates a new version of {named}: the dataset's newest version, "
             f"{plan.differing_newest}, differs from version {recorded.version}, which this slice "
-            "records"
+            "records, and holds other examples than the slice"
         )
     return f"creates a new version of {named}"
 

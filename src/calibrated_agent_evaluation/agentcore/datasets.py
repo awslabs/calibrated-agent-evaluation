@@ -133,12 +133,12 @@ class DatasetPlan:
     still matches that version, so the publish writes nothing. ``refills_draft`` means the slice
     is unchanged since its version but the draft no longer matches it (a publish that stopped part
     way can leave it so), so the publish replaces the draft with the slice and creates no version.
-    ``existing_version`` is the dataset's newest version when the slice records no version of the
-    dataset but that version already holds the slice's examples (a publish stopped after AgentCore
-    created the version leaves it so): the publish records it and writes nothing to AgentCore.
+    ``existing_version`` is the dataset's newest version when the slice does not record it but
+    that version already holds the slice's examples (a publish stopped after AgentCore created the
+    version leaves it so): the publish records it and writes nothing to AgentCore.
     ``differing_newest`` is the dataset's newest version when the slice records another version of
-    this dataset: the publish creates a new version, and the plan says the newest differs from the
-    one the slice records.
+    this dataset and the newest holds other examples than the slice: the publish creates a new
+    version, and the plan says the newest differs from the one the slice records.
     """
 
     name: str
@@ -212,9 +212,15 @@ def plan_publish(clients: AwsClients, slice_: DatasetSlice, name: str) -> Datase
                     unchanged = _draft_matches(existing, versions, newest)
                     refills_draft = not unchanged
             else:
-                # The slice records an older version, or one since deleted, so the draft matches
-                # a version that is not the slice's: the slice is published as a new version.
-                differing_newest = newest
+                # The slice records an older version, or one since deleted. A newest version that
+                # holds the slice is what a new version stopped before the slice file recorded it
+                # leaves; publishing again records it. Any other newest version is not the
+                # slice's, so the slice is published as a new version.
+                existing_version = _newest_holding(
+                    control, existing, versions, slice_, region, digest
+                )
+                if existing_version is None:
+                    differing_newest = newest
     return DatasetPlan(
         name=name,
         region=region,

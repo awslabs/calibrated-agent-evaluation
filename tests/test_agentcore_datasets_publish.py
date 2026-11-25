@@ -702,7 +702,7 @@ def test_an_unchanged_slice_over_a_draft_that_differs_refills_it_without_a_new_v
 
 def test_a_slice_whose_recorded_version_was_deleted_is_published_as_a_new_version() -> None:
     slice_ = a_slice(2, published=pointer("1", digest=content_digest(a_slice(2))))
-    account = Account().existing().versions(2)
+    account = Account().existing().versions(2).examples(_documents("CLM-1", "CLM-2"), version="2")
 
     plan = plan_publish(account.clients, slice_, NAME)
 
@@ -715,6 +715,7 @@ def test_an_unchanged_slice_of_an_older_version_is_published_as_a_new_version() 
     # The slice is unchanged since version 1, but someone published other examples as version 2.
     slice_ = a_slice(2, published=pointer("1", digest=content_digest(a_slice(2))))
     account = Account().existing().versions(2, 1)
+    account.examples(_documents("CLM-1", "CLM-2"), version="2")
     account.examples([{"exampleId": "other-0"}, {"exampleId": "other-1"}])
     account.delete(2).get("ACTIVE", count=0).add(2).get("ACTIVE", count=2)
     account.version("3").get("ACTIVE").versions(3, 2, 1)
@@ -728,3 +729,37 @@ def test_an_unchanged_slice_of_an_older_version_is_published_as_a_new_version() 
     assert published.version == "3"
     assert published.content_digest == content_digest(slice_)
     account.done()
+
+
+def test_a_new_version_interrupted_before_the_slice_recorded_it_is_picked_up_not_repeated() -> None:
+    grown = a_slice(3, published=pointer("1", digest=content_digest(a_slice(2))))
+    first = Account().existing().versions(1)
+    first.examples([{"exampleId": "old-0"}, {"exampleId": "old-1"}])
+    first.delete(2).get("ACTIVE", count=0).add(3).get("ACTIVE", count=3)
+    first.version("2").get("ACTIVE", draft="MODIFIED", count=3)
+    plan = plan_publish(first.clients, grown, NAME)
+    # Ctrl-C while waiting for version 2: AgentCore holds it, the slice still records version 1.
+    with pytest.raises(Interrupted, match="may now hold a new version"):
+        publish(first.clients, grown, plan, clock=_Clock(), sleep=_interrupted)
+    first.done()
+
+    # Version 2 lists the slice's examples in another order. Nothing else is queued, so a write,
+    # such as a third version of the same examples, would fail the stub.
+    held = listed([encode_example(s) for s in reversed(grown.scenarios)])
+    retry = Account().existing(count=3).versions(2, 1, count=3).examples(held, version="2")
+    plan = plan_publish(retry.clients, grown, NAME)
+    found = plan.existing_version
+    assert found is not None
+    assert (found.dataset_id, found.version, found.content_digest) == (
+        DATASET_ID,
+        "2",
+        content_digest(grown),
+    )
+    assert plan.differing_newest is None
+    assert publish(retry.clients, grown, plan, **_NO_SLEEP) == found
+    retry.done()
+
+    # A newest version of another size is not read: the slice is published as a new version.
+    resized = Account().existing(count=4).versions(2, 1, count=4)
+    assert plan_publish(resized.clients, grown, NAME).differing_newest == "2"
+    resized.done()

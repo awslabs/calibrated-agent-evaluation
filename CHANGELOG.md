@@ -287,6 +287,11 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   that older version, the plan said it refilled the draft, and `--yes` replaced the draft with the
   older examples and created no version. A slice unchanged since the newest version still has its
   draft refilled when the draft no longer matches that version.
+- `calibrated-agent-evaluation dataset publish` of a slice that records an older version of the
+  dataset reads the dataset's newest version, and when it holds the slice's examples in any order,
+  records that version in the slice file and writes nothing to AgentCore. A new version stopped
+  after AgentCore created it, before the slice file recorded it, made the next publish create
+  another version of the same examples.
 
 ## [0.1.0] - 2026-11-24
 
