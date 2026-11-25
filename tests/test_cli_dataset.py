@@ -285,6 +285,67 @@ def test_trace_flag_builds_only_that_trace(corpus_root, tmp_path):
     assert [s.scenario_id for s in read_slice(out).scenarios] == ["ORD-1001"]
 
 
+@pytest.fixture
+def two_frame_root(corpus_root: Path) -> Path:
+    """The corpus, all production-representative, and one labeled failure in the discovery frame."""
+    with LocalBackend(root=corpus_root) as backend:
+        backend.put_trace(trace("ORD-DISC", frame="discovery"))
+        backend.put_score(
+            Label(
+                trace_id="ORD-DISC",
+                span_id=None,
+                kind="human",
+                outcome="FAIL",
+                critique="Refunded an order outside the return window.",
+                failure_mode="refund_outside_window",
+            )
+        )
+    return corpus_root
+
+
+def test_build_with_frame_reads_only_that_frames_traces(two_frame_root, tmp_path, capsys):
+    discovery, production = tmp_path / "discovery.json", tmp_path / "production.json"
+
+    assert _dataset(two_frame_root, "build", "--frame", "discovery", "--out", str(discovery)) == 0
+    discovery_summary = capsys.readouterr().out
+    argv = ["build", "--frame", "production-representative", "--out", str(production)]
+    assert _dataset(two_frame_root, *argv) == EXIT_OK
+
+    assert [s.scenario_id for s in read_slice(discovery).scenarios] == ["ORD-DISC"]
+    built = [s.scenario_id for s in read_slice(production).scenarios]
+    assert "ORD-DISC" not in built
+    assert len(built) == 4
+    assert "on 1 stored trace(s) in the discovery frame" in discovery_summary
+
+
+def test_answers_with_frame_lists_only_that_frames_failure_modes(two_frame_root, tmp_path):
+    out = tmp_path / "key.json"
+
+    assert _dataset(two_frame_root, "answers", "--frame", "discovery", "--out", str(out)) == 0
+
+    assert list(json.loads(out.read_text())["by_failure_mode"]) == ["refund_outside_window"]
+
+
+@pytest.mark.parametrize("action", ["answers", "build"])
+def test_a_frame_with_nothing_to_build_is_named_in_the_refusal(
+    corpus_root, tmp_path, capsys, action
+):
+    out = tmp_path / "out.json"
+
+    assert _dataset(corpus_root, action, "--frame", "discovery", "--out", str(out)) != EXIT_OK
+
+    assert "on 0 stored trace(s) in the discovery frame" in capsys.readouterr().err
+    assert not out.exists()
+
+
+def test_frame_is_refused_by_the_actions_that_read_no_store(capsys):
+    argv = ["dataset", "publish", "s.json", "--name", "n1", "--frame", "discovery"]
+
+    assert main(argv) != EXIT_OK
+
+    assert "does not take --frame" in capsys.readouterr().err
+
+
 # --- publish and pull, against a stubbed AgentCore account -----------------------------------
 
 

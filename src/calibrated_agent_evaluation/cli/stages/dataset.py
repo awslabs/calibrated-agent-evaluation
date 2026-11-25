@@ -6,8 +6,9 @@
 ``answers`` writes a starter answer key listing the failure modes on the human FAIL labels in
 scope. ``build`` turns each trace every rater labeled FAIL into a single-turn scenario, taking the
 expected answer from the labels and the expected tool order and assertions from the answer key.
-Both read only the trace store and run on a bare install. ``publish`` and ``pull`` talk to
-AgentCore and need the ``[agentcore]`` extra; ``publish`` writes nothing without ``--yes``.
+Both read only the trace store, narrowed by ``--trace``, ``--frame`` and ``--failure-mode``, and
+run on a bare install. ``publish`` and ``pull`` talk to AgentCore and need the ``[agentcore]``
+extra; ``publish`` writes nothing without ``--yes``.
 ``run`` holds one simulated conversation per scenario of a simulated slice and stores each as a
 trace (see :mod:`calibrated_agent_evaluation.cli.stages.dataset_run`).
 """
@@ -34,8 +35,8 @@ _SHOW = 5
 
 # Which flags each action reads; any other flag given is refused rather than silently ignored.
 _FLAGS: dict[str, frozenset[str]] = {
-    "answers": frozenset({"out", "force", "failure_mode", "trace_id"}),
-    "build": frozenset({"out", "force", "failure_mode", "trace_id", "answers"}),
+    "answers": frozenset({"out", "force", "failure_mode", "trace_id", "frame"}),
+    "build": frozenset({"out", "force", "failure_mode", "trace_id", "frame", "answers"}),
     "publish": frozenset({"slice", "name", "yes", "profile", "region"}),
     "pull": frozenset({"out", "force", "dataset_id", "dataset_version", "profile", "region"}),
     "run": frozenset(
@@ -74,6 +75,7 @@ _FLAG_NAMES = {
     "force": "--force",
     "failure_mode": "--failure-mode",
     "trace_id": "--trace",
+    "frame": "--frame",
     "answers": "--answers",
     "slice": "SLICE",
     "name": "--name",
@@ -139,14 +141,22 @@ def _refuse_existing_out(args: argparse.Namespace) -> None:
 
 
 def _store(args: argparse.Namespace) -> tuple[list[Trace], dict[str, list[Label]], list[str]]:
-    """The traces in scope, their labels, and one line per trace the scan left out."""
+    """The traces in scope (only ``--frame``'s, when given), their labels, and the scan's skips."""
     from calibrated_agent_evaluation.cli.backends import open_backend
     from calibrated_agent_evaluation.cli.scope import read_scope, skip_lines
 
+    frame = getattr(args, "frame", None)
     with open_backend(args) as backend:
         scan = read_scope(backend, args)
-        labels = {t.trace_id: list(backend.get_scores(t.trace_id)) for t in scan.traces}
-    return list(scan.traces), labels, skip_lines(scan)
+        traces = [t for t in scan.traces if not frame or t.frame == frame]
+        labels = {t.trace_id: list(backend.get_scores(t.trace_id)) for t in traces}
+    return traces, labels, skip_lines(scan)
+
+
+def _in_frame(args: argparse.Namespace) -> str:
+    """`` in the F frame`` when ``--frame`` narrowed the scope, else nothing."""
+    frame = getattr(args, "frame", None)
+    return f" in the {frame} frame" if frame else ""
 
 
 def _answers(args: argparse.Namespace) -> StageOutcome:
@@ -211,9 +221,9 @@ def _build(args: argparse.Namespace) -> StageOutcome:
         1 for s in built.scenarios if isinstance(s, PredefinedScenario) and s.expected_trajectory
     )
     summary = [
-        f"Built {n} scenario(s) from the human FAIL labels on {len(traces)} stored trace(s) and "
-        f"wrote them to {out}: {with_assertions} with assertions, {with_tools} with an expected "
-        "tool order.",
+        f"Built {n} scenario(s) from the human FAIL labels on {len(traces)} stored trace(s)"
+        f"{_in_frame(args)} and wrote them to {out}: {with_assertions} with assertions, "
+        f"{with_tools} with an expected tool order.",
     ]
     n_left = sum(len(ids) for ids in result.left_out.values())
     if n_left:
@@ -405,7 +415,7 @@ def _nothing_in_scope(
     """The refusal when nothing in scope qualifies, naming each trace left out and why."""
     from calibrated_agent_evaluation.cli.scope import scope_note
 
-    scope = scope_note(args, n_traces)
+    scope = scope_note(args, n_traces) + _in_frame(args)
     if args.failure_mode:
         refusal = (
             f"no trace-level human FAIL label with failure mode {args.failure_mode!r} on {scope} "

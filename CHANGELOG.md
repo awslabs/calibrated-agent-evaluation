@@ -58,6 +58,10 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   point and that publishing again finishes it; `publish` in the library raises that as
   `Interrupted`, a `KeyboardInterrupt` exported from `calibrated_agent_evaluation.schema.errors`.
   The interactive `probe` setup keeps its own refusal.
+- `dataset answers` and `dataset build` take `--frame`, as `score` does, and read only that
+  frame's traces; the build summary and the nothing-to-build refusal name the frame. They read
+  every labeled trace in the store, so a slice built from a shared store held scenarios from
+  traces the user did not mean to publish, and `--frame` was refused as an unknown argument.
 - The Langfuse store keeps each trace, span and label in metadata as a string that starts with
   `calibrated-agent-evaluation-json:`, so a whole-number float such as `149.0` reads back as
   written. Langfuse parsed the envelopes the library wrote as JSON and returned such numbers as

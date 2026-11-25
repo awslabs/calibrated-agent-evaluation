@@ -1391,6 +1391,12 @@ def _dataset(sub: argparse.ArgumentParser) -> None:
         help="answers, build: only the human FAIL labels with this failure mode",
     )
     sub.add_argument(
+        "--frame",
+        default=None,
+        choices=("production-representative", "discovery"),
+        help="answers, build: only the traces in this frame",
+    )
+    sub.add_argument(
         "--name",
         default=None,
         metavar="NAME",

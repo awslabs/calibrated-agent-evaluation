@@ -407,6 +407,10 @@ different expected answers, is left out and named:
 --8<-- "fixtures/expected/docs/integrate-agentcore-dataset-build.txt"
 ```
 
+`answers` and `build` read every labeled trace in the store. In a store shared with other runs,
+narrow them to the traces you mean to publish with `--frame production-representative` (or
+`discovery`), `--trace ID` or `--failure-mode NAME`.
+
 AgentCore's `Builtin.Correctness` evaluator checks the expected answer, its trajectory evaluators
 check the tool order, and `Builtin.GoalSuccessRate` checks the assertions. A scenario with no
 assertions is still published, and the goal check judges it without ground truth.
