@@ -23,6 +23,7 @@ from calibrated_agent_evaluation.cli.errors import CliError, UsageError
 
 if TYPE_CHECKING:
     from calibrated_agent_evaluation.agentcore.arms import ArmRead
+    from calibrated_agent_evaluation.agentcore.audit_report import AuditLines
     from calibrated_agent_evaluation.agentcore.audit_types import (
         AbTestClaimRecord,
         ArmAssignment,
@@ -301,32 +302,36 @@ def _root(args: argparse.Namespace) -> Path:
     return local_root(args)
 
 
+def _outcome(lines: AuditLines, exit_code: int = EXIT_OK) -> StageOutcome:
+    """The plain lines as the summary, and only the rest as the ``--explain`` detail."""
+    return StageOutcome(
+        stage="audit",
+        exit_code=exit_code,
+        summary="\n".join(lines.plain),
+        detail="\n".join(lines.explained),
+    )
+
+
 def _abtest(args: argparse.Namespace) -> StageOutcome:
     from calibrated_agent_evaluation.agentcore import optimization
-    from calibrated_agent_evaluation.agentcore.audit_report import claim_lines
+    from calibrated_agent_evaluation.agentcore.audit_report import claim_output
     from calibrated_agent_evaluation.cli.records import append_records
 
     with optimization.audit_clients(args.region, args.profile) as clients:
         record = optimization.read_ab_test(clients, str(args.ab_test_id))
     append_records(_root(args), "agentcore-abtest", [record])
-    lines = claim_lines(record)
-    return StageOutcome(
-        stage="audit", exit_code=EXIT_OK, summary="\n".join(lines[:3]), detail="\n".join(lines)
-    )
+    return _outcome(claim_output(record))
 
 
 def _recommendation(args: argparse.Namespace) -> StageOutcome:
     from calibrated_agent_evaluation.agentcore import optimization
-    from calibrated_agent_evaluation.agentcore.audit_report import recommendation_lines
+    from calibrated_agent_evaluation.agentcore.audit_report import recommendation_output
     from calibrated_agent_evaluation.cli.records import append_records
 
     with optimization.audit_clients(args.region, args.profile) as clients:
         record = optimization.read_recommendation(clients, str(args.recommendation_id))
     append_records(_root(args), "agentcore-recommendation", [record])
-    lines = recommendation_lines(record)
-    return StageOutcome(
-        stage="audit", exit_code=EXIT_OK, summary="\n".join(lines[:3]), detail="\n".join(lines)
-    )
+    return _outcome(recommendation_output(record))
 
 
 def _require_pairs(values: Sequence[str] | None) -> list[tuple[str, str]]:
@@ -367,7 +372,7 @@ def _store_ids(args: argparse.Namespace) -> tuple[set[str], str]:
 def _arms(args: argparse.Namespace) -> StageOutcome:
     from calibrated_agent_evaluation.agentcore import optimization
     from calibrated_agent_evaluation.agentcore.arms import RawTraceLog, merge_arms_read, read_arms
-    from calibrated_agent_evaluation.agentcore.audit_report import arms_lines, assigned_any
+    from calibrated_agent_evaluation.agentcore.audit_report import arms_output, assigned_any
     from calibrated_agent_evaluation.agentcore.readers import LogsInsightsReader, OmniReader
     from calibrated_agent_evaluation.agentcore.sources import (
         AgentCoreSourceConfig,
@@ -420,7 +425,7 @@ def _arms(args: argparse.Namespace) -> StageOutcome:
     missing = sorted(
         a.trace_id for a in read.assignments if a.status == "assigned" and a.trace_id not in held
     )
-    lines = arms_lines(
+    lines = arms_output(
         read_id=read.read_id,
         counts=read.counts,
         stored=stored,
@@ -431,13 +436,7 @@ def _arms(args: argparse.Namespace) -> StageOutcome:
         store=store,
     )
     # The read is stored either way: it records why each trace has no arm.
-    assigned = assigned_any(read.counts)
-    return StageOutcome(
-        stage="audit",
-        exit_code=EXIT_OK if assigned else EXIT_DOMAIN_ERROR,
-        summary="\n".join(lines[: 1 if assigned else 2]),
-        detail="\n".join(lines),
-    )
+    return _outcome(lines, EXIT_OK if assigned_any(read.counts) else EXIT_DOMAIN_ERROR)
 
 
 # --- the re-test ------------------------------------------------------------------------------
@@ -806,8 +805,11 @@ def _record_audit(
     return StageOutcome(
         stage="audit",
         exit_code=outcome.exit_code,
-        summary=outcome.summary,
-        detail=f"{outcome.detail}\nrecorded audit {audit_id} for {subject_arn}",
+        summary=(
+            f"{outcome.summary}\nRecorded audit {audit_id} (improve record {improve_id}) for "
+            f"{subject_arn}."
+        ),
+        detail=outcome.detail,
     )
 
 

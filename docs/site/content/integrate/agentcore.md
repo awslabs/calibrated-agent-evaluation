@@ -337,6 +337,9 @@ a claim record: the test's state, each arm, and every evaluator's figures as Age
 them. Bundle components and prompts are kept only as SHA-256 digests and lengths, per component
 and per top-level key, so the record shows which key the arms differ in, or that the test is an
 A/A comparison, without storing any prompt. A test that is still running is marked provisional.
+The plain output gives the test's state, the claim record's id and whatever qualifies the claim
+(provisional, with AgentCore's analysis time; an A/A comparison; no results yet); `--explain` adds
+the arms, where they differ and every evaluator's figures, each line printed once.
 
 `arms` reads the window's traces through the same source as `calibrated-agent-evaluation ingest
 --source agentcore` (pass the same `--omni` and `--rekey-sessions` flags you ingested with) and
@@ -376,7 +379,8 @@ both stores. The development set is every trace in `--development-root`, so a tr
 not hold can't be checked: `ingest --source agentcore` records each trace it refused or skipped
 under `<root>/records/agentcore-refused` (which `dump` and `load` carry), and `retest` refuses a
 development root while it lacks one of them, naming it. It stores the guard's improve record and an
-audit record of what the verdict rests on.
+audit record of what the verdict rests on, and its plain output names both, the audit id being the
+one `report --audit-id` takes.
 `report` prints that verdict beside AgentCore's claim, from stored records only:
 
 --8<-- "fixtures/expected/docs/integrate-agentcore-audit-report.txt"

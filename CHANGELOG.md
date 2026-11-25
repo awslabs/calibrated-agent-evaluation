@@ -139,6 +139,11 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   count of assigned traces the store does not hold reads the `--backend` store, so it works under
   `--backend langfuse`, and an empty store counts every assigned trace; before, both cases dropped
   the line.
+- The plain output of `audit abtest` and `audit recommendation` carries what qualifies the claim:
+  that it is provisional, with AgentCore's analysis time, an A/A comparison, or without results
+  yet. `audit arms` prints its count of assigned traces the store does not hold, and `audit
+  retest` the audit and improve record ids it stored. Each of these printed only under
+  `--explain`, and `--explain` printed the plain lines twice; it now adds only the other lines.
 
 ## [0.1.0] - 2026-11-24
 

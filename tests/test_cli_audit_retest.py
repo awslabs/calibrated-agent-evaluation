@@ -1293,6 +1293,60 @@ def test_audit_recommendation_stores_the_claim(
     assert "rec-denied" in err
 
 
+@pytest.mark.parametrize(
+    ("name", "qualifier"),
+    [
+        ("rec_failed_no_result.json", "  result: no bundle version"),
+        ("rec_system_prompt.json", None),
+    ],
+    ids=["no-result", "completed"],
+)
+def test_plain_audit_recommendation_prints_its_state_and_explain_each_line_once(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    name: str,
+    qualifier: str | None,
+) -> None:
+    from calibrated_agent_evaluation.agentcore.audit_report import recommendation_lines
+
+    monkeypatch.delenv("CALIBRATED_AGENT_EVALUATION_EXPLAIN")
+    assert _store_recommendation(tmp_path, monkeypatch, name) == EXIT_OK
+    lines = capsys.readouterr().out.splitlines()
+    [record] = load_records_of(tmp_path, "agentcore-recommendation")
+    every = recommendation_lines(record)
+    assert lines[:3] == every[:3]
+    assert (qualifier in lines) if qualifier else not any("result:" in line for line in lines)
+    assert not any(line.startswith("  input:") for line in lines)
+
+    monkeypatch.setenv("CALIBRATED_AGENT_EVALUATION_EXPLAIN", "1")
+    assert _store_recommendation(tmp_path / "explained", monkeypatch, name) == EXIT_OK
+    explained = [line for line in capsys.readouterr().out.splitlines() if line.strip()]
+    [record] = load_records_of(tmp_path / "explained", "agentcore-recommendation")
+    assert sorted(explained) == sorted(recommendation_lines(record))
+
+
+def test_plain_retest_output_names_the_audit_and_improve_ids(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    monkeypatch.delenv("CALIBRATED_AGENT_EVALUATION_EXPLAIN")
+    root = _ab_root(tmp_path, monkeypatch)
+    capsys.readouterr()
+
+    assert _retest(root, _H1(tmp_path).args(), "--verdicts", "human") == EXIT_OK
+
+    out = capsys.readouterr().out
+    [audit] = _audits(root)
+    [claim] = _claims(root)
+    recorded = (
+        f"Recorded audit {audit.audit_id} (improve record {audit.improve_id}) for "
+        f"{claim['ab_test_arn']}."
+    )
+    assert recorded in out.splitlines()
+    assert out.startswith("Fix accepted")
+    assert out.count(audit.audit_id) == 1
+
+
 def test_a_recommendation_is_retested_result_against_input(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

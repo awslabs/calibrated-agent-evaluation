@@ -60,7 +60,10 @@ def _stub_abtest(clients: Any, test: str = "abtest_stopped.json") -> list[Stubbe
     control = Stubber(clients.client("bedrock-agentcore-control"))
     doc = _fixture(test)
     data.add_response("get_ab_test", doc, {"abTestId": doc["abTestId"]})
-    for name in ("bundle_version_control.json", "bundle_version_treatment.json"):
+    treatment = (
+        "bundle_version_aa.json" if test == "abtest_aa.json" else "bundle_version_treatment.json"
+    )
+    for name in ("bundle_version_control.json", treatment):
         version = _fixture(name)
         control.add_response(
             "get_configuration_bundle_version",
@@ -99,16 +102,73 @@ def _claims(root: Path) -> list[dict[str, Any]]:
     return json.loads(path.read_text(encoding="utf-8")) if path.exists() else []
 
 
+def _printed_once(out: str, expected: list[str]) -> None:
+    """``out`` prints each of ``expected`` once and nothing else (blank lines aside)."""
+    assert sorted(line for line in out.splitlines() if line.strip()) == sorted(expected)
+
+
 def test_audit_abtest_stores_the_claim(
     tmp_path: Path, aws: Any, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    assert _run_abtest(tmp_path, monkeypatch) == EXIT_OK
+    from calibrated_agent_evaluation.agentcore.audit_report import claim_lines
+    from calibrated_agent_evaluation.cli.present import EXPLAIN_HINT
+    from calibrated_agent_evaluation.cli.records import load_records_of
+
+    monkeypatch.delenv("CALIBRATED_AGENT_EVALUATION_EXPLAIN")
+    assert _run_abtest(tmp_path, monkeypatch, "abtest_running.json") == EXIT_OK
 
     out = capsys.readouterr().out
     assert "AgentCore reported (vendor claim, not evidence)" in out
+    assert "provisional: the test is RUNNING; analysis time 2026-10-29T19:00:00+00:00" in out
+    assert "evaluator arn:" not in out
+    assert out.rstrip().endswith(EXPLAIN_HINT)
     [claim] = _claims(tmp_path)
-    assert claim["ab_test_id"] == _TEST_ID
+    assert claim["ab_test_id"] == "fixture-abtest-running"
     assert "F036-CANARY-PROMPT" not in json.dumps(claim)
+
+    monkeypatch.setenv("CALIBRATED_AGENT_EVALUATION_EXPLAIN", "1")
+    assert _run_abtest(tmp_path / "explained", monkeypatch, "abtest_running.json") == EXIT_OK
+    [record] = load_records_of(tmp_path / "explained", "agentcore-abtest")
+    _printed_once(capsys.readouterr().out, claim_lines(record))
+
+
+@pytest.mark.parametrize(
+    ("test", "qualifier"),
+    [
+        ("abtest_aa.json", "A/A comparison: both arms' bundle versions have identical components"),
+        (
+            "abtest_not_started.json",
+            "AgentCore reported no results (status ACTIVE, execution NOT_STARTED)",
+        ),
+        ("abtest_stopped.json", None),
+    ],
+    ids=["a-a", "no-results", "stopped"],
+)
+def test_plain_audit_abtest_prints_what_qualifies_the_claim_and_explain_each_line_once(
+    tmp_path: Path,
+    aws: Any,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    test: str,
+    qualifier: str | None,
+) -> None:
+    from calibrated_agent_evaluation.agentcore.audit_report import claim_lines
+    from calibrated_agent_evaluation.cli.records import load_records_of
+
+    monkeypatch.delenv("CALIBRATED_AGENT_EVALUATION_EXPLAIN")
+    assert _run_abtest(tmp_path, monkeypatch, test) == EXIT_OK
+    out = capsys.readouterr().out
+    [record] = load_records_of(tmp_path, "agentcore-abtest")
+    lines = out.splitlines()
+    assert lines[:3] == claim_lines(record)[:3]
+    if qualifier is not None:
+        assert f"  {qualifier}" in lines
+    assert not any(line.startswith("  arm ") for line in lines)
+
+    monkeypatch.setenv("CALIBRATED_AGENT_EVALUATION_EXPLAIN", "1")
+    assert _run_abtest(tmp_path / "explained", monkeypatch, test) == EXIT_OK
+    [record] = load_records_of(tmp_path / "explained", "agentcore-abtest")
+    _printed_once(capsys.readouterr().out, claim_lines(record))
 
 
 def test_audit_abtest_on_a_missing_test_exits_one(
@@ -403,6 +463,37 @@ def _assigned_ids(root: Path) -> list[str]:
     return sorted(a["trace_id"] for a in _assignments(root) if a["status"] == "assigned")
 
 
+def test_plain_audit_arms_prints_the_counts_and_the_store_check_and_explain_each_line_once(
+    tmp_path: Path,
+    aws: Any,
+    monkeypatch: pytest.MonkeyPatch,
+    readers: type[_FakeReader],
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    from calibrated_agent_evaluation.cli.present import EXPLAIN_HINT
+
+    monkeypatch.delenv("CALIBRATED_AGENT_EVALUATION_EXPLAIN")
+    assert _run_abtest(tmp_path, monkeypatch) == EXIT_OK
+    monkeypatch.setattr(
+        optimization, "audit_clients", lambda region=None, profile=None: _NoClients()
+    )
+    capsys.readouterr()
+
+    assert _arms(tmp_path, "--rekey-sessions") == EXIT_OK
+    plain = capsys.readouterr().out.splitlines()
+    assert plain[0].startswith("arms read arms-")
+    assert "5 trace(s) assigned to C and 4 to T1, 5 refused; 16 assignment(s) stored" in plain[0]
+    assert plain[1].startswith("  9 assigned trace id(s) not in this root's trace store")
+    assert plain[2:] == [EXPLAIN_HINT]
+
+    monkeypatch.setenv("CALIBRATED_AGENT_EVALUATION_EXPLAIN", "1")
+    assert _arms(tmp_path, "--rekey-sessions") == EXIT_OK
+    explained = [line for line in capsys.readouterr().out.splitlines() if line.strip()]
+    assert len(explained) == len(set(explained))
+    assert explained[1] == plain[1]
+    assert "  C: 5 trace(s), 2 runtime session(s), 1 without a session" in explained
+
+
 def test_arms_into_an_empty_store_counts_every_assigned_id_as_missing(
     tmp_path: Path,
     aws: Any,
@@ -421,7 +512,8 @@ def test_arms_into_an_empty_store_counts_every_assigned_id_as_missing(
     out = capsys.readouterr().out
     ids = _assigned_ids(tmp_path)
     assert len(ids) == 9
-    assert "9 assigned trace id(s) not in this root's trace store (read path " in out
+    # Printed once, though the read's plain and explained lines both reach --explain output.
+    assert out.count("9 assigned trace id(s) not in this root's trace store (read path ") == 1
     assert ", ".join(ids) in out
     # Counting reads the store; it does not create one.
     assert not (tmp_path / "store.sqlite3").exists()
