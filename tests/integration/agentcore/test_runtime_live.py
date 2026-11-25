@@ -10,13 +10,20 @@ budget. They also need these variables, and are skipped, naming the unset ones, 
 or account ID is written here.
 
 - ``CALIBRATED_AGENT_EVALUATION_AGENTCORE_RUNTIME_ARN``: a runtime that accepts AWS IAM (SigV4)
-  calls. Its ``DEFAULT`` endpoint, the one the live-test role names, is invoked once by each test, a
-  billed call.
+  calls. Its endpoint is invoked once by each test, a billed call.
+- ``CALIBRATED_AGENT_EVALUATION_AGENTCORE_ENDPOINT``: that endpoint, the one the live-test role
+  names (``DEFAULT`` when unset).
 - ``CALIBRATED_AGENT_EVALUATION_AGENTCORE_PAYLOAD_FORMAT``: the named payload format the runtime
   reads, such as ``agentcore_sse``.
 - ``CALIBRATED_AGENT_EVALUATION_AGENTCORE_QUESTION``: the question sent.
 - ``CALIBRATED_AGENT_EVALUATION_AGENTCORE_EXPECTED_AGENTS``: the executor's test only; the agents
   that question drives, comma-separated. The trace's span agents must be exactly these.
+
+Run the suite once per cell: a split and a unified runtime (spans in ``aws/spans``, or in the
+``spans`` stream of the runtime's own group), single- and multi-agent, each with its own
+endpoint, runtime ARN and expected agents. A unified runtime needs ``logs:PutResourcePolicy`` on
+its execution role or its spans still go to ``aws/spans``, so check where a cell's spans landed
+before trusting its pass.
 
 The executor's test needs the AgentCore span reader,
 ``calibrated_agent_evaluation.agentcore.AgentCoreSpanReader``, too, and is skipped, naming it, if
@@ -40,9 +47,10 @@ RUNTIME_ARN = "CALIBRATED_AGENT_EVALUATION_AGENTCORE_RUNTIME_ARN"
 PAYLOAD_FORMAT = "CALIBRATED_AGENT_EVALUATION_AGENTCORE_PAYLOAD_FORMAT"
 QUESTION = "CALIBRATED_AGENT_EVALUATION_AGENTCORE_QUESTION"
 EXPECTED_AGENTS = "CALIBRATED_AGENT_EVALUATION_AGENTCORE_EXPECTED_AGENTS"
+ENDPOINT = "CALIBRATED_AGENT_EVALUATION_AGENTCORE_ENDPOINT"
 
-# The endpoint the live-test role allows invoking.
-_QUALIFIER = "DEFAULT"
+# The endpoint the live-test role allows invoking: the cell's, else the role's default.
+_QUALIFIER = os.environ.get(ENDPOINT, "").strip() or "DEFAULT"
 
 
 def _required(*names: str) -> list[str]:
@@ -106,9 +114,10 @@ def test_a_live_sigv4_runtime_run_returns_an_owned_trace_with_the_expected_agent
     assert {span.agent for span in trace.spans} == expected_agents
     [record] = executor.run_records
     assert record.trace_id == trace.trace_id
-    # The trace names the runtime session the agent ran under, the one the run record kept; the
-    # span reader only returns a tree whose spans all carry that session.
+    # The trace names the runtime session the agent ran under: the session.id CloudWatch holds on
+    # the run's /invocations server span, read here from the raw records of both span groups.
     assert trace.session_id is not None
+    assert trace.session_id == _recorded_session(clients, target, record)
     assert trace.session_id == record.session_id
     assert record.runtime_version
     assert record.runtime_version_source == "endpoint"
@@ -119,6 +128,30 @@ def test_a_live_sigv4_runtime_run_returns_an_owned_trace_with_the_expected_agent
         trace.trace_id
     ]
     assert live_budget.used > used_before, "the invocation must count against the budget"
+
+
+def _recorded_session(clients: Any, target: Any, record: Any) -> str | None:
+    """The runtime session CloudWatch recorded for the run, from its raw span records."""
+    from datetime import datetime, timedelta
+
+    from calibrated_agent_evaluation.agentcore.arms import runtime_session_id
+    from calibrated_agent_evaluation.agentcore.sources import AgentCoreSourceConfig, TimeWindow
+    from calibrated_agent_evaluation.agentcore.span_groups import (
+        read_span_groups_from_store,
+        runtime_log_group_for_arn,
+    )
+
+    slack = timedelta(seconds=60)
+    window = TimeWindow(
+        start=(datetime.fromisoformat(record.started_at) - slack).isoformat(),
+        end=(datetime.fromisoformat(record.ended_at) + slack).isoformat(),
+    )
+    group = runtime_log_group_for_arn(target.runtime_arn, target.qualifier)
+    config = AgentCoreSourceConfig(
+        runtime=target.runtime_arn.rsplit("/", 1)[-1], window=window, log_group=group
+    )
+    read = read_span_groups_from_store(clients.client("logs"), group, config, record.w3c_trace_id)
+    return runtime_session_id({"resourceSpans": [{"scopeSpans": [{"spans": read.spans}]}]})
 
 
 # The most attempts the live probe's one prompt may send, and so the most billed calls it may make.

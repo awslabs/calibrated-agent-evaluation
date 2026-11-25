@@ -105,6 +105,13 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   own group, and the ingest reported `0 ingested` with exit 0 over windows with traffic. The
   runtime's group is found from `--runtime` with `logs:DescribeLogGroups`; no match, or two, is
   refused (`AgentCoreLogGroupUnresolved`). A window that holds no trace names the groups it read.
+- The per-run span reader (`AgentCoreSpanReader`, which `generate --run` and `dataset run` use)
+  reads a run's spans and content from `aws/spans` and from the runtime's own log group for the
+  endpoint invoked, on both its index read and its log-store check, and merges them. Every run on
+  a unified runtime failed after its billed invocation and the 300 s wait, and a run that called a
+  Gateway on one failed with no agent tree, since only the Gateway's spans were in `aws/spans`. It
+  refuses a `runtime_arn` that is not a runtime ARN, and a run with no spans is refused naming the
+  groups read and unified telemetry as a cause.
 - The Langfuse store keeps each trace, span and label in metadata as a string that starts with
   `calibrated-agent-evaluation-json:`, so a whole-number float such as `149.0` reads back as
   written. Langfuse parsed the envelopes the library wrote as JSON and returned such numbers as

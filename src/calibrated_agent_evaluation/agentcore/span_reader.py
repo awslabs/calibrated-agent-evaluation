@@ -11,7 +11,10 @@ or raises a typed :class:`~calibrated_agent_evaluation.agentcore.errors.AgentCor
 return a partial or empty result.
 
 It is a by-id sibling of the window readers and reuses them: the window-ingest AWS drivers
-(``run_omni_query`` / ``run_logs_insights`` + the row decoders), the ``adot_to_otlp`` content
+(``run_omni_query`` and the row decoders, and on the Logs Insights path the span-group reads of
+:mod:`~calibrated_agent_evaluation.agentcore.span_groups`, which read ``aws/spans`` and the
+runtime's own group ``/aws/bedrock-agentcore/runtimes/<runtime id>-<qualifier>``), the
+``adot_to_otlp`` content
 re-home, and the window ingest's own normalization seam (write the assembled OTLP to a temporary
 ``.otlp.json`` and run it through ``detect_source`` → ``normalize``, which detects the Strands
 grammar and keys every span to the Calibrated Agent Evaluation trace id). The net-new code is the
@@ -50,12 +53,16 @@ from calibrated_agent_evaluation.agentcore.errors import (
 from calibrated_agent_evaluation.agentcore.readers import (
     decode_content_row,
     decode_span_row,
-    read_trace_events,
     require_otel_trace_id,
-    run_logs_insights,
     run_omni_query,
 )
 from calibrated_agent_evaluation.agentcore.sources import AgentCoreSourceConfig, TimeWindow
+from calibrated_agent_evaluation.agentcore.span_groups import (
+    SHARED_SPANS_GROUP,
+    read_span_groups,
+    read_span_groups_from_store,
+    runtime_log_group_for_arn,
+)
 from calibrated_agent_evaluation.ingest.detect import detect_source
 from calibrated_agent_evaluation.normalize import normalize
 
@@ -66,11 +73,6 @@ if TYPE_CHECKING:
 
 _OMNI_SERVICE = "cloudwatchomni"
 _LOGS_SERVICE = "logs"
-# Transaction Search writes every runtime's spans into this one shared CloudWatch Logs group.
-_SPANS_LOG_GROUP = "aws/spans"
-# The charset an AgentCore runtime name may use; the (functionally unused) config runtime field is
-# sanitized to it so AgentCoreSourceConfig construction does not reject an odd runtime-arn tail.
-_RUNTIME_NAME_CHARS = frozenset("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789._-")
 # Measured live: a run's spans land within about ten seconds, but its content records can trail
 # them in the Logs Insights index for minutes (156s from invoke to a whole tree on the Logs Insights
 # path). The default leaves room for that, and polls every ten seconds so a billed Omni read stays
@@ -115,23 +117,6 @@ def _require_w3c(trace_id: str) -> str:
     return require_otel_trace_id(trace_id)
 
 
-def _safe_runtime(runtime_arn: str) -> str:
-    """A charset-safe runtime name for the config (functionally unused by the by-id read)."""
-    tail = runtime_arn.rsplit("/", 1)[-1].rsplit(":", 1)[-1]
-    safe = "".join(c for c in tail if c in _RUNTIME_NAME_CHARS)
-    return safe or "runtime"
-
-
-def _objects(records: list[Any], w3c: str) -> list[dict[str, Any]]:
-    """The decoded records, refusing any that is not a JSON object rather than crashing on it."""
-    if any(not isinstance(record, dict) for record in records):
-        raise AgentCoreError(
-            f"a Logs Insights record for run {w3c!r} was not a JSON object; the read is refused "
-            "rather than guessed at"
-        )
-    return records
-
-
 def _mapping(value: Any) -> dict[str, Any]:
     return value if isinstance(value, dict) else {}
 
@@ -140,16 +125,6 @@ def _session_id(span: dict[str, Any]) -> str | None:
     """The ``session.id`` attribute of a decoded span (attributes are a dict in these records)."""
     value = _mapping(span.get("attributes")).get("session.id")
     return value if isinstance(value, str) and value else None
-
-
-def _content_log_groups(span: dict[str, Any]) -> list[str]:
-    """The runtime's own ``otel-rt-logs`` content group(s), from the span's resource attribute."""
-    names = _mapping(_mapping(span.get("resource")).get("attributes")).get("aws.log.group.names")
-    if isinstance(names, str):
-        return [names]
-    if isinstance(names, list):
-        return [n for n in names if isinstance(n, str) and n]
-    return []
 
 
 class _NoAgentTree(AgentCoreError):
@@ -225,10 +200,12 @@ class AgentCoreSpanReader:
     Built from the same :class:`~calibrated_agent_evaluation.agentcore.session.AwsClients` as the
     executor, so its billed reads count against the shared budget and a guard's refusal (for example
     :class:`~calibrated_agent_evaluation.agentcore.errors.BilledCallBudgetExceeded`) propagates to
-    the caller. The read path is the Logs Insights group ``aws/spans`` by default, or CloudWatch
-    Omni when ``use_omni=True`` (Omni needs no domain, so the path is an explicit flag, as in the
-    window ingest). The Logs Insights path needs ``logs:StartQuery``, ``logs:GetQueryResults`` and
-    ``logs:FilterLogEvents`` on ``aws/spans`` and on the runtime's own log group.
+    the caller. The read path is Logs Insights by default, or CloudWatch Omni when
+    ``use_omni=True`` (Omni needs no domain, so the path is an explicit flag, as in the window
+    ingest). The Logs Insights path reads ``aws/spans`` and the runtime's own log group, named from
+    the query's ``runtime_arn`` and ``qualifier``, and merges them, since a run's spans are in one,
+    the other or both by the runtime's telemetry layout. It needs ``logs:StartQuery``,
+    ``logs:GetQueryResults`` and ``logs:FilterLogEvents`` on both groups.
     """
 
     def __init__(
@@ -282,8 +259,14 @@ class AgentCoreSpanReader:
                 f"(started_at={query.started_at!r}, ended_at={query.ended_at!r})"
             ) from exc
         window = TimeWindow(start=(started - slack).isoformat(), end=(ended + slack).isoformat())
+        # The runtime's own group, named from the run's runtime and endpoint: under unified
+        # telemetry the run's spans are only there. A malformed ARN is refused before any read.
+        runtime_group = runtime_log_group_for_arn(query.runtime_arn, query.qualifier)
         config = AgentCoreSourceConfig(
-            runtime=_safe_runtime(query.runtime_arn), window=window, omni=self._use_omni
+            runtime=query.runtime_arn.rsplit("/", 1)[-1],
+            window=window,
+            omni=self._use_omni,
+            log_group=runtime_group,
         )
         deadline = time.monotonic() + self._settle_deadline_seconds
         previous: tuple[int, int] | None = None
@@ -325,13 +308,7 @@ class AgentCoreSpanReader:
                 if not_settled is not None:
                     raise not_settled
                 if not spans:
-                    raise AgentCoreSettlingLag(
-                        f"no spans for run {w3c!r} within {self._settle_deadline_seconds:g}s. "
-                        "Check that the invocation's trace context was sampled: a traceparent "
-                        "without the 01 sampled flag makes the runtime record no agent spans, even "
-                        "though its content logs still land. Otherwise the telemetry has not "
-                        "settled yet. Refused rather than returned empty"
-                    )
+                    raise AgentCoreSettlingLag(self._no_spans(w3c, config))
                 raise AgentCoreSettlingLag(
                     f"run {w3c!r} was still changing at the {self._settle_deadline_seconds:g}s "
                     f"deadline ({len(spans)} spans, {len(content)} content records on the last "
@@ -340,6 +317,23 @@ class AgentCoreSpanReader:
                 )
             previous = signature
             time.sleep(self._poll_interval_seconds)
+
+    def _no_spans(self, w3c: str, config: AgentCoreSourceConfig) -> str:
+        """The refusal for a run none of whose spans was read, naming where it looked."""
+        where = (
+            "CloudWatch Omni's traces.default"
+            if self._use_omni
+            else f"{SHARED_SPANS_GROUP} or {config.log_group}"
+        )
+        return (
+            f"no spans for run {w3c!r} in {where} within {self._settle_deadline_seconds:g}s. "
+            "Check that the invocation's trace context was sampled: a traceparent without the 01 "
+            "sampled flag makes the runtime record no agent spans, even though its content logs "
+            "still land. Under unified telemetry, the runtime's spans go to the spans stream of "
+            "its own log group for the endpoint invoked, so check that the run's qualifier names "
+            "that endpoint. Otherwise the telemetry has not settled yet. Refused rather than "
+            "returned empty"
+        )
 
     def _assemble(
         self, spans: list[dict[str, Any]], content: list[dict[str, Any]], trace_id: str, w3c: str
@@ -392,26 +386,28 @@ class AgentCoreSpanReader:
         self, config: AgentCoreSourceConfig, w3c: str
     ) -> tuple[list[dict[str, Any]], list[dict[str, Any]], set[str]]:
         client = self._clients.client(_LOGS_SERVICE)
-        # Both queries filter to this run inside Logs Insights, so the shared aws/spans group is
-        # read for one trace, not every runtime's spans in the window. The content read runs
-        # without the window ingest's empty-read cross-check: inside a poll, a content index that
+        runtime_group = config.log_group
+        if runtime_group is None:  # read_spans always names it; a direct caller must too
+            raise AgentCoreError("a run's Logs Insights read needs the runtime's own log group")
+        # Every query filters to this run inside Logs Insights, so the shared aws/spans group is
+        # read for one trace, not every runtime's spans in the window. The run's spans are in
+        # aws/spans (split telemetry), in the runtime's own group (unified), or in both (a run that
+        # calls a Gateway, whose spans stay in aws/spans); the reads merge them. The content read
+        # runs without the window ingest's empty-read cross-check: inside a poll, an index that
         # has not caught up is a reason to poll again, not an error.
-        spans = _objects(run_logs_insights(client, _SPANS_LOG_GROUP, config, trace_id=w3c), w3c)
-        sessions = {sid for span in spans if (sid := _session_id(span)) is not None}
-        content: list[dict[str, Any]] = []
-        for group in sorted({g for span in spans for g in _content_log_groups(span)}):
-            content.extend(_objects(run_logs_insights(client, group, config, trace_id=w3c), w3c))
+        index = read_span_groups(client, runtime_group, config, trace_id=w3c)
+        sessions = {sid for span in index.spans if (sid := _session_id(span)) is not None}
         # The log store has a run's records seconds after it ends; the index serves them in batches
         # minutes apart (observed live: 9 of 25 spans for two polls in a row while the store held
         # all 25), so the index read is only trusted once it matches the store.
-        store_spans = read_trace_events(client, _SPANS_LOG_GROUP, config, w3c)
-        store_content = sum(
-            len(read_trace_events(client, group, config, w3c))
-            for group in sorted({g for span in store_spans for g in _content_log_groups(span)})
-        )
-        if _span_ids(spans) != _span_ids(store_spans) or len(content) != store_content:
-            raise _IndexBehindStore((len(spans), len(content)), (len(store_spans), store_content))
-        return spans, content, sessions
+        store = read_span_groups_from_store(client, runtime_group, config, w3c)
+        if _span_ids(index.spans) != _span_ids(store.spans) or len(index.content) != len(
+            store.content
+        ):
+            raise _IndexBehindStore(
+                (len(index.spans), len(index.content)), (len(store.spans), len(store.content))
+            )
+        return index.spans, index.content, sessions
 
     def _normalize(self, otlp: dict[str, Any], trace_id: str) -> list[Span]:
         """Normalize the assembled OTLP through the window ingest's seam, keyed to the trace id.

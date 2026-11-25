@@ -244,8 +244,10 @@ each run.
 Live runs read each run's span tree from AgentCore Observability with the per-run span reader,
 `calibrated_agent_evaluation.agentcore.AgentCoreSpanReader`, which `calibrated-agent-evaluation
 generate` builds from the same clients as the executor. It finds the run by its trace ID, waits for
-the telemetry to settle, and returns the whole tree or refuses the run; a run whose trace context
-was not sampled records no spans, so it is refused, naming that cause. The window ingest,
+the telemetry to settle, and returns the whole tree or refuses the run. A run with no spans in
+`aws/spans` or in the runtime's own log group is refused naming both groups and the causes to
+check: a trace context that was not sampled records no spans, and a unified runtime writes its
+spans to the group of the endpoint invoked. The window ingest,
 `calibrated-agent-evaluation ingest --source agentcore`, is a separate reader for a time window.
 
 From Python, build an `AgentCoreRuntimeExecutor` from a `RuntimeTarget` and run
