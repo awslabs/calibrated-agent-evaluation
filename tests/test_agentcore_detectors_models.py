@@ -255,9 +255,19 @@ def test_a_recorded_call_replays_with_its_model_stamp(tmp_path: Path) -> None:
 
     (entry,) = _entries(path)
     assert entry["model"] == {"id": "m-1", "config": {"temperature": 0.0}}
+    # The whole stream is recorded, as Bedrock sent it, stop reason and usage included.
     assert entry["response"]["events"] == [
-        {"contentBlockDelta": {"delta": {"text": "the recor"}}},
-        {"contentBlockDelta": {"delta": {"text": "ded answer"}}},
+        {"messageStart": {"role": "assistant"}},
+        {"contentBlockDelta": {"contentBlockIndex": 0, "delta": {"text": "the recor"}}},
+        {"contentBlockDelta": {"contentBlockIndex": 0, "delta": {"text": "ded answer"}}},
+        {"contentBlockStop": {"contentBlockIndex": 0}},
+        {"messageStop": {"stopReason": "end_turn"}},
+        {
+            "metadata": {
+                "usage": {"inputTokens": 11, "outputTokens": 6, "totalTokens": 17},
+                "metrics": {"latencyMs": 0},
+            }
+        },
     ]
 
     replayer = _wrap(
