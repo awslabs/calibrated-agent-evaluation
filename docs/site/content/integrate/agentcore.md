@@ -126,7 +126,10 @@ line says the window was read young and when to read it again. A young window th
 reports `0 ingested` with that line. With `--omni`, each read is two billed queries.
 
 `--with-scores` also stores AgentCore's evaluator results for the window's traces as advisory
-labels. The ingest reads the traces and every result before it writes anything. An online
+labels, each naming the evaluator that gave it (its ARN) as the label's rater, so two evaluators
+on one trace read as two raters. Labels ingested before the rater was recorded carry none, and
+ingesting their window again into the same store adds a second label for each result: ingest
+into a fresh store. The ingest reads the traces and every result before it writes anything. An online
 evaluation scores a session once it has been idle for its session timeout, so a result lands after
 its trace: the ingest reads results up to `--until` plus
 `CALIBRATED_AGENT_EVALUATION_AGENTCORE_SCORE_WAIT_SECONDS` (1,200 by default, a 15-minute session

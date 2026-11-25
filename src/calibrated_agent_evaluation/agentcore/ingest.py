@@ -149,6 +149,15 @@ def _note_rekeys(report: IngestReport, rekeyed: dict[str, str]) -> IngestReport:
     return dataclasses.replace(report, results=results)
 
 
+def _evaluator_rater(result: dict[str, Any]) -> str | None:
+    """The rater an evaluator result names: its evaluator's ARN, else its name; ``None`` if none."""
+    for key in ("evaluatorArn", "evaluatorId", "evaluatorName"):
+        value = result.get(key)
+        if isinstance(value, str) and value.strip():
+            return value.strip()
+    return None
+
+
 def _ingest_scores(
     results: list[dict[str, Any]],
     *,
@@ -186,6 +195,9 @@ def _ingest_scores(
         except (AgentCoreScoreIncomplete, AgentCoreNoPassDirection):
             failed += 1
             continue
+        # Name the evaluator that gave the verdict, so two evaluators on one trace read as two
+        # raters. Set here rather than in result_to_label, which other readers of results share.
+        label = label.model_copy(update={"rater_id": _evaluator_rater(result)})
         known = seen.get(label.trace_id)
         if known is None:
             known = {label_identity(existing) for existing in backend.get_scores(label.trace_id)}

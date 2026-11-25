@@ -129,6 +129,34 @@ def test_with_scores_stores_advisory_labels(tmp_path: Any) -> None:
     labels = backend.get_scores("t-1")
     assert len(labels) == 1
     assert labels[0].kind == "llm-judge"
+    # The label names the evaluator that gave it.
+    assert labels[0].rater_id == _score()["evaluatorArn"]
+
+
+def test_labels_from_two_evaluators_carry_distinct_rater_ids(tmp_path: Any) -> None:
+    backend = LocalBackend(root=str(tmp_path / "store"))
+    helpfulness = {
+        **_score(),
+        "evaluatorArn": "arn:aws:bedrock-agentcore:us-west-2:111122223333:evaluator/helpfulness",
+        "evaluatorName": "helpfulness",
+    }
+    ingest_agentcore(
+        _FakeSource([_trace("t-1")], scores=[_score(), helpfulness]),
+        backend=backend,
+        with_scores=True,
+    )
+    raters = sorted(label.rater_id or "" for label in backend.get_scores("t-1"))
+    assert raters == sorted([_score()["evaluatorArn"], helpfulness["evaluatorArn"]])
+
+
+def test_a_result_naming_no_evaluator_records_no_rater(tmp_path: Any) -> None:
+    backend = LocalBackend(root=str(tmp_path / "store"))
+    anonymous = {k: v for k, v in _score().items() if k not in ("evaluatorArn", "evaluatorName")}
+    ingest_agentcore(
+        _FakeSource([_trace("t-1")], scores=[anonymous]), backend=backend, with_scores=True
+    )
+    [label] = backend.get_scores("t-1")
+    assert label.rater_id is None
 
 
 def test_without_scores_no_label_is_stored(tmp_path: Any) -> None:

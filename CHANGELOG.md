@@ -105,6 +105,10 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   own group, and the ingest reported `0 ingested` with exit 0 over windows with traffic. The
   runtime's group is found from `--runtime` with `logs:DescribeLogGroups`; no match, or two, is
   refused (`AgentCoreLogGroupUnresolved`). A window that holds no trace names the groups it read.
+- Labels `ingest --source agentcore --with-scores` stores name the evaluator that gave them as
+  their `rater_id` (its ARN), so two evaluators on one trace are two raters. Labels ingested
+  before carry no rater, and ingesting their window again into the same store adds a second
+  label for each result: re-ingest into a fresh store (a new `--root`, or a new Langfuse project).
 - `ingest --source agentcore --with-scores` reads evaluator results up to `--until` plus
   `CALIBRATED_AGENT_EVALUATION_AGENTCORE_SCORE_WAIT_SECONDS` (1,200 by default), never past now,
   and prints how many labels it stored, already held, dropped and failed, and until when late
