@@ -279,14 +279,33 @@ def test_a_last_reply_that_is_a_json_object_is_stored_as_that_object() -> None:
 
     def agent(turn: ConversationTurn, history: list[dict[str, Any]]) -> Trace:
         trace = SpanAgent()(turn, history)
-        return trace.model_copy(update={"output": {"answer": reply}})
+        # An executor stores the reply as the shared normalizer decodes it.
+        return trace.model_copy(update={"output": as_object(reply)})
 
-    run = _run(ScriptedUser([UserTurn(message=None, stop=True)]), agent)
+    user = ScriptedUser([UserTurn(message=None, stop=True)])
+    run = _run(user, agent)
     trace = _assemble(run)
 
-    # Decoded as the shared normalizer decodes an agent's reply, the way ingest stores it.
+    # The user and the transcript get the reply as JSON with its keys; the output is the object.
+    assert user.heard == [reply]
+    assert run.transcript[1]["text"] == reply
     assert trace.output == {"refund": "denied", "reason": "outside the 30-day window"}
     assert trace.output == as_object(reply)
+
+
+def test_a_reply_that_is_prose_reaches_the_user_and_the_transcript_as_written() -> None:
+    reply = "Sorry, that order is outside the 30-day window."
+
+    def agent(turn: ConversationTurn, history: list[dict[str, Any]]) -> Trace:
+        trace = SpanAgent()(turn, history)
+        return trace.model_copy(update={"output": as_object(reply)})
+
+    user = ScriptedUser([UserTurn(message=None, stop=True)])
+    run = _run(user, agent)
+
+    assert user.heard == [reply]
+    assert run.transcript[1]["text"] == reply
+    assert _assemble(run).output == {"answer": reply}
 
 
 def test_a_failing_end_hook_does_not_hide_the_conversations_own_failure(

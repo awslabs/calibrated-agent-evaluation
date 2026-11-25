@@ -63,6 +63,10 @@ Simulator = Literal["strands", "agentcore"]
 _USER = "user"
 _AGENT = "assistant"
 
+#: The keys a reply that is prose is stored under: the shared normalizer's, and the one an
+#: outcome-only reply keeps.
+_PROSE_KEYS = frozenset({"answer", "text"})
+
 # How a runtime session's stop ended, as the Runtime executor's ``end_conversation`` returns it,
 # and the sentence a failed conversation's error ends with. Any other return adds nothing.
 _SESSION_ENDS: Mapping[str, str] = {
@@ -262,7 +266,7 @@ def run_simulated_conversation(
     Args:
         user: The simulated user.
         agent_turn: Runs one agent turn and returns its trace; the reply is read off the trace's
-            text output.
+            output with :func:`reply_text`.
         conversation_id: Names the conversation.
         opening: The first customer message.
         max_turns: The most agent turns, at least 1.
@@ -362,8 +366,9 @@ def assemble_conversation_trace(
         frame=frame,
         ownership="probed" if probed else "owned",
         input=conversation_input,
-        # The agent's last reply, not a customer's goodbye that may follow it, decoded as ingest
-        # decodes an agent's reply.
+        # The agent's last reply, not a customer's goodbye that may follow it, decoded from the
+        # text it sent as ingest decodes a reply, so a JSON object reply is stored as that object,
+        # as a single-turn run stores it.
         output=as_object(next(m["text"] for m in reversed(run.transcript) if m["role"] == _AGENT)),
         taxonomy_cell=dict(taxonomy_cell),
         spans=spans,
@@ -392,20 +397,30 @@ def conversation_trace_id(
 
 
 def reply_text(trace: Trace) -> str:
-    """The agent's reply for one turn, read off its trace's text output.
+    """The agent's reply for one turn as the text it sent, read back off its trace's output.
 
-    The normalized output is a dict whose shape depends on what the agent emitted, so every string
-    value is joined in key order rather than one key being assumed. An output with no text is
-    refused: the simulated user would otherwise answer an empty message.
+    An executor stores a reply decoded by the shared normalizer: prose under one key (``answer``,
+    or ``text`` for an outcome-only reply), and a reply that was a JSON object as that object.
+    Prose comes back as written. An object comes back as its JSON, every key kept, so the
+    transcript and the simulated user see what the agent sent, and decoding the text again gives
+    the object a single-turn run of the same reply stores. An output with no text is refused: the
+    simulated user would otherwise answer an empty message.
 
     Raises:
         SynthError: The trace carries no text output.
     """
-    texts = [str(value) for _key, value in sorted(trace.output.items()) if isinstance(value, str)]
-    text = "\n".join(t for t in texts if t.strip())
+    output = trace.output
+    if len(output) == 1:
+        [(key, value)] = output.items()
+        if key in _PROSE_KEYS and isinstance(value, str):
+            return _non_empty(value, trace.trace_id)
+    return _non_empty(json.dumps(output, ensure_ascii=False) if output else "", trace.trace_id)
+
+
+def _non_empty(text: str, trace_id: str) -> str:
     if not text.strip():
         raise SynthError(
-            f"the agent's turn on trace {trace.trace_id!r} carried no text output, so the "
+            f"the agent's turn on trace {trace_id!r} carried no text output, so the "
             "conversation cannot continue"
         )
     return text

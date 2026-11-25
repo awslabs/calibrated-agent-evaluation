@@ -271,6 +271,11 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   counts those runs. It stopped each session as soon as the reply was read, which ended the
   runtime before it sent the run's last spans, so AWS kept traces without their root span.
   `RuntimeProbeAdapter` takes `span_wait_seconds` and `span_poll_seconds`.
+- A simulated multi-turn conversation (`generate --multi-turn`, `dataset run`) whose agent replies
+  with a JSON object keeps that reply as JSON, every key with it, in its stored transcript and in
+  the message the simulated user answers, and stores a last reply that is a JSON object as that
+  object, as a single run does. It joined the object's string values in key order, so the keys
+  were lost and the stored output was that joined text under `answer`.
 
 ## [0.1.0] - 2026-11-24
 
