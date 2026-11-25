@@ -483,6 +483,41 @@ def test_an_unchanged_slice_is_reported_unchanged_only_while_the_draft_matches_i
     refill.done()
 
 
+def test_a_slice_of_an_older_version_is_published_as_a_new_version_saying_the_newest_differs(
+    aws, tmp_path, capsys
+):
+    from agentcore_dataset_stubs import DATASET_ID, a_slice, pointer
+    from calibrated_agent_evaluation.agentcore.datasets_codec import content_digest
+
+    # The slice is unchanged since version 1, and version 2 holds other examples.
+    path = tmp_path / "slice.json"
+    write_slice(path, a_slice(2, published=pointer("1", digest=content_digest(a_slice(2)))))
+    argv = ["dataset", "publish", str(path), "--name", "orderbot_regressions"]
+    argv += ["--region", "us-west-2"]
+
+    planned = aws.account()
+    planned.existing().versions(2, 1)
+    assert main(argv) == EXIT_OK
+    out = capsys.readouterr().out
+    assert (
+        f"creates a new version of dataset 'orderbot_regressions' ({DATASET_ID}): the dataset's "
+        "newest version, 2, differs from version 1, which this slice records" in out
+    )
+    assert "refills" not in out
+    planned.done()
+
+    published = aws.account()
+    published.existing().versions(2, 1).examples([{"exampleId": "other-0"}])
+    published.delete(1).get("ACTIVE", count=0).add(2).get("ACTIVE", count=2)
+    published.version("3").get("ACTIVE").versions(3, 2, 1)
+    assert main([*argv, "--yes"]) == EXIT_OK
+    assert "as version 3 of dataset orderbot_regressions" in capsys.readouterr().out
+    recorded = read_slice(path).published
+    assert recorded is not None
+    assert recorded.version == "3"
+    published.done()
+
+
 def test_publish_with_yes_records_the_version_in_the_slice_file(aws, slice_file, capsys):
     account = aws.account()
     account.no_datasets().create().get("ACTIVE").version("1").get("ACTIVE").versions(1)

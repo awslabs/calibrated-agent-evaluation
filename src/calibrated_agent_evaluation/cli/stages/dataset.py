@@ -339,6 +339,12 @@ def _planned(plan: DatasetPlan, recorded: PublishedVersion | None) -> str:
             f"refills the draft of {named}, which no longer matches version {recorded.version}; "
             "the slice is unchanged since that version, so no new version is created"
         )
+    if plan.differing_newest is not None and recorded is not None:
+        return (
+            f"creates a new version of {named}: the dataset's newest version, "
+            f"{plan.differing_newest}, differs from version {recorded.version}, which this slice "
+            "records"
+        )
     return f"creates a new version of {named}"
 
 

@@ -136,6 +136,9 @@ class DatasetPlan:
     ``existing_version`` is the dataset's newest version when the slice records no version of the
     dataset but that version already holds the slice's examples (a publish stopped after AgentCore
     created the version leaves it so): the publish records it and writes nothing to AgentCore.
+    ``differing_newest`` is the dataset's newest version when the slice records another version of
+    this dataset: the publish creates a new version, and the plan says the newest differs from the
+    one the slice records.
     """
 
     name: str
@@ -149,6 +152,7 @@ class DatasetPlan:
     unchanged: bool
     refills_draft: bool
     existing_version: PublishedVersion | None
+    differing_newest: str | None = None
 
     @property
     def creates_dataset(self) -> bool:
@@ -173,6 +177,7 @@ def plan_publish(clients: AwsClients, slice_: DatasetSlice, name: str) -> Datase
     existing = _find_dataset(control, name)
     existing_id: str | None = None
     existing_version: PublishedVersion | None = None
+    differing_newest: str | None = None
     unchanged = refills_draft = False
     if existing is not None:
         existing_id = str(existing["datasetId"])
@@ -198,13 +203,18 @@ def plan_publish(clients: AwsClients, slice_: DatasetSlice, name: str) -> Datase
             existing_version = _newest_holding(control, existing, versions, slice_, region, digest)
             if existing_version is None:
                 raise DatasetNameConflict(_conflict(name, existing, versions, pointer))
-        elif (
-            pointer is not None and pointer.content_digest == digest and pointer.version in versions
-        ):
-            # Here the pointer names this dataset. A slice whose recorded version was deleted is
-            # published as a new version.
-            unchanged = _draft_matches(existing, versions, pointer.version)
-            refills_draft = not unchanged
+        elif pointer is not None and versions:
+            # Here the pointer names this dataset.
+            newest = max(versions, key=int)
+            if pointer.version == newest:
+                if pointer.content_digest == digest:
+                    # Unchanged since the newest version: only the draft can need writing.
+                    unchanged = _draft_matches(existing, versions, newest)
+                    refills_draft = not unchanged
+            else:
+                # The slice records an older version, or one since deleted, so the draft matches
+                # a version that is not the slice's: the slice is published as a new version.
+                differing_newest = newest
     return DatasetPlan(
         name=name,
         region=region,
@@ -221,6 +231,7 @@ def plan_publish(clients: AwsClients, slice_: DatasetSlice, name: str) -> Datase
         unchanged=unchanged,
         refills_draft=refills_draft,
         existing_version=existing_version,
+        differing_newest=differing_newest,
     )
 
 

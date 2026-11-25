@@ -677,12 +677,10 @@ def test_a_rejected_add_after_clearing_the_draft_is_repaired_by_publishing_the_s
         ("ACTIVE", "MODIFIED", 2, (1,)),
         ("ACTIVE", "UNMODIFIED", 1, (1,)),
         ("ACTIVE", "MODIFIED", 0, (1,)),
-        # UNMODIFIED says the draft matches the newest version, which is not the slice's.
-        ("ACTIVE", "UNMODIFIED", 2, (2, 1)),
         # The draft status is AgentCore's only while the dataset is ACTIVE.
         ("UPDATE_FAILED", "UNMODIFIED", 2, (1,)),
     ],
-    ids=["modified", "short", "emptied", "not-the-newest-version", "not-active"],
+    ids=["modified", "short", "emptied", "not-active"],
 )
 def test_an_unchanged_slice_over_a_draft_that_differs_refills_it_without_a_new_version(
     status: str, draft: str, count: int, listed: tuple[int, ...]
@@ -709,4 +707,24 @@ def test_a_slice_whose_recorded_version_was_deleted_is_published_as_a_new_versio
     plan = plan_publish(account.clients, slice_, NAME)
 
     assert (plan.creates_dataset, plan.unchanged, plan.refills_draft) == (False, False, False)
+    assert (plan.existing_version, plan.differing_newest) == (None, "2")
+    account.done()
+
+
+def test_an_unchanged_slice_of_an_older_version_is_published_as_a_new_version() -> None:
+    # The slice is unchanged since version 1, but someone published other examples as version 2.
+    slice_ = a_slice(2, published=pointer("1", digest=content_digest(a_slice(2))))
+    account = Account().existing().versions(2, 1)
+    account.examples([{"exampleId": "other-0"}, {"exampleId": "other-1"}])
+    account.delete(2).get("ACTIVE", count=0).add(2).get("ACTIVE", count=2)
+    account.version("3").get("ACTIVE").versions(3, 2, 1)
+
+    plan = plan_publish(account.clients, slice_, NAME)
+
+    # Not a draft to refill: the draft matches version 2, which is not this slice's.
+    assert (plan.unchanged, plan.refills_draft, plan.existing_version) == (False, False, None)
+    assert plan.differing_newest == "2"
+    published = publish(account.clients, slice_, plan, clock=_Clock(), **_NO_SLEEP)
+    assert published.version == "3"
+    assert published.content_digest == content_digest(slice_)
     account.done()

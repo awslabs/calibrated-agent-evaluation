@@ -281,6 +281,12 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   the message the simulated user answers, and stores a last reply that is a JSON object as that
   object, as a single run does. It joined the object's string values in key order, so the keys
   were lost and the stored output was that joined text under `answer`.
+- `calibrated-agent-evaluation dataset publish` of a slice that records an older version of the
+  dataset, or one since deleted, publishes it as a new version, and the plan says the dataset's
+  newest version differs from the version the slice records. When the slice was unchanged since
+  that older version, the plan said it refilled the draft, and `--yes` replaced the draft with the
+  older examples and created no version. A slice unchanged since the newest version still has its
+  draft refilled when the draft no longer matches that version.
 
 ## [0.1.0] - 2026-11-24
 

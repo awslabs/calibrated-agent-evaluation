@@ -527,9 +527,11 @@ number into the slice file. A version never changes after that, so a result can 
 exact test cases it used. Rebuilding with `--force` keeps the slice's version, so the next publish
 creates a new version of the same dataset.
 
-Publishing an unchanged slice creates no version. While the dataset's draft still matches the
-slice's version, it writes nothing. When the draft no longer matches (a publish that stopped part
-way can empty it), the plan says so, and `--yes` refills the draft from the slice.
+Publishing a slice unchanged since the dataset's newest version creates no version. While the
+dataset's draft still matches that version, it writes nothing. When the draft no longer matches (a
+publish that stopped part way can empty it), the plan says so, and `--yes` refills the draft from
+the slice. A slice that records an older version, or one since deleted, is published as a new
+version, and the plan says the dataset's newest version differs from the one the slice records.
 
 When you stop a publish with Ctrl-C, it prints one line saying what AgentCore may hold at that
 point, exits 130, and publishing again finishes it. A publish stopped after AgentCore created the
