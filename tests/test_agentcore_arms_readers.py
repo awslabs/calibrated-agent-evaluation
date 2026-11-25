@@ -22,6 +22,7 @@ from botocore.stub import Stubber
 
 from _arms_fixture import (
     AB_TEST_ARN,
+    CONTENT_GROUP,
     MAIN,
     RUNTIME,
     Spec,
@@ -75,6 +76,9 @@ def _read(
     stub = Stubber(clients.client(service))
     spans, content = span_records(specs, order), content_records(specs)
     (stub_omni if omni else stub_insights)(stub, spans, content)
+    if not omni and not specs:
+        # An empty Logs Insights window read is checked against the runtime's spans stream.
+        stub.add_response("filter_log_events", {"events": []})
     counts = Stubber(clients.client("logs"))
     if omni:
         stub_omni_counts(counts, spans)
@@ -91,9 +95,29 @@ def _read(
             rekey_sessions=rekey,
             rekey_collisions=(lambda: log.collisions(source.rekeyed)) if rekey else None,
             contentless=lambda: log.contentless(source.rekeyed),
+            groups_read=log.groups_read,
         )
     stub.assert_no_pending_responses()
     return read
+
+
+@pytest.mark.parametrize("omni", [False, True], ids=["logs-insights", "omni"])
+def test_an_arms_read_that_delivered_no_trace_names_the_log_groups_read_and_suggests_omni(
+    clients: AwsClients, omni: bool
+) -> None:
+    # Not the agent's build: no trace came back at all, so the read looked where the runtime's
+    # spans are not, or the window held no run.
+    with pytest.raises(AgentCoreArmsMissing) as refused:
+        _read(clients, [], omni=omni, rekey=False)
+
+    message = str(refused.value)
+    assert f"no trace of runtime {RUNTIME!r} was read in window {_WINDOW.start} to " in message
+    assert ("CloudWatch Omni read" if omni else "Logs Insights read") in message
+    assert "aws/spans" in message
+    assert CONTENT_GROUP in message
+    assert ("without --omni" if omni else "with --omni") in message
+    assert "another window" in message
+    assert "BedrockAgentCoreApp" not in message
 
 
 def _by_label(read: Any, specs: list[Spec]) -> dict[str, tuple[str, str | None]]:

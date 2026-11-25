@@ -225,6 +225,42 @@ def test_a_window_with_no_arm_stamps_is_refused() -> None:
     assert "BedrockAgentCoreApp" in message
 
 
+_GROUPS = ("aws/spans", "/aws/bedrock-agentcore/runtimes/fixture-runtime-a1b2c3d4e5-DEFAULT")
+
+
+def test_traces_delivered_but_none_stamped_keeps_the_bedrockagentcoreapp_line() -> None:
+    with pytest.raises(AgentCoreArmsMissing) as refused:
+        _read(deliver([_MAIN["unstamped"]]), groups_read=lambda: _GROUPS)
+
+    message = str(refused.value)
+    assert "BedrockAgentCoreApp" in message
+    assert "was read in window" not in message
+
+
+@pytest.mark.parametrize(
+    ("omni", "path", "instead"),
+    [(False, "Logs Insights", "with --omni"), (True, "CloudWatch Omni", "without --omni")],
+)
+def test_an_arms_read_that_delivered_no_trace_says_so_naming_where_it_read(
+    omni: bool, path: str, instead: str
+) -> None:
+    with pytest.raises(AgentCoreArmsMissing) as refused:
+        _read([], omni=omni, groups_read=lambda: _GROUPS)
+
+    message = str(refused.value)
+    window = Window()
+    assert (
+        f"no trace of runtime 'fixture-runtime' was read in window {window.start} to {window.end}"
+        in message
+    )
+    assert f"{path} read" in message
+    assert all(group in message for group in _GROUPS)
+    assert instead in message
+    assert "another window" in message
+    assert "BedrockAgentCoreApp" not in message
+    assert ARM_ARN_ATTRIBUTE not in message
+
+
 def test_a_window_whose_traces_came_back_unread_names_them_instead_of_the_gateway() -> None:
     reason = "trace content did not come back"
     items = [

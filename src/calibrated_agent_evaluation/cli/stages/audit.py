@@ -417,6 +417,7 @@ def _arms(args: argparse.Namespace) -> StageOutcome:
             applied_bundle_attribute=args.applied_bundle_attribute,
             applied_bundle_require=require,
             bundle_versions=versions,
+            groups_read=log.groups_read,
         )
     with records_lock(root, "agentcore-arms"):
         new = merge_arms_read(load_records_of(root, "agentcore-arms"), read)

@@ -258,6 +258,10 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   enabled, such as an opt-in one, fails the region check saying the region isn't enabled: when STS
   there refuses the credentials, the doctor asks the global STS endpoint, and only credentials both
   refuse are reported as the credentials' fault. It said no AWS credentials were found.
+- `calibrated-agent-evaluation audit arms` over a window whose read returned no trace at all says
+  so, naming the runtime, the window, the read path and the log groups read, and suggests
+  `--omni` (or dropping it) or another window. It blamed the agent's build, saying only agents on
+  `BedrockAgentCoreApp` carry the arm stamps, which it still says when traces came back unstamped.
 
 ## [0.1.0] - 2026-11-24
 

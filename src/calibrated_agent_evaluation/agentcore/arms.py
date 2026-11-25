@@ -526,6 +526,7 @@ def read_arms(
     applied_bundle_attribute: str | None = None,
     applied_bundle_require: Iterable[tuple[str, str]] = (),
     bundle_versions: Mapping[str, str] | None = None,
+    groups_read: Callable[[], Sequence[str]] | None = None,
 ) -> ArmRead:
     """Read which arm of ``ab_test_arn`` each trace the source delivers ran in.
 
@@ -535,6 +536,10 @@ def read_arms(
     unassigned (no span carries both attributes), refused (two arms, a variant other than C or
     T1, two runtime sessions, a failed applied-bundle condition), set aside as another
     experiment's, or assigned. A runtime session whose traces sit in two arms is then refused.
+
+    A source that delivered no trace at all is refused for that, naming the read path and the
+    log groups ``groups_read`` gives: the window held no run of the runtime, or the read looked
+    where its spans are not, which no build of the agent explains.
 
     Args:
         source: Any trace source; for the AgentCore ingest's, the read path and re-key setting
@@ -555,12 +560,15 @@ def read_arms(
         applied_bundle_attribute: A span attribute that must equal the arm's bundle version.
         applied_bundle_require: ``(key, value)`` pairs every assigned trace must carry.
         bundle_versions: Each arm's bundle version id, for ``applied_bundle_attribute``.
+        groups_read: Called once after the pull when the source delivered no trace: the log
+            groups the read read, as :meth:`RawTraceLog.groups_read` gives them.
 
     Returns:
         The read: its id, one assignment per source id, and its counts.
 
     Raises:
-        AgentCoreArmsMissing: No span is stamped, or no stamped span names the audited test.
+        AgentCoreArmsMissing: The source delivered no trace, no span is stamped, or no stamped
+            span names the audited test.
         Exception: Whatever the source raises before its first trace, unchanged.
     """
     require = dict(applied_bundle_require)
@@ -587,6 +595,10 @@ def read_arms(
     groups: dict[str, list[SourceTrace]] = {}
     for delivered in source.pull():
         groups.setdefault(delivered.source_id, []).append(delivered)
+    if not groups:
+        raise AgentCoreArmsMissing(
+            _no_trace(runtime, window, omni, tuple(groups_read()) if groups_read else ())
+        )
     collisions = dict(rekey_collisions()) if rekey_collisions is not None else {}
     stripped = dict(contentless()) if contentless is not None else {}
 
@@ -669,6 +681,25 @@ def read_arms(
         assignments=tuple(sorted(assignments, key=lambda a: a.trace_id)),
         counts=arm_counts(assignments),
         arns_seen=tuple(sorted(stamped_arns)),
+    )
+
+
+def _no_trace(runtime: str, window: _Window, omni: bool, groups: tuple[str, ...]) -> str:
+    """The refusal of an arms read that got no trace at all, naming where it read."""
+    named = ", ".join(groups)
+    if omni:
+        read = "CloudWatch Omni read" + (
+            f", and its Logs Insights count of log group(s) {named}," if groups else ""
+        )
+        other = "without --omni, through Logs Insights"
+    else:
+        read = "Logs Insights read" + (f" of log group(s) {named}" if groups else "")
+        other = "with --omni, through CloudWatch Omni"
+    return (
+        f"no trace of runtime {runtime!r} was read in window {window.start} to {window.end}: the "
+        f"{read} returned none, so no arm could be read. Check that --runtime is the agent's "
+        "service.name (<agent>.<endpoint>) and that the agent ran in the window, then read the "
+        f"window again {other}, or read another window"
     )
 
 
