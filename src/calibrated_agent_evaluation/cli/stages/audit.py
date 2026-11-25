@@ -440,6 +440,8 @@ def _arms(args: argparse.Namespace) -> StageOutcome:
         arns_seen=[a for a in read.arns_seen if a != claim.ab_test_arn],
         store=store,
     )
+    if log.read_note:
+        lines.add(f"  [read] {log.read_note}", plain=True)
     # The read is stored either way: it records why each trace has no arm.
     return _outcome(lines, EXIT_OK if assigned_any(read.counts) else EXIT_DOMAIN_ERROR)
 

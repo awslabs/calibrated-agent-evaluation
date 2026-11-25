@@ -49,7 +49,8 @@ from calibrated_agent_evaluation.agentcore.sources import (
 )
 from calibrated_agent_evaluation.agentcore.span_groups import (
     LOG_STREAM_KEY,
-    discover_runtime_log_group,
+    discover_runtime_log_groups,
+    discovered_groups_note,
     read_span_groups,
     root_span,
 )
@@ -300,6 +301,25 @@ def traces_in_window(
         yield raw
 
 
+class _RuntimeGroups:
+    """A window read's runtime log groups: the config's, else every one found, listed once."""
+
+    def __init__(self, config: AgentCoreSourceConfig) -> None:
+        self._config = config
+        self._groups: tuple[str, ...] | None = (
+            (config.log_group,) if config.log_group is not None else None
+        )
+        # What to tell the user about the groups found: none, or one per runtime of the name.
+        self.note: str | None = None
+
+    def resolve(self, logs: Any) -> tuple[str, ...]:
+        if self._groups is None:
+            runtime = self._config.runtime
+            self._groups = discover_runtime_log_groups(logs, runtime)
+            self.note = discovered_groups_note(runtime, self._groups)
+        return self._groups
+
+
 class OmniReader:
     """Reads a runtime's traces and evaluator scores through one CloudWatch Omni SQL client.
 
@@ -311,9 +331,10 @@ class OmniReader:
     def __init__(self, clients: AwsClients, config: AgentCoreSourceConfig) -> None:
         self._clients = clients
         self._config = config
-        # The log groups the last cross-check read, in order.
+        # The log groups the last cross-check read, in order, and what to say about them.
         self.groups_read: tuple[str, ...] = ()
-        self._runtime_group = config.log_group
+        self.read_note: str | None = None
+        self._groups = _RuntimeGroups(config)
 
     def _client(self) -> Any:
         return self._clients.client(_OMNI_SERVICE)
@@ -338,16 +359,15 @@ class OmniReader:
     def _refuse_a_shortfall(self, traces: list[RawTrace], padded: AgentCoreSourceConfig) -> None:
         """Refuse a read missing a trace Logs Insights holds for the same runtime and window."""
         logs = self._clients.client(_LOGS_SERVICE)
-        if self._runtime_group is None:
-            self._runtime_group = discover_runtime_log_group(logs, self._config.runtime)
         read = read_span_groups(
             logs,
-            self._runtime_group,
+            self._groups.resolve(logs),
             padded,
             service_name=self._config.runtime,
             named_content=False,
         )
         self.groups_read = read.groups
+        self.read_note = self._groups.note
         held = {raw.trace_id for raw in traces_in_window(group_spans(read.spans), self._config)}
         missing = sorted(held - {raw.trace_id for raw in traces})
         if missing:
@@ -355,7 +375,8 @@ class OmniReader:
             raise AgentCorePartialResult(
                 f"the Omni read of runtime {self._config.runtime!r} returned "
                 f"{len(held) - len(missing)} of the {len(held)} traces Logs Insights holds for the "
-                f"window ({len(missing)} missing: {shown}), so Omni's copy of the telemetry has a "
+                f"window in {', '.join(read.groups)} ({len(missing)} missing: {shown}), so Omni's "
+                "copy of the telemetry has a "
                 "gap there (its integration started after the traces, or was recreated, or a "
                 "window read this soon has not been copied yet); refused rather than returned "
                 "short. Read the window without --omni, or again later"
@@ -915,8 +936,10 @@ class LogsInsightsReader:
     ``service.name``, and from the ``spans`` stream of the runtime's own log group, merged (see
     :func:`~calibrated_agent_evaluation.agentcore.span_groups.read_span_groups`); content comes
     from the runtime's own group's ``otel-rt-logs`` stream. The runtime's group is the config's
-    ``log_group`` when the caller knows it, else it is found from the runtime's service name with
-    ``DescribeLogGroups``. The converter re-homes the content onto the spans downstream.
+    ``log_group`` when the caller knows it, else every group of a runtime of that service name
+    found with ``DescribeLogGroups``: one per runtime created under the name, or none, when only
+    ``aws/spans`` is read and ``read_note`` says so. The converter re-homes the content onto the
+    spans downstream.
     """
 
     def __init__(self, clients: AwsClients, config: AgentCoreSourceConfig) -> None:
@@ -924,18 +947,17 @@ class LogsInsightsReader:
         self._config = config
         # The evaluation result groups the last score read skipped, with when each was created.
         self.skipped_score_groups: list[tuple[str, str]] = []
-        # The log groups the last trace read read, in order.
+        # The log groups the last trace read read, in order, and what to say about them.
         self.groups_read: tuple[str, ...] = ()
-        self._runtime_group = config.log_group
+        self.read_note: str | None = None
+        self._groups = _RuntimeGroups(config)
 
     def _client(self) -> Any:
         return self._clients.client(_LOGS_SERVICE)
 
-    def runtime_log_group(self) -> str:
-        """The runtime's own log group: the config's, else found once from its service name."""
-        if self._runtime_group is None:
-            self._runtime_group = discover_runtime_log_group(self._client(), self._config.runtime)
-        return self._runtime_group
+    def runtime_log_groups(self) -> tuple[str, ...]:
+        """The runtime's own log groups: the config's, else found once from its service name."""
+        return self._groups.resolve(self._client())
 
     def read_traces(self) -> Iterator[RawTrace]:
         """Yield each of the runtime's traces of the window, with its spans and content.
@@ -949,12 +971,13 @@ class LogsInsightsReader:
         # both (a layout switch, or a Gateway run); content is in the runtime's own group.
         read = read_span_groups(
             client,
-            self.runtime_log_group(),
+            self.runtime_log_groups(),
             padded,
             service_name=self._config.runtime,
             cross_check=True,
         )
         self.groups_read = read.groups
+        self.read_note = self._groups.note
         logs_by_trace: dict[str, list[dict[str, Any]]] = {}
         for record in read.content:
             trace_id = record.get("traceId")

@@ -271,12 +271,13 @@ def capture_spans(
             found, or a read failed.
         SystemExit: The capture is not what ``capture`` names (:func:`check_capture`).
     """
+    from calibrated_agent_evaluation.agentcore.errors import AgentCoreError
     from calibrated_agent_evaluation.agentcore.readers import WINDOW_PAD_SECONDS, run_logs_insights
     from calibrated_agent_evaluation.agentcore.sources import AgentCoreSourceConfig, TimeWindow
     from calibrated_agent_evaluation.agentcore.span_groups import (
         LOG_STREAM_KEY,
         SHARED_SPANS_GROUP,
-        discover_runtime_log_group,
+        discover_runtime_log_groups,
     )
 
     if capture not in CAPTURES:
@@ -284,7 +285,16 @@ def capture_spans(
     asked = AgentCoreSourceConfig(
         runtime=runtime, window=TimeWindow(start=since, end=until), log_group=log_group
     )
-    group = asked.log_group or discover_runtime_log_group(client, runtime)
+    group = asked.log_group
+    if group is None:
+        found = discover_runtime_log_groups(client, runtime)
+        if len(found) != 1:
+            # A capture is of one runtime's group; with several of the name, say which.
+            raise AgentCoreError(
+                f"{len(found)} log groups of runtime {runtime!r} were found "
+                f"({', '.join(found) or 'none'}); pass the one to record with --log-group"
+            )
+        (group,) = found
     back = timedelta(seconds=asked.run_lookback_seconds())
     read_window = TimeWindow(
         start=(datetime.fromisoformat(since) - back).isoformat(),

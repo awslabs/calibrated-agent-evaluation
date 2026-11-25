@@ -567,3 +567,61 @@ def test_an_omni_read_that_returns_fewer_traces_than_logs_insights_holds_is_refu
     assert "13 of the 18 traces" in message
     assert "5 missing" in message
     assert "without --omni" in message
+    # The groups the count was taken from are named.
+    assert f"aws/spans, {_TIMED_GROUP}" in message
+
+
+def test_an_omni_read_of_a_recreated_runtime_counts_every_group_of_its_name() -> None:
+    # The runtime was deleted and created again under the same name: its old group is still there,
+    # so the count reads both groups, and finds the Omni read whole, rather than refusing it.
+    since = datetime(2026, 10, 1, 0, 0, tzinfo=UTC)
+    spans = [
+        _timed_span(
+            f"{n:032x}", f"s-{n}", since + timedelta(minutes=n), since + timedelta(minutes=n)
+        )
+        for n in (1, 2)
+    ]
+    old = _TIMED_GROUP.replace("a1b2c3d4e5", "Zz9Yy8Xx7W")
+    config = AgentCoreSourceConfig(
+        runtime=_TIMED_RUNTIME,
+        window=TimeWindow(start=since.isoformat(), end=(since + timedelta(hours=1)).isoformat()),
+        omni=True,
+    )
+    clients = _clients()
+    omni = Stubber(clients.client("cloudwatchomni"))
+    _stub_query(omni, _omni_rows(spans))
+    _stub_query(omni, [])
+    logs = Stubber(clients.client("logs"))
+    logs.add_response(
+        "describe_log_groups",
+        {"logGroups": [{"logGroupName": g} for g in (_TIMED_GROUP, old)]},
+    )
+    for docs, stream in ((spans[:1], None), (spans[1:], "spans"), ([], "spans")):
+        rows = []
+        for i, d in enumerate(docs):
+            row = [
+                {"field": "@message", "value": json.dumps(d)},
+                {"field": "@ptr", "value": f"p{i}"},
+            ]
+            if stream:
+                row.append({"field": "@logStream", "value": stream})
+            rows.append(row)
+        logs.add_response("start_query", {"queryId": "q"})
+        logs.add_response(
+            "get_query_results",
+            {
+                "results": rows,
+                "statistics": {"recordsMatched": float(len(rows))},
+                "status": "Complete",
+            },
+        )
+    reader = OmniReader(clients, config)
+
+    with omni, logs:
+        traces = list(reader.read_traces())
+
+    assert len(traces) == 2
+    assert reader.groups_read == ("aws/spans", old, _TIMED_GROUP)
+    assert reader.read_note is not None
+    assert old in reader.read_note
+    logs.assert_no_pending_responses()

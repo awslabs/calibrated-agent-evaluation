@@ -522,6 +522,8 @@ def _read_summary(
         f"Stored {len(report.stored)} verdict(s) ({fails} FAIL, {len(report.stored) - fails} "
         f"PASS); {report.already_stored} already stored.",
     ]
+    if report.read_note:
+        lines.append(report.read_note[:1].upper() + report.read_note[1:] + ".")
     refused = [r for r in report.ingest.results if r.status != "ingested"]
     if refused:
         lines.append(

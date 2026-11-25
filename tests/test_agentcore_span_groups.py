@@ -105,26 +105,43 @@ def test_the_runtimes_group_is_found_from_its_service_name() -> None:
     )
     stub.add_response("describe_log_groups", _listing(_GROUP), {**prefix, "nextToken": "t1"})
     with stub:
-        found = span_groups.discover_runtime_log_group(clients.client("logs"), "orderbot.DEFAULT")
-    assert found == _GROUP
+        found = span_groups.discover_runtime_log_groups(clients.client("logs"), "orderbot.DEFAULT")
+    assert found == (_GROUP,)
+    assert span_groups.discovered_groups_note("orderbot.DEFAULT", found) is None
     stub.assert_no_pending_responses()
 
 
-def test_no_agent_group_and_two_groups_for_one_service_name_are_refused() -> None:
+def test_every_group_of_a_runtime_recreated_under_its_name_is_found_and_named() -> None:
+    # Names hold no hyphen, so each group of this shape is a runtime of this name on this
+    # endpoint: deleting a runtime and creating it again leaves the old group behind.
+    clients = _clients()
+    stub = Stubber(clients.client("logs"))
+    again = _GROUP.replace("5GKsoO91WY", "Zq81PxW4tR")
+    stub.add_response("describe_log_groups", _listing(again, _GROUP))
+    with stub:
+        found = span_groups.discover_runtime_log_groups(clients.client("logs"), "orderbot.DEFAULT")
+
+    assert found == tuple(sorted((_GROUP, again)))
+    note = span_groups.discovered_groups_note("orderbot.DEFAULT", found)
+    assert note is not None
+    assert "2 log groups" in note
+    assert _GROUP in note
+    assert again in note
+
+
+def test_no_group_for_a_service_name_is_found_empty_with_a_note_naming_the_prefix() -> None:
     clients = _clients()
     stub = Stubber(clients.client("logs"))
     stub.add_response("describe_log_groups", _listing())
-    again = _GROUP.replace("5GKsoO91WY", "Zq81PxW4tR")
-    stub.add_response("describe_log_groups", _listing(_GROUP, again))
     with stub:
-        with pytest.raises(AgentCoreLogGroupUnresolved, match="no log group") as none:
-            span_groups.discover_runtime_log_group(clients.client("logs"), "orderbot.DEFAULT")
-        with pytest.raises(AgentCoreLogGroupUnresolved, match="2 log groups") as two:
-            span_groups.discover_runtime_log_group(clients.client("logs"), "orderbot.DEFAULT")
-    assert "--runtime" in str(none.value)
-    assert _GROUP in str(two.value)
-    assert again in str(two.value)
-    assert "--omni" in str(two.value)
+        found = span_groups.discover_runtime_log_groups(clients.client("logs"), "orderbot.DEFAULT")
+
+    assert found == ()
+    note = span_groups.discovered_groups_note("orderbot.DEFAULT", found)
+    assert note is not None
+    assert "/aws/bedrock-agentcore/runtimes/orderbot-*-DEFAULT" in note
+    assert "only aws/spans was read" in note
+    assert "--runtime" in note
 
 
 @pytest.mark.parametrize("service_name", ["orderbot", "orderbot.not-an-endpoint", ".DEFAULT"])
@@ -133,7 +150,7 @@ def test_a_runtime_that_is_not_a_service_name_is_refused_before_any_call(
 ) -> None:
     clients = _clients()
     with Stubber(clients.client("logs")), pytest.raises(AgentCoreLogGroupUnresolved):
-        span_groups.discover_runtime_log_group(clients.client("logs"), service_name)
+        span_groups.discover_runtime_log_groups(clients.client("logs"), service_name)
 
 
 # --- the split and the merge ------------------------------------------------------------------
@@ -214,6 +231,45 @@ def test_one_trace_is_read_by_id_from_both_groups() -> None:
     assert [s["spanId"] for s in read.spans] == ["gateway", "agent"]
     assert read.groups == ("aws/spans", _GROUP)
     stub.assert_no_pending_responses()
+
+
+def test_every_group_of_a_recreated_runtime_is_read_and_merged() -> None:
+    # The old runtime's group and the new one's are each read; a span written to both is kept once.
+    clients = _clients()
+    stub = Stubber(clients.client("logs"))
+    again = _GROUP.replace("5GKsoO91WY", "Zq81PxW4tR")
+    for group, response in (
+        ("aws/spans", _results()),
+        (_GROUP, _results(_span("old"), _span("both"), stream="spans")),
+        (again, _results(_span("both"), _span("new"), stream="spans")),
+    ):
+        stub.add_response("start_query", {"queryId": "q"}, _any_query(group))
+        stub.add_response("get_query_results", response)
+    with stub:
+        read = span_groups.read_span_groups(
+            clients.client("logs"), (_GROUP, again), _config(), trace_id=_TRACE
+        )
+    assert [s["spanId"] for s in read.spans] == ["old", "both", "new"]
+    assert read.groups == ("aws/spans", _GROUP, again)
+    stub.assert_no_pending_responses()
+
+
+def test_with_no_runtime_group_only_aws_spans_is_read() -> None:
+    clients = _clients()
+    stub = Stubber(clients.client("logs"))
+    stub.add_response("start_query", {"queryId": "q"}, _any_query("aws/spans"))
+    stub.add_response("get_query_results", _results(_span("split")))
+    with stub:
+        read = span_groups.read_span_groups(clients.client("logs"), (), _config(), trace_id=_TRACE)
+    assert [s["spanId"] for s in read.spans] == ["split"]
+    assert read.groups == ("aws/spans",)
+    stub.assert_no_pending_responses()
+
+
+def _any_query(group: str) -> dict[str, Any]:
+    from botocore.stub import ANY
+
+    return {"logGroupName": group, "startTime": ANY, "endTime": ANY, "queryString": ANY}
 
 
 def test_one_trace_is_read_from_both_groups_log_store() -> None:

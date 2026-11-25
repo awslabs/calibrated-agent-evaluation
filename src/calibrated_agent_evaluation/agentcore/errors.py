@@ -209,10 +209,11 @@ class AgentCoreSettlingLag(AgentCoreError):
 
 
 class AgentCoreLogGroupUnresolved(AgentCoreError):
-    """A runtime's own log group could not be found, or more than one group matched it.
+    """A runtime's own log group can't be looked up: ``--runtime`` is not a service name.
 
-    Under unified telemetry a runtime's spans are only in its own group, so reading no group, or
-    the wrong one, would report a window with traffic as empty. Refused, naming what was listed.
+    A runtime's group is found from its ``service.name``, ``<agent name>.<endpoint>``; a value of
+    another shape names no group, so the read is refused before any call rather than run against
+    ``aws/spans`` alone.
     """
 
 

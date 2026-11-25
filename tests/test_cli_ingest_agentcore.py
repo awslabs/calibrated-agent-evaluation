@@ -203,6 +203,22 @@ def test_an_empty_window_names_the_log_groups_it_read(tmp_path: Any, monkeypatch
     assert "--runtime" in outcome.summary
 
 
+def test_what_the_read_says_about_the_runtime_groups_it_found_is_in_the_summary(
+    tmp_path: Any, monkeypatch: Any
+) -> None:
+    import calibrated_agent_evaluation.agentcore as agentcore
+
+    source = _FakeSource()
+    source.read_note = "2 log groups match runtime 'nl_sql_agent.DEFAULT', ...: A, B"  # type: ignore[attr-defined]
+    monkeypatch.setattr(agentcore, "agentcore_source", lambda _clients, _config: source)
+
+    outcome = ingest_handler(_scores_args(tmp_path, with_scores=False))
+
+    assert outcome.exit_code == 0
+    assert "1 ingested" in outcome.summary
+    assert "[read] 2 log groups match runtime 'nl_sql_agent.DEFAULT', ...: A, B" in outcome.summary
+
+
 def test_a_young_window_that_did_not_settle_says_so_in_the_summary(
     tmp_path: Any, monkeypatch: Any
 ) -> None:

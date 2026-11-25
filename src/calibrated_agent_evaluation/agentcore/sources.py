@@ -491,6 +491,16 @@ class AgentCoreTraceSource:
         return tuple(getattr(self._reader, "groups_read", ()))
 
     @property
+    def read_note(self) -> str | None:
+        """What the last trace read says about the runtime groups it found, or ``None``.
+
+        Set when the runtime's group was looked up by its service name and none was found (only
+        ``aws/spans`` was read) or several were (one per runtime created under the name).
+        """
+        note = getattr(self._reader, "read_note", None)
+        return note if isinstance(note, str) else None
+
+    @property
     def skipped_score_groups(self) -> list[tuple[str, str]]:
         """The evaluation result groups the score read skipped, each with when it was created.
 

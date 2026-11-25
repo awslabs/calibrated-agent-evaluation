@@ -355,8 +355,9 @@ class RuntimeLogGroupCheck:
     A runtime's spans land in ``aws/spans`` (split telemetry) or in the ``spans`` stream of the
     endpoint's own log group (unified telemetry); the Logs Insights ingest reads both, finding the
     endpoint's group from the runtime's service name. So the check passes only when that group
-    exists and is the one group the ingest's lookup finds, and it says which layout the endpoint
-    writes: a ``spans`` stream in the group means unified.
+    exists and is among the groups the ingest's lookup finds (a runtime created again under the
+    same name leaves its old group behind, which the ingest reads too, and which is named), and it
+    says which layout the endpoint writes: a ``spans`` stream in the group means unified.
     """
 
     name: ClassVar[str] = "runtime_log_group"
@@ -374,7 +375,7 @@ class RuntimeLogGroupCheck:
         from calibrated_agent_evaluation.agentcore.span_groups import (
             SHARED_SPANS_GROUP,
             SPANS_STREAM,
-            discover_runtime_log_group,
+            discover_runtime_log_groups,
             runtime_log_group,
         )
 
@@ -404,28 +405,36 @@ class RuntimeLogGroupCheck:
                 ),
             )
         try:
-            found = discover_runtime_log_group(logs, service)
+            found = discover_runtime_log_groups(logs, service)
         except AgentCoreLogGroupUnresolved as exc:
             return CheckResult(
                 name=self.name,
                 status="fail",
                 observed=str(exc),
-                next_step=(
-                    f"the Logs Insights ingest of {service} can't tell which group is the "
-                    "runtime's, so it refuses the window: remove the old runtime's group if it is "
-                    "no longer needed, or ingest with --omni"
-                ),
+                next_step=f"check that runtime {service} is named by a name AgentCore accepts",
             )
         except AgentCoreError as exc:
             _raise_aws_cause(exc)
             raise
-        if found != group:
+        if group not in found:
+            listed = ", ".join(found) or "none"
             return CheckResult(
                 name=self.name,
                 status="fail",
-                observed=f"the ingest's lookup of {service} finds {found}, not {group}",
-                next_step=f"remove {found} if it is no longer needed, or ingest with --omni",
+                observed=(
+                    f"the ingest's lookup of {service} lists {listed}, not {group}, so it would "
+                    "not read this runtime's group"
+                ),
+                next_step=f"check that --runtime names the runtime whose group is {group}",
             )
+        # A runtime created again under the same name left its old group behind; the ingest reads
+        # it too, so it is named, not refused.
+        earlier = [g for g in found if g != group]
+        also = (
+            f", and {', '.join(earlier)}, the group of an earlier runtime of this name"
+            if earlier
+            else ""
+        )
         streams = _pages(
             logs,
             "describe_log_streams",
@@ -438,11 +447,12 @@ class RuntimeLogGroupCheck:
         else:
             where = f"{SHARED_SPANS_GROUP} (split telemetry: {group} has no {SPANS_STREAM} stream)"
         finding = f"endpoint {endpoint}'s spans land in {where}"
+        reads = f"the ingest reads {SHARED_SPANS_GROUP} and {group}{also}"
         return CheckResult(
             name=self.name,
             status="pass",
-            observed=f"{finding}; the ingest reads {SHARED_SPANS_GROUP} and {group}",
-            finding=finding,
+            observed=f"{finding}; {reads}",
+            finding=f"{finding}; {reads}" if earlier else finding,
         )
 
 

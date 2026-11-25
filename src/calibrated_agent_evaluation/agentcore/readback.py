@@ -100,6 +100,8 @@ class ReadBackReport:
         reader: The read path the traces came through, ``Logs Insights`` or ``CloudWatch Omni``.
         groups_read: The log groups the trace read read, in order; empty for a reader that
             reports none.
+        read_note: What the trace read says about the runtime groups it found by the runtime's
+            service name: none, or one per runtime created under that name; ``None`` otherwise.
     """
 
     config_id: str
@@ -121,6 +123,7 @@ class ReadBackReport:
     traces_read: int = 0
     reader: str = "Logs Insights"
     groups_read: tuple[str, ...] = ()
+    read_note: str | None = None
 
     @property
     def read_nothing(self) -> bool:
@@ -159,6 +162,12 @@ class _SessionRecorder:
     def groups_read(self) -> tuple[str, ...]:
         """The log groups the wrapped reader's last read read, in order."""
         return tuple(getattr(self._reader, "groups_read", ()))
+
+    @property
+    def read_note(self) -> str | None:
+        """What the wrapped reader says about the runtime groups it found, or ``None``."""
+        note = getattr(self._reader, "read_note", None)
+        return note if isinstance(note, str) else None
 
     def read_traces(self) -> Iterator[RawTrace]:
         # A window read soon after it ends is read more than once; what is noted is the last read.
@@ -373,6 +382,7 @@ def read_back(
         traces_read=len(recorder.read_ids),
         reader="CloudWatch Omni" if omni else "Logs Insights",
         groups_read=recorder.groups_read,
+        read_note=recorder.read_note,
     )
 
 

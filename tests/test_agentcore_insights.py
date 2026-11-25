@@ -130,12 +130,15 @@ def _stub_insights(
     *,
     matched: int | None = None,
     padded: bool = True,
+    query: str | None = None,
 ) -> None:
     """Queue one full Logs Insights round (start_query + get_query_results) for ``group``.
 
     ``padded`` is the trace reader's read of the window; without it, the window as given.
+    ``query`` is the query string expected, by default the one the reader sends ``group``.
     """
-    query = _GROUP_QUERY if group == _RUNTIME_GROUP and padded else _QUERY
+    if query is None:
+        query = _GROUP_QUERY if group == _RUNTIME_GROUP and padded else _QUERY
     stub.add_response(
         "start_query", {"queryId": "q"}, _start_params(group, padded=padded, query=query)
     )
@@ -327,12 +330,55 @@ def test_an_empty_span_read_contradicted_by_the_log_store_raises_lag() -> None:
         list(LogsInsightsReader(clients, _config()).read_traces())
 
 
-def test_a_runtime_with_no_log_group_is_refused_rather_than_read_as_empty() -> None:
+def test_a_runtime_with_no_log_group_is_read_from_aws_spans_alone_with_a_note() -> None:
+    # A split runtime's spans are in aws/spans and its content named by its spans, so a lookup
+    # that finds no group of its own reads them there, and says no group was found.
     clients = _clients()
     stub = Stubber(clients.client("logs"))
     _stub_discovery(stub)
-    with stub, pytest.raises(AgentCoreLogGroupUnresolved, match="--runtime"):
-        list(LogsInsightsReader(clients, _config()).read_traces())
+    _stub_insights(stub, "aws/spans", _rows(_span("sp-1")))
+    # The content group its spans name is read for content alone, as a split runtime's is.
+    _stub_insights(stub, _RUNTIME_GROUP, _rows(_content("sp-1")), query=_QUERY)
+    reader = LogsInsightsReader(clients, _config())
+    with stub:
+        traces = list(reader.read_traces())
+    assert [t.trace_id for t in traces] == ["t-1"]
+    assert reader.groups_read == ("aws/spans", _RUNTIME_GROUP)
+    assert reader.read_note is not None
+    assert "no log group of runtime 'SupportAgent.DEFAULT' was found" in reader.read_note
+    assert "only aws/spans was read" in reader.read_note
+    stub.assert_no_pending_responses()
+
+
+def test_a_recreated_runtimes_groups_are_all_read_and_named() -> None:
+    # Deleting a runtime and creating it again under the same name leaves its old group behind;
+    # the window's spans may be in either, so both are read rather than the read refused.
+    old = _RUNTIME_GROUP.replace("a1b2c3d4e5", "Zz9Yy8Xx7W")
+    clients = _clients()
+    stub = Stubber(clients.client("logs"))
+    _stub_discovery(stub, old, _RUNTIME_GROUP)
+    _stub_insights(stub, "aws/spans", _rows())
+    _stub_insights(stub, old, _rows(), query=_GROUP_QUERY)
+    _stub_insights(
+        stub,
+        _RUNTIME_GROUP,
+        _rows(_span("sp-1"), stream="spans") + _rows(_content("sp-1"), stream="otel-rt-logs"),
+    )
+    reader = LogsInsightsReader(clients, _config())
+    with stub:
+        traces = list(reader.read_traces())
+    assert [t.trace_id for t in traces] == ["t-1"]
+    assert reader.groups_read == ("aws/spans", old, _RUNTIME_GROUP)
+    assert reader.read_note is not None
+    assert old in reader.read_note
+    assert _RUNTIME_GROUP in reader.read_note
+    stub.assert_no_pending_responses()
+
+
+def test_a_runtime_that_is_not_a_service_name_is_refused_before_any_read() -> None:
+    clients = _clients()
+    with Stubber(clients.client("logs")), pytest.raises(AgentCoreLogGroupUnresolved):
+        list(LogsInsightsReader(clients, _config(runtime="SupportAgent")).read_traces())
 
 
 def _stub_any(stub: Stubber, rows: list[list[dict[str, str]]], matched: int) -> None:

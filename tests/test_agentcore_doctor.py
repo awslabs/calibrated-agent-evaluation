@@ -188,7 +188,7 @@ class Account:
         ``layouts`` maps each endpoint that has run to ``split`` or ``unified``; a unified
         endpoint's group holds a ``spans`` stream. ``found`` is what the ingest's lookup by
         service name lists (the runtime's group for ``endpoint`` by default); an endpoint with
-        no group, or a lookup that lists two, ends the check before the stream probe.
+        no group, or a lookup that lists others only, ends the check before the stream probe.
         """
         group = _group(endpoint)
         self.respond(
@@ -202,7 +202,7 @@ class Account:
         self.respond(
             "logs", "describe_log_groups", {"logGroups": [{"logGroupName": g} for g in listed]}
         )
-        if listed != (group,):
+        if group not in listed:
             return
         unified = layouts[endpoint] == "unified"
         self.stub("logs").add_response(
@@ -318,9 +318,10 @@ def test_an_endpoint_that_has_not_run_fails_naming_the_endpoints_that_have() -> 
     assert "invoke endpoint live once" in result.next_step
 
 
-def test_an_endpoint_the_ingests_lookup_finds_two_groups_for_is_not_ready() -> None:
-    # A runtime deleted and created again under the same name leaves its old group behind: the
-    # Logs Insights ingest refuses to guess between them, so the endpoint is not ready for it.
+def test_a_recreated_runtimes_old_group_is_named_as_read_and_the_endpoint_is_ready() -> None:
+    # A runtime deleted and created again under the same name leaves its old group behind; the
+    # ingest reads every group of the name, so the endpoint is ready, and the old group is named,
+    # with nothing to remove.
     old = _group(runtime_id="nl_sql_agent-ZzZzZz9876")
     account = Account()
     account.respond(
@@ -332,10 +333,31 @@ def test_an_endpoint_the_ingests_lookup_finds_two_groups_for_is_not_ready() -> N
 
     (result,) = account.run(_target(), checks=(RuntimeLogGroupCheck(),)).results
 
+    assert result.status == "pass", result
+    assert result.finding is not None
+    assert old in result.finding
+    assert f"the ingest reads aws/spans and {_group()}" in result.finding
+    assert "remove" not in result.finding + result.observed
+    account.stub("logs").assert_no_pending_responses()
+
+
+def test_a_lookup_that_lists_only_another_runtimes_group_names_each_group() -> None:
+    other = _group(runtime_id="nl_sql_agent-ZzZzZz9876")
+    account = Account()
+    account.respond(
+        "bedrock-agentcore-control",
+        "list_agent_runtimes",
+        {"agentRuntimes": [_runtime_summary()]},
+    )
+    account.endpoint_groups({"DEFAULT": "unified"}, found=(other,))
+
+    (result,) = account.run(_target(), checks=(RuntimeLogGroupCheck(),)).results
+
     assert result.status == "fail"
-    assert old in result.observed
+    assert other in result.observed
+    assert _group() in result.observed
     assert result.next_step is not None
-    assert "--omni" in result.next_step
+    assert "remove" not in result.next_step
 
 
 def test_a_denied_stream_probe_is_unknown_naming_the_action() -> None:

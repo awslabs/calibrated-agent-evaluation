@@ -108,8 +108,11 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   `spans` stream of its own log group as well as from `aws/spans`, and merge them. On unified
   telemetry, the default for agents created since July 2026, the spans are only in the runtime's
   own group, and the ingest reported `0 ingested` with exit 0 over windows with traffic. The
-  runtime's group is found from `--runtime` with `logs:DescribeLogGroups`; no match, or two, is
-  refused (`AgentCoreLogGroupUnresolved`). A window that holds no trace names the groups it read.
+  runtime's group is found from `--runtime` with `logs:DescribeLogGroups`. A runtime deleted and
+  created again under the same name leaves its old group behind, so every group of that name and
+  endpoint is read and named on a `[read]` line; with none, `aws/spans` is read alone and a
+  `[read]` line says no group was found. `--omni`'s trace count reads the same groups. A window
+  that holds no trace names the groups it read.
 - The live-test role in `infra/agentcore-live-test-role.yaml` can read the batch-evaluation result
   groups (`/aws/bedrock-agentcore/evaluations/batch-evaluations/results/*`), which
   `ingest --with-scores` reads through Logs Insights; the read was denied. Its descriptions no
@@ -252,7 +255,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   name; given the id, it reported that no runtime had that name.
 - `calibrated-agent-evaluation doctor --agentcore` takes `--endpoint` (default `DEFAULT`) and
   passes its runtime check only when the window ingest will read that endpoint: the endpoint's own
-  log group exists and is the one group the ingest finds from the runtime's service name. It says
+  log group exists and is among the groups the ingest finds from the runtime's service name. It says
   where the endpoint's spans land, read with `logs:DescribeLogStreams` on that group (now granted
   by `infra/agentcore-live-test-role.yaml`): the group's `spans` stream (unified telemetry) or
   `aws/spans` (split). It passed when any group existed under the runtime's id, for any endpoint.

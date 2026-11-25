@@ -852,3 +852,9 @@ class RawTraceLog:
         """
         read = tuple(getattr(self._reader, "groups_read", ())) or (SHARED_SPANS_GROUP,)
         return tuple(sorted({*read, *(g for k in self.kept for g in k.log_groups)}))
+
+    @property
+    def read_note(self) -> str | None:
+        """What the wrapped reader says about the runtime groups it found, or ``None``."""
+        note = getattr(self._reader, "read_note", None)
+        return note if isinstance(note, str) else None

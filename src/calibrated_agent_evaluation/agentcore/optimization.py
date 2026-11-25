@@ -66,7 +66,7 @@ AUDIT_READ_OPERATIONS: frozenset[Operation] = frozenset(
 # exports no such list and builds no guard of its own, so the audit holds it. The Omni session
 # stop is easy to miss: the ingest calls it in a ``finally`` that swallows errors, so a list
 # without it fails no read and leaves the session open. DescribeLogGroups finds the runtime's own
-# log group (span_groups.discover_runtime_log_group).
+# log groups (span_groups.discover_runtime_log_groups).
 INGEST_READ_OPERATIONS: frozenset[Operation] = frozenset(
     {
         ("logs", "DescribeLogGroups"),

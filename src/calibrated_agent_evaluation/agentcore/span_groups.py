@@ -21,12 +21,15 @@ The API, for every reader of a runtime's spans:
 
 - :func:`runtime_log_group` / :func:`runtime_log_group_for_arn` name the runtime's own group when
   the caller knows the runtime (its id or ARN, and the endpoint);
-- :func:`discover_runtime_log_group` finds it from the ``service.name`` a window read is given
-  (``<agent name>.<endpoint>``), and refuses when no group or more than one group matches;
-- :func:`read_span_groups` reads both groups through Logs Insights (a window read, or one trace
-  by id) and :func:`read_span_groups_from_store` reads one trace from both groups' log store with
-  ``FilterLogEvents``; each returns a :class:`SpanGroupRead`: the spans merged and deduplicated by
-  ``(traceId, spanId)``, the content records, and the groups read, in order;
+- :func:`discover_runtime_log_groups` finds them from the ``service.name`` a window read is given
+  (``<agent name>.<endpoint>``): every group of a runtime of that name on that endpoint, since a
+  runtime deleted and created again under the same name leaves its old group behind, and
+  :func:`discovered_groups_note` says what to tell the user when there are none or several;
+- :func:`read_span_groups` reads ``aws/spans`` and the runtime's groups through Logs Insights (a
+  window read, or one trace by id) and :func:`read_span_groups_from_store` reads one trace from
+  their log store with ``FilterLogEvents``; each returns a :class:`SpanGroupRead`: the spans
+  merged and deduplicated by ``(traceId, spanId)``, the content records, and the groups read, in
+  order;
 - :func:`split_by_stream` and :func:`merge_spans` are the two steps those reads share, for a
   caller that reads the groups itself;
 - :func:`is_invocation_span` and :func:`root_span` pick out a run's ``/invocations`` server span,
@@ -39,7 +42,7 @@ decisions), since those never go to a runtime's group.
 from __future__ import annotations
 
 import re
-from collections.abc import Iterable
+from collections.abc import Iterable, Sequence
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
 
@@ -60,7 +63,8 @@ __all__ = [
     "SHARED_SPANS_GROUP",
     "SPANS_STREAM",
     "SpanGroupRead",
-    "discover_runtime_log_group",
+    "discover_runtime_log_groups",
+    "discovered_groups_note",
     "is_invocation_span",
     "is_runtime_log_group",
     "merge_spans",
@@ -187,27 +191,23 @@ def is_runtime_log_group(name: str) -> bool:
     return _RUNTIME_GROUP.fullmatch(name) is not None
 
 
-def discover_runtime_log_group(client: Any, service_name: str) -> str:
-    """Find the log group of the runtime whose spans carry ``service_name``.
+def discover_runtime_log_groups(client: Any, service_name: str) -> tuple[str, ...]:
+    """Find every log group of the runtime whose spans carry ``service_name``, sorted.
 
     A runtime's spans carry ``service.name`` ``<agent name>.<endpoint>``, and its group is
     ``/aws/bedrock-agentcore/runtimes/<agent name>-<10 characters>-<endpoint>``. The groups under
-    that prefix are listed with ``DescribeLogGroups`` (``client`` is a CloudWatch Logs client),
-    and exactly one must match.
+    that prefix are listed with ``DescribeLogGroups`` (``client`` is a CloudWatch Logs client).
+    Neither an agent name nor an endpoint name can hold a hyphen, so every group of that shape is
+    one runtime of that name on that endpoint: a runtime deleted and created again under the same
+    name leaves its old group behind, and the spans of the window may be in either. So all are
+    returned, for a reader to read them all (:func:`read_span_groups`); none is a runtime that
+    wrote no telemetry this account can read, and :func:`discovered_groups_note` says so.
 
     Raises:
-        AgentCoreLogGroupUnresolved: ``service_name`` is not ``<agent name>.<endpoint>``, no group
-            matches it, or more than one does (a runtime deleted and created again under the same
-            name leaves its old group behind), since reading the wrong group, or none, would
-            report a window with traffic as empty.
+        AgentCoreLogGroupUnresolved: ``service_name`` is not ``<agent name>.<endpoint>``.
+        AgentCoreError: The groups could not be listed.
     """
-    agent, _, endpoint = service_name.rpartition(".")
-    if not re.fullmatch(r"[^\s/*]+", agent) or not re.fullmatch(_ENDPOINT, endpoint):
-        raise AgentCoreLogGroupUnresolved(
-            f"--runtime {service_name!r} is not the runtime's service.name, "
-            "<agent name>.<endpoint> (for example orderbot.DEFAULT), so its log group can't be "
-            "found"
-        )
+    agent, endpoint = _agent_and_endpoint(service_name)
     prefix = f"{RUNTIME_LOG_GROUP_PREFIX}{agent}-"
     shape = re.compile(re.escape(prefix) + "[a-zA-Z0-9]{10}-" + re.escape(endpoint))
     matches: list[str] = []
@@ -236,22 +236,41 @@ def discover_runtime_log_group(client: Any, service_name: str) -> str:
             f"DescribeLogGroups paged past {_DISCOVERY_MAX_PAGES} pages under {prefix}*; refusing "
             "rather than looping"
         )
-    if not matches:
+    return tuple(sorted(set(matches)))
+
+
+def _agent_and_endpoint(service_name: str) -> tuple[str, str]:
+    agent, _, endpoint = service_name.rpartition(".")
+    if not re.fullmatch(r"[^\s/*]+", agent) or not re.fullmatch(_ENDPOINT, endpoint):
         raise AgentCoreLogGroupUnresolved(
-            f"no log group under {prefix}* is for endpoint {endpoint!r}, so runtime "
-            f"{service_name!r} has written no telemetry this account can read. Check that "
+            f"--runtime {service_name!r} is not the runtime's service.name, "
+            "<agent name>.<endpoint> (for example orderbot.DEFAULT), so its log group can't be "
+            "found"
+        )
+    return agent, endpoint
+
+
+def discovered_groups_note(service_name: str, groups: Sequence[str]) -> str | None:
+    """What a read should say about the groups :func:`discover_runtime_log_groups` found.
+
+    ``None`` for exactly one. With none, only ``aws/spans`` is read, which holds no unified
+    runtime's spans; with several, each is named, since each is read.
+    """
+    if len(groups) == 1:
+        return None
+    if not groups:
+        agent, endpoint = _agent_and_endpoint(service_name)
+        return (
+            f"no log group of runtime {service_name!r} was found under "
+            f"{RUNTIME_LOG_GROUP_PREFIX}{agent}-*-{endpoint}, so only {SHARED_SPANS_GROUP} was "
+            "read, which holds a split runtime's spans and no unified runtime's. Check that "
             "--runtime is the runtime's service.name (<agent name>.<endpoint>) and that --region "
             "is the runtime's region"
         )
-    if len(matches) > 1:
-        raise AgentCoreLogGroupUnresolved(
-            f"{len(matches)} log groups match runtime {service_name!r} "
-            f"({', '.join(sorted(matches))}): a runtime created again under the same name leaves "
-            "its old group behind, and reading the wrong one would miss the runtime's spans. Read "
-            "the window through --omni, or remove the old runtime's group if it is no longer "
-            "needed"
-        )
-    return matches[0]
+    return (
+        f"{len(groups)} log groups match runtime {service_name!r}, one for each runtime created "
+        f"under that name, and all of them were read: {', '.join(groups)}"
+    )
 
 
 def split_by_stream(records: Iterable[Any]) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
@@ -313,7 +332,7 @@ def merge_spans(*reads: Iterable[Any]) -> list[dict[str, Any]]:
     return merged
 
 
-def _named_content_groups(spans: list[dict[str, Any]], runtime_group: str) -> list[str]:
+def _named_content_groups(spans: list[dict[str, Any]], runtime_groups: Sequence[str]) -> list[str]:
     """The other content groups the spans name in ``aws.log.group.names``, sorted."""
     named: set[str] = set()
     for span in spans:
@@ -322,8 +341,13 @@ def _named_content_groups(spans: list[dict[str, Any]], runtime_group: str) -> li
             named.add(names)
         elif isinstance(names, list):
             named.update(n for n in names if isinstance(n, str) and n)
-    named.discard(runtime_group)
+    named.difference_update(runtime_groups)
     return sorted(named)
+
+
+def _as_groups(runtime_groups: str | Sequence[str]) -> tuple[str, ...]:
+    """One runtime group, or several (each incarnation of a runtime), as a tuple."""
+    return (runtime_groups,) if isinstance(runtime_groups, str) else tuple(runtime_groups)
 
 
 def _service_name(span: dict[str, Any]) -> str | None:
@@ -332,7 +356,7 @@ def _service_name(span: dict[str, Any]) -> str | None:
 
 def read_span_groups(
     client: Any,
-    runtime_group: str,
+    runtime_groups: str | Sequence[str],
     config: AgentCoreSourceConfig,
     *,
     service_name: str | None = None,
@@ -343,10 +367,11 @@ def read_span_groups(
     """Read a runtime's spans and content over ``config.window`` from both groups, Logs Insights.
 
     Reads ``aws/spans`` (keeping only the spans whose ``service.name`` is ``service_name``, when
-    given, since that group holds every service's), then the runtime's own group once, splitting
-    its records by stream (:func:`split_by_stream`), then any other content group the spans name.
-    With ``trace_id`` every query filters to that one trace. ``named_content=False`` skips the
-    other content groups, for a read that needs the spans only.
+    given, since that group holds every service's), then each of the runtime's own groups once
+    (``runtime_groups`` is one group, or every group :func:`discover_runtime_log_groups` found,
+    possibly none), splitting its records by stream (:func:`split_by_stream`), then any other
+    content group the spans name. With ``trace_id`` every query filters to that one trace.
+    ``named_content=False`` skips the other content groups, for a read that needs the spans only.
 
     With ``cross_check`` (a window read), an empty read is checked against the log store, because
     the Logs Insights index lags it: a read that found no record at all while the runtime's
@@ -361,14 +386,20 @@ def read_span_groups(
     """
     from calibrated_agent_evaluation.agentcore.readers import run_logs_insights
 
+    runtime = _as_groups(runtime_groups)
     shared = run_logs_insights(client, SHARED_SPANS_GROUP, config, trace_id=trace_id)
     if service_name is not None:
         shared = [s for s in shared if isinstance(s, dict) and _service_name(s) == service_name]
-    own = run_logs_insights(client, runtime_group, config, trace_id=trace_id, carry_stream=True)
-    own_spans, content = split_by_stream(own)
-    spans = merge_spans(shared, own_spans)
-    groups = [SHARED_SPANS_GROUP, runtime_group]
-    for group in _named_content_groups(spans, runtime_group) if named_content else []:
+    reads: list[list[dict[str, Any]]] = [shared]
+    content: list[dict[str, Any]] = []
+    for group in runtime:
+        own = run_logs_insights(client, group, config, trace_id=trace_id, carry_stream=True)
+        own_spans, own_content = split_by_stream(own)
+        reads.append(own_spans)
+        content.extend(own_content)
+    spans = merge_spans(*reads)
+    groups = [SHARED_SPANS_GROUP, *runtime]
+    for group in _named_content_groups(spans, runtime) if named_content else []:
         content.extend(
             run_logs_insights(
                 client,
@@ -381,13 +412,13 @@ def read_span_groups(
         )
         groups.append(group)
     if cross_check:
-        _refuse_if_index_behind(client, runtime_group, config, spans=spans, content=content)
+        _refuse_if_index_behind(client, runtime, config, spans=spans, content=content)
     return SpanGroupRead(spans=spans, content=content, groups=tuple(groups))
 
 
 def _refuse_if_index_behind(
     client: Any,
-    runtime_group: str,
+    runtime_groups: Sequence[str],
     config: AgentCoreSourceConfig,
     *,
     spans: list[dict[str, Any]],
@@ -401,16 +432,17 @@ def _refuse_if_index_behind(
         stream = CONTENT_STREAM
     else:
         return
-    if group_has_events(client, runtime_group, config, stream, missing_ok=True):
-        raise AgentCoreSettlingLag(
-            f"Logs Insights returned no record from the {stream!r} stream of {runtime_group!r} in "
-            "the window, but the log store already holds events there: the Insights index is "
-            "lagging, not empty. Retry shortly"
-        )
+    for group in runtime_groups:
+        if group_has_events(client, group, config, stream, missing_ok=True):
+            raise AgentCoreSettlingLag(
+                f"Logs Insights returned no record from the {stream!r} stream of {group!r} in the "
+                "window, but the log store already holds events there: the Insights index is "
+                "lagging, not empty. Retry shortly"
+            )
 
 
 def read_span_groups_from_store(
-    client: Any, runtime_group: str, config: AgentCoreSourceConfig, trace_id: str
+    client: Any, runtime_groups: str | Sequence[str], config: AgentCoreSourceConfig, trace_id: str
 ) -> SpanGroupRead:
     """Read one trace's spans and content from both groups' log store, with ``FilterLogEvents``.
 
@@ -423,12 +455,20 @@ def read_span_groups_from_store(
     """
     from calibrated_agent_evaluation.agentcore.readers import read_trace_events
 
-    shared = read_trace_events(client, SHARED_SPANS_GROUP, config, trace_id)
-    own = read_trace_events(client, runtime_group, config, trace_id, carry_stream=True)
-    own_spans, content = split_by_stream(own)
-    spans = merge_spans(shared, own_spans)
-    groups = [SHARED_SPANS_GROUP, runtime_group]
-    for group in _named_content_groups(spans, runtime_group):
+    runtime = _as_groups(runtime_groups)
+    reads: list[list[dict[str, Any]]] = [
+        read_trace_events(client, SHARED_SPANS_GROUP, config, trace_id)
+    ]
+    content: list[dict[str, Any]] = []
+    for group in runtime:
+        own_spans, own_content = split_by_stream(
+            read_trace_events(client, group, config, trace_id, carry_stream=True)
+        )
+        reads.append(own_spans)
+        content.extend(own_content)
+    spans = merge_spans(*reads)
+    groups = [SHARED_SPANS_GROUP, *runtime]
+    for group in _named_content_groups(spans, runtime):
         content.extend(read_trace_events(client, group, config, trace_id))
         groups.append(group)
     return SpanGroupRead(spans=spans, content=content, groups=tuple(groups))

@@ -111,9 +111,12 @@ one or the other by the runtime's telemetry layout: the shared `aws/spans` group
 stream of the runtime's own group, `/aws/bedrock-agentcore/runtimes/<runtime id>-<endpoint>`, the
 default for agents created since July 2026. It merges the two, so a runtime that switched layouts
 inside the window, or a run whose Gateway spans stay in `aws/spans`, reads as one set of traces.
-It finds the runtime's group from `--runtime` with `logs:DescribeLogGroups`, and stops if no group
-or more than one group matches. A window that held no trace says so on a `[read]` line naming
-the groups it read. With `--omni`, the ingest also counts the window's traces through Logs
+It finds the runtime's group from `--runtime` with `logs:DescribeLogGroups`. A runtime deleted and
+created again under the same name leaves its old group behind, and runtime and endpoint names hold
+no hyphen, so every group of that name and endpoint is one of its runtimes: the reader reads them
+all and names them on a `[read]` line. When it finds none, it reads `aws/spans` alone, which holds
+a split runtime's spans and no unified runtime's, and a `[read]` line says no group was found. A
+window that held no trace says so on a `[read]` line naming the groups it read. With `--omni`, the ingest also counts the window's traces through Logs
 Insights (one more scan, under the same Logs permissions) and stops, naming the missing traces,
 when Omni returned fewer: Omni reads a copy of the account's telemetry, which has a gap where its
 integration did not exist yet.
@@ -166,7 +169,8 @@ window ingest will read the runtime's endpoint, that the CloudWatch Omni domain 
 the runtime sets `AWS_GENAI_CONTENT_EXTRACTION_OPT_OUT=true` so prompts and responses stay on its
 spans. For the endpoint, `--endpoint` (`DEFAULT` unless you name another), it passes only when the
 endpoint's own log group, `/aws/bedrock-agentcore/runtimes/<runtime id>-<endpoint>`, exists and is
-the one group the ingest finds from the runtime's service name, and it says where the endpoint's
+among the groups the ingest finds from the runtime's service name (it names the group of an earlier
+runtime of that name, which the ingest reads too), and it says where the endpoint's
 spans land: in the `spans` stream of that group (unified telemetry), or in `aws/spans` when the
 group has no `spans` stream (split). The ingest reads both. An Omni read queries the account's
 default telemetry and names no domain, so when `ListDomains` lists no domain at all the Omni check

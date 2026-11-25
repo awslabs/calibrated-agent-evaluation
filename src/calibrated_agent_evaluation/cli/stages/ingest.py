@@ -386,6 +386,9 @@ def _ingest_agentcore(
     counts = getattr(report, "scores", None)
     if counts is not None:
         lines.append(_scores_line(counts, config))
+    read_note = getattr(source, "read_note", None)
+    if read_note:
+        lines.append(f"  [read] {read_note}")
     if not report.results:
         lines.append(_empty_window_line(config, getattr(source, "groups_read", ())))
     young_note = getattr(source, "young_note", None)
