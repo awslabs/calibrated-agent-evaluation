@@ -82,6 +82,10 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   "about N s (300 s plus 10 s per trial), plus one confirming read". It said "at most N s", but a
   read under way at that point finishes and a trial whose last read matched is read once more, so
   the read can end past it.
+- `dump` and `load` say in their help that they copy the local store only, and refuse
+  `--backend langfuse` (exit 2) before the store is opened, saying the Langfuse store can't list
+  everything it holds and what to do instead. Before, their help offered the Langfuse backend and
+  the refusal came after it was opened. A judges-only dump and its load take either backend.
 - A judge built from an AgentCore evaluator whose rating scale is categorical or
   multi-dimensional, or from a derived evaluator whose base's scale is, is refused with
   `AgentCoreRatingScaleUnsupported` before any billed call, and `classify_evaluator` classes such
