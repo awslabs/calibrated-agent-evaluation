@@ -106,6 +106,10 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   the first model's answer beside it, and each model replays its own. Before, the second recording
   replaced the first, a paid answer lost. Recording again with the same model replaces its answer
   as before, and existing cassettes read and replay unchanged.
+- When the failure detector or the draft namer refuses a model answer that a cassette holds, the
+  refusal says the answer is cached in that cassette, which replays it in auto and replay mode,
+  and to ask again in record mode. Before, it advised detecting the trace or naming the clusters
+  again, which in auto mode replayed the same answer with no model call.
 
 ## [0.1.0] - 2026-11-24
 

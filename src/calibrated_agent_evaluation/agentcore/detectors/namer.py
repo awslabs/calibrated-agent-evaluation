@@ -41,6 +41,8 @@ from calibrated_agent_evaluation._provenance import capture_provenance
 from calibrated_agent_evaluation.agentcore.detectors._payload import PayloadPickError, pick_one_json
 from calibrated_agent_evaluation.agentcore.detectors.models import (
     OUTPUT_LIMIT_STOP_REASON,
+    RECORD_MODE,
+    cached_answer,
     call_error,
     overflow_cause,
     prepare_model,
@@ -236,16 +238,27 @@ class DetectorDraftNamer:
                 if error is exc:
                     raise
                 raise error from error.__cause__
+            cassette = self._prepared.cassette_path
             if stack.cut_off:
                 # Refused whatever it holds: a whole array in it is no sign the model had finished.
+                # With a cassette, a raised limit is another model stamp, which record mode records.
+                past_cassette = (
+                    ""
+                    if cassette is None
+                    else f" {RECORD_MODE}: the cassette {cassette} holds this answer"
+                )
                 raise DetectorOutputCutOff(
                     f"the namer's answer for {_count(len(clusters), 'cluster')} was cut off at the "
                     f"model's output limit (stop reason {OUTPUT_LIMIT_STOP_REASON!r}), so it is "
                     "incomplete and no draft names were made: raise the limit, for example with "
                     "detector_bedrock_model(model_id, max_tokens=...), or pass fewer clusters, "
-                    "then name the clusters again"
+                    f"then name the clusters again{past_cassette}"
                 )
-            names = _suffix_repeats(_parse_names(text, known=self._known, count=len(clusters)))
+            names = _suffix_repeats(
+                _parse_names(
+                    text, known=self._known, count=len(clusters), again=_name_again(cassette)
+                )
+            )
             self.results.append(
                 NamingResult(
                     names=names,
@@ -329,12 +342,27 @@ def _is_name_array(value: Any) -> bool:
     return isinstance(value, list) and bool(value) and all(isinstance(v, str) for v in value)
 
 
-def _parse_names(text: str, *, known: frozenset[str], count: int) -> list[str]:
+def _name_again(cassette: Path | None) -> str:
+    """What a refusal of the namer's answer says to do next.
+
+    Without a cassette, name the clusters again. With one, the refused answer is cached in it and
+    naming again in auto or replay mode replays it, so the advice is record mode.
+    """
+    if cassette is None:
+        return "name the clusters again"
+    return (
+        f"name the clusters again {RECORD_MODE} to ask the model again, since "
+        f"{cached_answer(cassette)}"
+    )
+
+
+def _parse_names(text: str, *, known: frozenset[str], count: int, again: str) -> list[str]:
     """The one array of exactly one vocabulary name per cluster that the response holds.
 
     Only such an array is a candidate answer, so an example the model quotes beside its answer,
     such as ``["other"]``, is not counted against it. When there is none, the one array of
-    strings the response does hold, if any, says what was wrong with it.
+    strings the response does hold, if any, says what was wrong with it. ``again`` is what each
+    refusal says to do next.
     """
 
     def is_answer(value: Any) -> bool:
@@ -344,18 +372,20 @@ def _parse_names(text: str, *, known: frozenset[str], count: int) -> list[str]:
         return pick_one_json(text, opener="[", accept=is_answer)
     except PayloadPickError as exc:
         refused = exc
-    problem = None if refused.candidates else _answer_problem(text, known=known, count=count)
+    problem = (
+        None if refused.candidates else _answer_problem(text, known=known, count=count, again=again)
+    )
     if problem is None:
         raise DraftNamingError(
             f"the namer's response cannot be read as cluster names ({refused}); it must hold one "
             f"JSON array of exactly {_count(count, 'vocabulary name')}, one per cluster, bare, "
             "in one fenced block, or as the only such array in the text. No draft names were "
-            "made: name the clusters again"
+            f"made: {again}"
         ) from refused
     raise DraftNamingError(problem)
 
 
-def _answer_problem(text: str, *, known: frozenset[str], count: int) -> str | None:
+def _answer_problem(text: str, *, known: frozenset[str], count: int, again: str) -> str | None:
     """What is wrong with the one array of strings ``text`` holds; ``None`` without just one."""
     try:
         names: list[str] = pick_one_json(text, opener="[", accept=_is_name_array)
@@ -365,14 +395,14 @@ def _answer_problem(text: str, *, known: frozenset[str], count: int) -> str | No
         return (
             f"the namer's response gives {_count(len(names), 'name')} for "
             f"{_count(count, 'cluster')}; every cluster needs exactly one name, so no draft "
-            "names were made: name the clusters again"
+            f"names were made: {again}"
         )
     unknown = list(dict.fromkeys(name for name in names if name not in known))
     if unknown:
         return (
             f"the namer's response gives {_count(len(unknown), 'name')} that the vocabulary "
             f"does not hold: {', '.join(_quote(name) for name in unknown)}; every cluster must be "
-            "named from the vocabulary, so no draft names were made: name the clusters again"
+            f"named from the vocabulary, so no draft names were made: {again}"
         )
     return None
 

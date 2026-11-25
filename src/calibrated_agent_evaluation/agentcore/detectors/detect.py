@@ -40,6 +40,8 @@ from calibrated_agent_evaluation._provenance import capture_provenance
 from calibrated_agent_evaluation.agentcore.detectors._payload import PayloadPickError, pick_one_json
 from calibrated_agent_evaluation.agentcore.detectors.models import (
     OUTPUT_LIMIT_STOP_REASON,
+    RECORD_MODE,
+    cached_answer,
     call_error,
     prepare_model,
 )
@@ -83,6 +85,8 @@ _FRAGMENT_CHARS = 200
 _SHOWN_PROBLEMS = 5
 # What to do about an answer in the wrong shape.
 _TRY_AGAIN = "Detect the trace again: a model can answer in another shape on a second try"
+# What to do about an answer that names something the trace or the vocabulary does not hold.
+_TRY_AGAIN_OR_ANOTHER = "Detect the trace again, or use another model"
 
 
 @dataclass(frozen=True)
@@ -240,17 +244,27 @@ class FailureDetector:
                 "call, so its empty result says nothing about the trace; it does this when it "
                 "decides a trace must be split. Detect a smaller trace"
             )
+        cassette = self._prepared.cassette_path
         if model.cut_off:
             # Refused whatever it holds: a whole object in it is no sign the model had finished.
+            # With a cassette, a raised limit is another model stamp, which record mode records.
+            past_cassette = (
+                ""
+                if cassette is None
+                else f" {RECORD_MODE}: the cassette {cassette} holds this answer"
+            )
             raise DetectorOutputCutOff(
                 f"the detector's answer for trace {trace_id!r} was cut off at the model's output "
                 f"limit (stop reason {OUTPUT_LIMIT_STOP_REASON!r}), so it is incomplete and no "
                 "detection is returned. Asked again under the same limit, the model would stop "
                 "at the same point. Raise the limit, for example with "
                 "detector_bedrock_model(model_id, max_tokens=...), then detect the trace again"
+                f"{past_cassette}"
             )
-        findings = _strict_findings(model.text, trace_id)
-        _check_known(findings, vocabulary, converted, trace_id)
+        findings = _strict_findings(model.text, trace_id, again=_try_again(cassette))
+        _check_known(
+            findings, vocabulary, converted, trace_id, again=_try_again(cassette, known=True)
+        )
         _check_agreement(output, findings, trace_id)
         failures = _failures(findings, vocabulary, converted)
         kept = tuple(f for f in failures if _RANK[f.confidence] >= _RANK[self._threshold])
@@ -307,21 +321,42 @@ def _not_prepared(trace_id: str, because: str) -> DetectorCallError:
     )
 
 
-def _strict_findings(text: str, trace_id: str) -> list[_Finding]:
-    """The model's answer read strictly, one finding per category in answer order."""
+def _try_again(cassette: Path | None, *, known: bool = False) -> str:
+    """What a refusal of the model's answer says to do next.
+
+    Without a cassette, detect the trace again. With one, the refused answer is cached in it and
+    detecting again in auto or replay mode replays it, so the advice is record mode. ``known``
+    picks the advice for an answer naming a category or location that does not exist, which
+    another model may also fix.
+    """
+    if cassette is None:
+        return _TRY_AGAIN_OR_ANOTHER if known else _TRY_AGAIN
+    cached = cached_answer(cassette)
+    advice = (
+        f"{cached[0].upper()}{cached[1:]}: detect the trace again {RECORD_MODE} to ask the model "
+        "again"
+    )
+    return f"{advice}, or use another model" if known else advice
+
+
+def _strict_findings(text: str, trace_id: str, *, again: str) -> list[_Finding]:
+    """The model's answer read strictly, one finding per category in answer order.
+
+    ``again`` is what each refusal says to do next.
+    """
     try:
         payload = pick_one_json(text, opener="{", accept=_is_errors_object)
     except PayloadPickError as exc:
         raise DetectorOutputError(
             f"the detector's answer for trace {trace_id!r} cannot be read as one JSON object "
-            f"with an 'errors' key ({exc}); {_answer_start(text)}. {_TRY_AGAIN}"
+            f"with an 'errors' key ({exc}); {_answer_start(text)}. {again}"
         ) from exc
     try:
         parsed = FailureDetectionStructuredOutput.model_validate(payload)
     except ValidationError as exc:
         raise DetectorOutputError(
             f"the detector's answer for trace {trace_id!r} does not follow the detector's output "
-            f"format: {_problems(exc)}. {_TRY_AGAIN}"
+            f"format: {_problems(exc)}. {again}"
         ) from exc
     findings: list[_Finding] = []
     for index, entry in enumerate(parsed.errors):
@@ -332,13 +367,13 @@ def _strict_findings(text: str, trace_id: str) -> list[_Finding]:
                 f"the detector's answer for trace {trace_id!r} cannot be read faithfully: {where} "
                 f"lists {counts[0]} categories, {counts[1]} evidence strings and {counts[2]} "
                 "confidence levels, and each category needs one evidence string and one "
-                f"confidence level. {_TRY_AGAIN}"
+                f"confidence level. {again}"
             )
         if counts[0] == 0:
             raise DetectorOutputError(
                 f"the detector's answer for trace {trace_id!r} cannot be read faithfully: {where} "
                 "names no category, so a location the model flagged would read as nothing found. "
-                f"{_TRY_AGAIN}"
+                f"{again}"
             )
         findings.extend(
             _Finding(entry.location, category, confidence, evidence)
@@ -358,21 +393,26 @@ def _check_known(
     vocabulary: FailureVocabulary,
     converted: ConvertedSession,
     trace_id: str,
+    *,
+    again: str,
 ) -> None:
-    """Refuse a location the trace does not have, or a category the vocabulary does not hold."""
+    """Refuse a location the trace does not have, or a category the vocabulary does not hold.
+
+    ``again`` is what each refusal says to do next.
+    """
     names = set(vocabulary.names())
     for finding in findings:
         if finding.location not in converted.locations:
             raise DetectorOutputError(
                 f"the detector's answer for trace {trace_id!r} points at the location "
                 f"{_quoted(finding.location)}, which is no span or tool call of the trace, so the "
-                "failure cannot be placed. Detect the trace again, or use another model"
+                f"failure cannot be placed. {again}"
             )
         if finding.category not in names:
             raise DetectorOutputError(
                 f"the detector's answer for trace {trace_id!r} names the category "
                 f"{_quoted(finding.category)}, which is not in the detector's failure vocabulary. "
-                "Detect the trace again, or use another model"
+                f"{again}"
             )
 
 

@@ -542,6 +542,67 @@ def test_unreadable_or_malformed_responses_are_refused(
         _detect(corpus_ord, response)
     assert problem in str(refused.value)
     assert "Detect the trace again" in str(refused.value)
+    assert "cassette" not in str(refused.value)
+
+
+# How a refusal says to ask the model again past an answer a cassette holds.
+RECORD_AGAIN = (
+    "in record mode (cassette_mode='record', or CALIBRATED_AGENT_EVALUATION_CASSETTE_MODE=record)"
+)
+
+
+@pytest.mark.parametrize(
+    "rejected",
+    [
+        "not json",
+        _answer(_entry("ORD-1001/orderbot", _finding("made-up-category", "high", "evidence"))),
+    ],
+    ids=["an unreadable answer", "an unknown category"],
+)
+def test_a_rejected_answer_in_a_cassette_says_it_is_cached_and_how_to_record_it_again(
+    corpus_ord: Trace, tmp_path: Path, rejected: str
+) -> None:
+    path = tmp_path / "detector.cassette.json"
+    first, scripted = _detector(
+        rejected, _answer(), cassette_path=path, cassette_mode=Mode.AUTO, max_live_calls=2
+    )
+
+    with pytest.raises(DetectorOutputError, match="ORD-1001") as refused:
+        first.detect(corpus_ord)
+    message = str(refused.value)
+    assert f"This answer is cached in the cassette {path}" in message
+    assert f"detect the trace again {RECORD_AGAIN} to ask the model again" in message
+
+    # In auto mode the cassette replays the answer, the same detector's and a fresh one's.
+    with pytest.raises(DetectorOutputError):
+        first.detect(corpus_ord)
+    fresh, unasked = _detector(_answer(), cassette_path=path, cassette_mode=Mode.AUTO)
+    with pytest.raises(DetectorOutputError):
+        fresh.detect(corpus_ord)
+    assert (len(scripted.calls), unasked.calls) == (1, [])
+
+    # Following the advice asks the model again, and its answer replaces the cached one.
+    recorder, asked = _detector(_answer(), cassette_path=path, cassette_mode=Mode.RECORD)
+    detection = recorder.detect(corpus_ord)
+    assert len(asked.calls) == 1
+    replayer, _ = _detector(cassette_path=path, cassette_mode=Mode.AUTO, max_live_calls=0)
+    assert replayer.detect(corpus_ord) == detection
+    assert len(_entries(path)) == 1
+
+
+def test_a_cut_off_answer_in_a_cassette_says_to_record_again_under_a_higher_limit(
+    corpus_ord: Trace, tmp_path: Path
+) -> None:
+    path = tmp_path / "detector.cassette.json"
+    detector, _ = _detector(
+        '{"errors": [', stop_reason="max_tokens", cassette_path=path, cassette_mode=Mode.AUTO
+    )
+
+    with pytest.raises(DetectorOutputCutOff) as refused:
+        detector.detect(corpus_ord)
+
+    assert f"then detect the trace again {RECORD_AGAIN}" in str(refused.value)
+    assert f"the cassette {path} holds this answer" in str(refused.value)
 
 
 @pytest.mark.parametrize(

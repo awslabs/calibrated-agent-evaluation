@@ -63,6 +63,7 @@ from calibrated_agent_evaluation.agentcore.errors import (
     DetectorSessionTooLarge,
 )
 from calibrated_agent_evaluation.execute.cassette import (
+    MODE_ENV_VAR,
     Cassette,
     CassetteError,
     Mode,
@@ -73,7 +74,9 @@ from calibrated_agent_evaluation.execute.strands_cassette_model import CassetteM
 __all__ = [
     "INPUT_SIZE_SUBSTRINGS",
     "OUTPUT_LIMIT_STOP_REASON",
+    "RECORD_MODE",
     "PreparedModel",
+    "cached_answer",
     "call_error",
     "detector_bedrock_model",
     "overflow_cause",
@@ -100,6 +103,20 @@ INPUT_SIZE_SUBSTRINGS: tuple[str, ...] = (
 #: The stop reason a Bedrock ``ConverseStream`` reply carries when the model stopped it at its
 #: output limit, before it was complete.
 OUTPUT_LIMIT_STOP_REASON = "max_tokens"
+
+#: How a refusal names the cassette mode that asks the model again: every answer a cassette holds
+#: is replayed in auto and replay mode, a refused one too, and record mode calls the model and
+#: records its new answer in place of the old one.
+RECORD_MODE = f"in record mode (cassette_mode='record', or {MODE_ENV_VAR}=record)"
+
+
+def cached_answer(cassette_path: Path) -> str:
+    """How a refusal says the answer it refused is cached in ``cassette_path``."""
+    return (
+        f"this answer is cached in the cassette {cassette_path}, which replays it in auto and "
+        "replay mode"
+    )
+
 
 # A local copy: the vendor-free types module, which names the levels too, may not import this one.
 _CONFIDENCE_LEVELS = ("low", "medium", "high")
@@ -423,6 +440,7 @@ class PreparedModel:
         model: The capturing wrapper at the top of the stack; arm it before each call.
         model_id: The model id resolved when the stack was built, which the stack stamps on every
             cassette entry and every result records.
+        cassette_path: The cassette every answer is recorded in or replayed from, or ``None``.
     """
 
     def __init__(
@@ -432,9 +450,11 @@ class PreparedModel:
         caller_model: Model,
         model_id: str,
         passed_model_id: str | None,
+        cassette_path: Path | None,
     ) -> None:
         self.model = stack
         self.model_id = model_id
+        self.cassette_path = cassette_path
         self._caller_model = caller_model
         self._passed_model_id = passed_model_id
 
@@ -550,7 +570,11 @@ def prepare_model(
         max_live_calls=max_live_calls,
     )
     prepared = PreparedModel(
-        stack, caller_model=checked, model_id=resolved_id, passed_model_id=model_id
+        stack,
+        caller_model=checked,
+        model_id=resolved_id,
+        passed_model_id=model_id,
+        cassette_path=path,
     )
     # Read once here too, so a configuration that cannot be recorded is refused before any call.
     prepared.config_sent()

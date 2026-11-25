@@ -246,6 +246,67 @@ def test_a_bad_namer_response_is_refused_and_no_draft_is_built(
     assert namer.results == []
 
 
+RECORD_AGAIN = (
+    "in record mode (cassette_mode='record', or CALIBRATED_AGENT_EVALUATION_CASSETTE_MODE=record)"
+)
+
+
+@pytest.mark.parametrize(
+    "rejected",
+    [
+        pytest.param(lambda names: "not json", id="no-array"),
+        pytest.param(lambda names: _answer(names[0]), id="too-few-names"),
+        pytest.param(lambda names: _answer(names[0], "made-up-category"), id="an-unknown-name"),
+    ],
+)
+def test_a_rejected_namer_answer_in_a_cassette_says_it_is_cached_and_how_to_record_it_again(
+    tmp_path: Path, vocabulary: FailureVocabulary, rejected: Callable[[tuple[str, ...]], str]
+) -> None:
+    path = tmp_path / "namer.cassette.json"
+    names = vocabulary.names()
+    clusters = [["the agent refunded twice"], ["the agent invented an order"]]
+    scripted = ScriptedModel([rejected(names), _answer(names[0], names[1])])
+    first = _namer(scripted, vocabulary, cassette_path=path, cassette_mode=Mode.AUTO)
+
+    with pytest.raises(DraftNamingError) as refused:
+        first.name_clusters(clusters)
+    message = str(refused.value)
+    assert f"this answer is cached in the cassette {path}" in message
+    assert f"name the clusters again {RECORD_AGAIN} to ask the model again" in message
+
+    # In auto mode the cassette replays the answer, the same namer's and a fresh one's.
+    with pytest.raises(DraftNamingError):
+        first.name_clusters(clusters)
+    unasked = ScriptedModel([_answer(names[0], names[1])])
+    with pytest.raises(DraftNamingError):
+        _namer(unasked, vocabulary, cassette_path=path, cassette_mode=Mode.AUTO).name_clusters(
+            clusters
+        )
+    assert (len(scripted.calls), unasked.calls) == (1, [])
+
+    # Following the advice asks the model again, and its answer replaces the cached one.
+    asked = ScriptedModel([_answer(names[0], names[1])])
+    recorder = _namer(asked, vocabulary, cassette_path=path, cassette_mode=Mode.RECORD)
+    assert recorder.name_clusters(clusters) == [names[0], names[1]]
+    assert len(asked.calls) == 1
+    replayer = _namer(
+        ScriptedModel([]), vocabulary, cassette_path=path, cassette_mode=Mode.AUTO, max_live_calls=0
+    )
+    assert replayer.name_clusters(clusters) == [names[0], names[1]]
+    assert len(_cassette_entries(path)) == 1
+
+
+def test_a_rejected_namer_answer_without_a_cassette_says_to_name_the_clusters_again(
+    vocabulary: FailureVocabulary,
+) -> None:
+    namer = _namer(ScriptedModel(["not json"]), vocabulary)
+
+    with pytest.raises(DraftNamingError) as refused:
+        namer.name_clusters([["the agent refunded twice"]])
+
+    assert str(refused.value).endswith("No draft names were made: name the clusters again")
+
+
 @pytest.mark.parametrize(
     "response",
     [
