@@ -90,6 +90,14 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   with the new `DetectorOutputCutOff`, a `DetectorOutputError`, whose message says it was cut off
   and to raise the limit. Before, the cut-off answer was reported as unreadable, with advice to ask
   again that hit the same limit. `detector_bedrock_model` takes `max_tokens=` to set the limit.
+- The failure detector reports a model error as a trace too large (`DetectorSessionTooLarge`) only
+  when the message is about the size of the input. An error that only mentions `max_tokens`, or
+  says something else is "too long", such as a `max_tokens` setting above the model's maximum, is
+  a `DetectorCallError`. A detector library that asks for a model call other than the one it was
+  checked to make, as after a release that builds its prompt differently, raises the new
+  `DetectorLibraryMismatch`, naming the installed and the checked `strands-agents-evals` and the
+  vendor surface check, where it raised `DetectorSessionTooLarge` with advice to detect a smaller
+  trace.
 
 ## [0.1.0] - 2026-11-24
 

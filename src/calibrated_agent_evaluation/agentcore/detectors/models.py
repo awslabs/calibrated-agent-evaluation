@@ -50,11 +50,16 @@ from strands.types.exceptions import ContextWindowOverflowException
 from strands.types.streaming import StreamEvent
 from strands.types.tools import ToolChoice, ToolSpec
 
+from calibrated_agent_evaluation.agentcore.detectors.vocabulary import (
+    installed_detector,
+    verified_detector,
+)
 from calibrated_agent_evaluation.agentcore.errors import (
     DetectorCallError,
     DetectorCallLimitExceeded,
     DetectorConfigError,
     DetectorError,
+    DetectorLibraryMismatch,
     DetectorSessionTooLarge,
 )
 from calibrated_agent_evaluation.execute.cassette import (
@@ -66,7 +71,7 @@ from calibrated_agent_evaluation.execute.cassette import (
 from calibrated_agent_evaluation.execute.strands_cassette_model import CassetteModel, DeferredModel
 
 __all__ = [
-    "CONTEXT_SUBSTRINGS",
+    "INPUT_SIZE_SUBSTRINGS",
     "OUTPUT_LIMIT_STOP_REASON",
     "PreparedModel",
     "call_error",
@@ -76,14 +81,17 @@ __all__ = [
     "wrap_model",
 ]
 
-#: The message substrings the detector library reads as a context overflow, in lower case. It
-#: matches them against the lower-cased message of any exception a model call raises.
-CONTEXT_SUBSTRINGS: tuple[str, ...] = (
+#: The message substrings that say a model refused its input as over its limit, in lower case. A
+#: detection or a naming reads a model exception whose lower-cased message holds one as "too large".
+#: Each holds one of the substrings the detector library reads as a context overflow, which also
+#: match messages about other things: "max_tokens" alone names the output setting, and "too long"
+#: alone can be about a stop sequence or a wait.
+INPUT_SIZE_SUBSTRINGS: tuple[str, ...] = (
     "context window",
     "context length",
     "context_length",
-    "too long",
-    "max_tokens",
+    "input is too long",
+    "prompt is too long",
     "input_limit",
     "input too large",
 )
@@ -563,17 +571,25 @@ def call_error(exc: BaseException, *, trace_id: str | None = None) -> DetectorEr
         ``exc`` itself when it is a :class:`~calibrated_agent_evaluation.agentcore.DetectorError`
         the stack raised in its own right, such as the live-call limit; for a detection, a
         :class:`~calibrated_agent_evaluation.agentcore.DetectorSessionTooLarge` when the model
-        reported a context overflow or the library asked for a call other than the one direct call;
+        refused its input as over its limit, and a
+        :class:`~calibrated_agent_evaluation.agentcore.DetectorLibraryMismatch` when the library
+        asked for a call other than the one direct call the detector checked it would make;
         otherwise a :class:`~calibrated_agent_evaluation.agentcore.DetectorCallError` chained from
         the original exception.
     """
     if isinstance(exc, _CallRefused):
         if trace_id is not None:
+            # The detector sized the prompt with the library's own check before the call, so a
+            # call other than the expected one means the library is not the one it checked.
             return _chained(
-                DetectorSessionTooLarge(
-                    f"trace {trace_id!r} is too large for one detector call: the detector library "
-                    "asked for a model call other than the one direct call, and it was refused "
-                    "before it was sent; detect a smaller trace, or use a model that reads more"
+                DetectorLibraryMismatch(
+                    f"the detector library asked for a model call for trace {trace_id!r} other "
+                    "than the one direct call it was checked to make, and the call was refused "
+                    f"before it was sent. The installed {installed_detector()} builds, sizes or "
+                    f"splits its prompt differently: install {verified_detector()}, the release "
+                    "Calibrated Agent Evaluation was checked against, or run the vendor surface "
+                    "check, tests/test_agentcore_detectors_surface.py in a checkout of Calibrated "
+                    "Agent Evaluation, to see what changed"
                 ),
                 exc,
             )
@@ -799,11 +815,11 @@ def _json_safe(config: Mapping[str, Any]) -> dict[str, Any]:
 
 
 def _reports_overflow(cause: BaseException) -> bool:
-    """Whether the model's exception says the input was over its limit, as the library reads it."""
+    """Whether the model's exception says its input was over the model's limit."""
     if isinstance(cause, ContextWindowOverflowException):
         return True
     message = str(cause).lower()
-    return any(substring in message for substring in CONTEXT_SUBSTRINGS)
+    return any(substring in message for substring in INPUT_SIZE_SUBSTRINGS)
 
 
 def _failed_message(cause: BaseException, trace_id: str | None) -> str:

@@ -8,8 +8,9 @@ The vocabulary, the detector's prompt and every vendor name the detector adapter
 read from strands-agents-evals 1.6.0, strands-agents 1.45.0 and botocore 1.43.106. A release that
 changes any of them fails here, in ``just check``, before a detection or a replay meets the
 changed surface. The two private vendor helpers the adapter mirrors, ``_serialize_session`` (the
-preflight rebuilds the prompt's session string) and ``_is_context_exceeded`` (the adapter keeps a
-copy of its substrings), are read here and nowhere else.
+preflight rebuilds the prompt's session string) and ``_is_context_exceeded`` (the adapter reads as
+"too large" only input-size messages, each of which this helper reads as an overflow too), are
+read here and nowhere else.
 """
 
 from __future__ import annotations
@@ -37,7 +38,7 @@ from strands_evals.detectors.prompt_templates.failure_detection import get_templ
 from strands_evals.detectors.utils import _is_context_exceeded, _serialize_session
 
 from _helpers import load_corpus_trace
-from calibrated_agent_evaluation.agentcore.detectors.models import CONTEXT_SUBSTRINGS
+from calibrated_agent_evaluation.agentcore.detectors.models import INPUT_SIZE_SUBSTRINGS
 from calibrated_agent_evaluation.agentcore.detectors.session import session_json, trace_to_session
 from calibrated_agent_evaluation.agentcore.detectors.vocabulary import (
     TEMPLATE_VERSION,
@@ -326,7 +327,9 @@ def test_the_installed_detector_matches_the_verified_surface() -> None:
     for trace_id in ("ORD-1001", "CLM-4471"):
         converted = trace_to_session(load_corpus_trace(trace_id))
         assert session_json(converted) == _serialize_session(converted.session), trace_id
-    assert [s for s in CONTEXT_SUBSTRINGS if not _is_context_exceeded(RuntimeError(s))] == []
+    # A subset, not a copy: the library also reads "max_tokens" and "too long" anywhere as an
+    # overflow, and the adapter does not, since those can be about the request's settings.
+    assert [s for s in INPUT_SIZE_SUBSTRINGS if not _is_context_exceeded(RuntimeError(s))] == []
 
     assert Model.__abstractmethods__ == frozenset(
         {"get_config", "stream", "structured_output", "update_config"}

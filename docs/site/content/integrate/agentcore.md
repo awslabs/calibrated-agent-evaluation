@@ -190,7 +190,12 @@ What to expect when a trace or an answer does not fit:
 
 - A probed trace, or one with no spans, raises `SessionConversionError` before any model call.
 - A trace too large for one model call raises `DetectorSessionTooLarge`. The detector would
-  otherwise retry it in chunks with more billed calls; the plug-in stops instead.
+  otherwise retry it in chunks with more billed calls; the plug-in stops instead. A model error
+  about anything but the size of its input, such as a `max_tokens` setting above the model's
+  maximum, raises `DetectorCallError`.
+- When the installed `strands-agents-evals` asks for a model call other than the one the plug-in
+  checked it would make, the call is not sent and the detection raises `DetectorLibraryMismatch`,
+  which names the release to install.
 - An answer that cannot be read exactly, or that names an unknown category or span, raises
   `DetectorOutputError`. A `Detection` with no failures means the model listed none, or that each
   one it listed fell below your `confidence_threshold` (counted in `below_threshold`). An unreadable

@@ -66,6 +66,7 @@ __all__ = [
     "DetectorCallLimitExceeded",
     "DetectorConfigError",
     "DetectorError",
+    "DetectorLibraryMismatch",
     "DetectorOutputCutOff",
     "DetectorOutputError",
     "DetectorSessionTooLarge",
@@ -238,6 +239,15 @@ class SessionConversionError(DetectorError):
 
 class DetectorSessionTooLarge(DetectorError):
     """A trace is too large for the detector's model to read in one call."""
+
+
+class DetectorLibraryMismatch(DetectorError):
+    """The detector library asked for a model call other than the one it was checked to make.
+
+    The call is refused before it is sent. The installed ``strands-agents-evals`` builds, sizes or
+    splits its prompt differently from the release the adapter was checked against, so the message
+    names both releases and the vendor surface check that shows what changed.
+    """
 
 
 class DetectorOutputError(DetectorError):

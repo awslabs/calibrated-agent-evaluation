@@ -46,6 +46,7 @@ from calibrated_agent_evaluation.agentcore.errors import (
     DetectorCallError,
     DetectorCallLimitExceeded,
     DetectorConfigError,
+    DetectorLibraryMismatch,
     DetectorOutputCutOff,
     DetectorOutputError,
     DetectorSessionTooLarge,
@@ -343,8 +344,13 @@ def test_a_prompt_over_the_check_only_with_its_instructions_is_refused_before_an
     [
         ContextWindowOverflowException("the request is over the model's input limit"),
         RuntimeError("Input is too long for requested model"),
+        RuntimeError("prompt is too long: 250000 tokens > 200000 maximum"),
+        RuntimeError(
+            "This model's maximum context length is 8192 tokens. Please reduce the length of the "
+            "prompt"
+        ),
     ],
-    ids=["context window overflow", "too-long message"],
+    ids=["context window overflow", "too-long input", "too-long prompt", "context length"],
 )
 def test_a_model_context_overflow_is_refused_without_a_second_call(
     corpus_ord: Trace, overflow: Exception
@@ -358,16 +364,66 @@ def test_a_model_context_overflow_is_refused_without_a_second_call(
     assert len(scripted.calls) == 1
 
 
+@pytest.mark.parametrize(
+    "refusal",
+    [
+        RuntimeError("ValidationException: max_tokens: 64000 > 32000, the most this model allows"),
+        RuntimeError("ValidationException: a stop sequence is too long for this model"),
+    ],
+    ids=["max_tokens over the model's maximum", "a stop sequence too long"],
+)
+def test_a_max_tokens_configuration_error_is_a_call_error_not_too_large(
+    corpus_ord: Trace, refusal: Exception
+) -> None:
+    # The library reads "max_tokens" and "too long" anywhere as an overflow; these are about the
+    # request's settings, so a smaller trace would not help.
+    detector, scripted = _detector(refusal, _answer(), max_live_calls=2)
+
+    with pytest.raises(DetectorCallError, match="ORD-1001") as refused:
+        detector.detect(corpus_ord)
+    assert refused.value.__cause__ is refusal
+    assert CALL_FAILED in str(refused.value)
+    assert "smaller trace" not in str(refused.value)
+    assert len(scripted.calls) == 1
+
+
+def _assert_names_the_library_and_the_surface_check(message: str) -> None:
+    assert f"The installed strands-agents-evals {version('strands-agents-evals')}" in message
+    assert "install strands-agents-evals 1.6.0" in message
+    assert "tests/test_agentcore_detectors_surface.py" in message
+    assert "smaller trace" not in message
+
+
+def test_a_vendor_prompt_change_while_the_preflight_fits_names_vendor_drift_and_the_surface_check(
+    corpus_ord: Trace, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    real_call_model = failure_detector._call_model  # pyright: ignore[reportPrivateUsage]
+
+    def one_space_more(model: Any, *, system_prompt: str, user_prompt: str) -> str:
+        # A release that builds its prompt differently, here by one trailing space.
+        return real_call_model(model, system_prompt=system_prompt, user_prompt=f"{user_prompt} ")
+
+    monkeypatch.setattr(failure_detector, "_call_model", one_space_more)
+    detector, scripted = _detector(_answer(), max_live_calls=2)
+
+    with pytest.raises(DetectorLibraryMismatch, match="ORD-1001") as refused:
+        detector.detect(corpus_ord)
+    _assert_names_the_library_and_the_surface_check(str(refused.value))
+    assert scripted.calls == []
+
+
 def test_the_vendors_chunked_path_is_refused_before_any_call(
     corpus_ord: Trace, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     # The library chunks when its own check says the prompt is too long; the trace has 4 spans,
-    # enough for it to split.
+    # enough for it to split. The detector's own check, the same function, let it through, so the
+    # library's sizing is not the one the adapter was checked against.
     monkeypatch.setattr(failure_detector, "would_exceed_context", lambda *_a, **_k: True)
     detector, scripted = _detector(_answer(), max_live_calls=2)
 
-    with pytest.raises(DetectorSessionTooLarge, match="ORD-1001"):
+    with pytest.raises(DetectorLibraryMismatch, match="ORD-1001") as refused:
         detector.detect(corpus_ord)
+    _assert_names_the_library_and_the_surface_check(str(refused.value))
     assert scripted.calls == []
 
 
