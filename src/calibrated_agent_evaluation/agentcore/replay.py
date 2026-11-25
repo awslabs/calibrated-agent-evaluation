@@ -14,6 +14,7 @@ and one an executor sent match when they ask the same question.
 from __future__ import annotations
 
 import json
+import shlex
 import tempfile
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field
@@ -442,15 +443,20 @@ def _check_judges(
             newest = _newest(records, judge, fingerprint)
             if newest is None:
                 carried = sorted({str(r.judge_fingerprint) for r in records if r.judge_id == judge})
-                stage = "calibrate" if kind == "calibration" else "bias"
-                into = f" --root {record_root}" if record_root is not None else ""
+                # Each step names the record root, so it writes the records this check reads.
+                into = f" --root {shlex.quote(str(record_root))}" if record_root is not None else ""
+                stage = (
+                    "calibrate --judge FILE"
+                    if kind == "calibration"
+                    else "bias --judge FILE --probes DIR --thresholds FILE"
+                )
                 raise AgentCoreUncertifiedJudge(
                     f"{where}: no {kind} record for this judge and fingerprint in {searched}"
                     + (f" (its records carry {', '.join(carried)})" if carried else "")
                     + ". If the judge was certified in another root, load its records into this "
                     "one: `calibrated-agent-evaluation --root OTHER dump DIR --judges-only --judge "
                     f"FILE` there, then `calibrated-agent-evaluation{into} load DIR`. Otherwise "
-                    f"run `calibrated-agent-evaluation {stage}` for it first"
+                    f"run `calibrated-agent-evaluation{into} {stage}` for it first"
                 )
             value = getattr(newest, field_name)
             if value != wanted:

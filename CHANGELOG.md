@@ -304,6 +304,10 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   `LANGFUSE_*` key is refused before it reads anything from AgentCore. It read the arms and stored
   the read, then exited 1 saying the Langfuse keys were missing, without saying the read was
   stored.
+- `calibrated-agent-evaluation audit retest --verdicts judge` refusing a judge with no
+  calibration or bias record gives the `calibrate` (or `bias`) step with `--root` and the record
+  root it searched, and the flags the step takes, so the command can be pasted. It said to run
+  `calibrated-agent-evaluation calibrate`, which read the default root.
 
 ## [0.1.0] - 2026-11-24
 

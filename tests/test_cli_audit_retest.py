@@ -834,6 +834,9 @@ def test_judge_verdicts_need_the_records_calibrated_agent_evaluation_judge_admit
         assert expected in err
         # The records are looked for in the record root, not in the store the verdict is in.
         assert f"in the record root {case_root}" in err
+        if expected == "no bias record":
+            step = f"calibrated-agent-evaluation --root {case_root} bias --judge FILE --probes DIR"
+            assert step in " ".join(err.split())
         assert _improves(case_root) == []
         assert _audits(case_root) == []
 
@@ -894,7 +897,11 @@ def test_a_judge_certified_only_in_the_replay_root_names_the_record_root_and_the
     assert "If the judge was certified in another root, load its records into this one" in err
     assert "dump DIR --judges-only --judge FILE" in err
     assert f"calibrated-agent-evaluation --root {root} load DIR" in err
-    assert "Otherwise run `calibrated-agent-evaluation calibrate` for it first" in err
+    # The calibrate step names the record root, so pasted it writes where this check reads.
+    assert (
+        f"Otherwise run `calibrated-agent-evaluation --root {root} calibrate --judge FILE` for it "
+        "first" in err
+    )
     assert _improves(root) == []
 
     # Loading the records into the record root is the way out that needs no new gold labels.
