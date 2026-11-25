@@ -494,7 +494,7 @@ def test_a_rekey_collision_is_refused_as_one_assignment_whichever_turn_the_inges
     assert results[0].spans_half_stamped == 1
 
 
-def test_without_rekeying_f029s_mixed_session_traces_come_back_unread(
+def test_without_rekeying_the_ingests_mixed_session_traces_come_back_unread(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     with pytest.raises(AgentCoreArmsMissing) as refused:

@@ -447,7 +447,7 @@ def test_audit_clients_refuse_every_call_outside_the_four_reads_before_sending_i
     ("service", "operation"),
     sorted(AUDIT_READ_OPERATIONS | INGEST_READ_OPERATIONS),
 )
-def test_the_audit_reads_and_f029s_trace_reads_pass_the_guard(
+def test_the_audit_reads_and_the_ingests_trace_reads_pass_the_guard(
     clients: AwsClients, service: str, operation: str
 ) -> None:
     assert _send_or_refuse(clients, service, operation) == [operation]
