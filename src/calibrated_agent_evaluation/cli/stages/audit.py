@@ -18,7 +18,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal
 
-from calibrated_agent_evaluation.cli.dispatch import EXIT_OK, StageOutcome
+from calibrated_agent_evaluation.cli.dispatch import EXIT_DOMAIN_ERROR, EXIT_OK, StageOutcome
 from calibrated_agent_evaluation.cli.errors import CliError, UsageError
 
 if TYPE_CHECKING:
@@ -342,21 +342,32 @@ def _require_pairs(values: Sequence[str] | None) -> list[tuple[str, str]]:
     return pairs
 
 
-def _store_ids(root: Path) -> set[str] | None:
-    """The trace ids the root's local trace store holds, or ``None`` when it holds none."""
-    if not (root / "store.sqlite3").exists():
-        return None
-    from calibrated_agent_evaluation.backends.local import LocalBackend
+def _store_ids(args: argparse.Namespace) -> tuple[set[str], str]:
+    """The trace ids the selected trace store holds, and how the arms summary names that store.
 
-    with LocalBackend(root) as backend:
-        ids = {t.trace_id for t in backend.all_traces()}
-    return ids or None
+    Read through the ``--backend`` store, so under ``--backend langfuse`` the ids are Langfuse's,
+    not those of a local store beside the records. A local root with no store holds none, and is
+    not created by the read.
+    """
+    from calibrated_agent_evaluation.backends.base import scan_traces
+    from calibrated_agent_evaluation.backends.local import store_file
+    from calibrated_agent_evaluation.cli.backends import local_root, open_backend
+
+    if str(getattr(args, "backend", "local")) == "langfuse":
+        name = "the Langfuse trace store"
+    else:
+        name = "this root's trace store"
+        if not store_file(local_root(args)).exists():
+            return set(), name
+    with open_backend(args) as backend:
+        scan = scan_traces(backend)
+    return {t.trace_id for t in scan.traces} | {s.trace_id for s in scan.skipped}, name
 
 
 def _arms(args: argparse.Namespace) -> StageOutcome:
     from calibrated_agent_evaluation.agentcore import optimization
     from calibrated_agent_evaluation.agentcore.arms import RawTraceLog, merge_arms_read, read_arms
-    from calibrated_agent_evaluation.agentcore.audit_report import arms_lines
+    from calibrated_agent_evaluation.agentcore.audit_report import arms_lines, assigned_any
     from calibrated_agent_evaluation.agentcore.readers import LogsInsightsReader, OmniReader
     from calibrated_agent_evaluation.agentcore.sources import (
         AgentCoreSourceConfig,
@@ -405,15 +416,9 @@ def _arms(args: argparse.Namespace) -> StageOutcome:
     with records_lock(root, "agentcore-arms"):
         new = merge_arms_read(load_records_of(root, "agentcore-arms"), read)
         stored = append_records(root, "agentcore-arms", new, locked=True) if new else 0
-    held = _store_ids(root)
-    missing = (
-        None
-        if held is None
-        else sorted(
-            a.trace_id
-            for a in read.assignments
-            if a.status == "assigned" and a.trace_id not in held
-        )
+    held, store = _store_ids(args)
+    missing = sorted(
+        a.trace_id for a in read.assignments if a.status == "assigned" and a.trace_id not in held
     )
     lines = arms_lines(
         read_id=read.read_id,
@@ -423,9 +428,15 @@ def _arms(args: argparse.Namespace) -> StageOutcome:
         rekey_sessions=config.rekey_sessions,
         missing_from_store=missing,
         arns_seen=[a for a in read.arns_seen if a != claim.ab_test_arn],
+        store=store,
     )
+    # The read is stored either way: it records why each trace has no arm.
+    assigned = assigned_any(read.counts)
     return StageOutcome(
-        stage="audit", exit_code=EXIT_OK, summary="\n".join(lines[:1]), detail="\n".join(lines)
+        stage="audit",
+        exit_code=EXIT_OK if assigned else EXIT_DOMAIN_ERROR,
+        summary="\n".join(lines[: 1 if assigned else 2]),
+        detail="\n".join(lines),
     )
 
 

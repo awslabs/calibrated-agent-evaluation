@@ -28,6 +28,7 @@ __all__ = [
     "VENDOR_CLAIM_HEADING",
     "ReadSummary",
     "arms_lines",
+    "assigned_any",
     "bundle_differences",
     "claim_lines",
     "read_summary",
@@ -124,14 +125,27 @@ def arms_lines(
     rekey_sessions: bool,
     missing_from_store: Sequence[str] | None = None,
     arns_seen: Iterable[str] = (),
+    store: str = "this root's trace store",
 ) -> list[str]:
-    """The summary of one arms read."""
+    """The summary of one arms read.
+
+    ``missing_from_store`` is the assigned trace ids ``store`` does not hold, or ``None`` when the
+    store was not checked.
+    """
     path = "Omni" if omni else "Logs Insights"
-    lines = [
-        f"arms read {read_id}: {stored} assignment(s) stored"
-        if stored
-        else f"arms read {read_id}: unchanged, nothing stored",
-    ]
+    assigned = (
+        f"{counts.get('C.traces', 0)} trace(s) assigned to C and {counts.get('T1.traces', 0)} to "
+        f"T1, {counts.get('refused', 0)} refused"
+    )
+    kept = f"{stored} assignment(s) stored" if stored else "unchanged, nothing stored"
+    lines = [f"arms read {read_id}: {assigned}; {kept}"]
+    if not assigned_any(counts):
+        lines.append(
+            "  no trace was assigned to either arm, so no re-test can use this read; it is kept "
+            "with each trace's reason, which `calibrated-agent-evaluation audit report` lists. "
+            "Check the window and the runtime, and any --applied-bundle-attribute or "
+            "--applied-bundle-require value"
+        )
     for arm in ("C", "T1"):
         lines.append(
             f"  {arm}: {counts.get(f'{arm}.traces', 0)} trace(s), "
@@ -155,11 +169,16 @@ def arms_lines(
         )
     if missing_from_store is not None:
         lines.append(
-            f"  {len(missing_from_store)} assigned trace id(s) not in this root's trace store "
+            f"  {len(missing_from_store)} assigned trace id(s) not in {store} "
             f"(read path {path}, re-key sessions {'on' if rekey_sessions else 'off'})"
             + (f": {', '.join(missing_from_store)}" if missing_from_store else "")
         )
     return lines
+
+
+def assigned_any(counts: Mapping[str, int]) -> bool:
+    """Whether an arms read's counts assign at least one trace to an arm."""
+    return counts.get("C.traces", 0) + counts.get("T1.traces", 0) > 0
 
 
 AppliedBundle = Literal["none", "version-named", "version-and-value"]

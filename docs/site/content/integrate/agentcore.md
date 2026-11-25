@@ -343,9 +343,11 @@ A/A comparison, without storing any prompt. A test that is still running is mark
 reads each trace's arm from the experiment ARN and variant name the Gateway stamps on its spans. A
 trace is assigned to its arm, or set aside with the reason: no stamp, half a stamp (one of the two
 attributes), two arms, another experiment, a runtime session split across both arms, or a bundle
-condition you named with `--applied-bundle-attribute` or `--applied-bundle-require`. It prints, per
-arm, the traces and runtime sessions beside AgentCore's sample sizes, and how many assigned traces
-your store does not hold. Each read is kept under an id built from what was read and how, and a
+condition you named with `--applied-bundle-attribute` or `--applied-bundle-require`. It prints how
+many traces it assigned to each arm and how many it refused, and how many assigned traces the trace
+store does not hold (the `--backend` store, so Langfuse under `--backend langfuse`; an empty store
+holds none of them). A read that assigns no trace to either arm is stored with each trace's reason,
+and the command exits 1. Each read is kept under an id built from what was read and how, and a
 stored read never changes.
 
 If the agent writes its messages as span attributes rather than the `otel-rt-logs` records the
@@ -685,6 +687,7 @@ The messages below are specific to AgentCore. The rest are on
 | traces refused with `runtime session ... has traces in C and T1` | one runtime session's traces sit in both arms | the session's arm is ambiguous; nothing to fix on this side |
 | an assignment refused with `traces arrived under source id` | two traces share the id the source delivered them under (with `--rekey-sessions`, two turns of one runtime session) | read a narrower window, or without `--rekey-sessions` if the store was ingested without it |
 | a trace refused naming `--applied-bundle-attribute` or `--applied-bundle-require` values | the trace's spans don't carry the bundle version or value you required | check the agent applied the arm's bundle; drop the flag to count traces regardless |
+| `no trace was assigned to either arm, so no re-test can use this read` | every trace in the window was refused, unassigned or another experiment's, often for an `--applied-bundle-require` value no trace carries | read the stored reasons with `calibrated-agent-evaluation audit report`, fix the window, runtime or flag, and read again |
 | `arms read ... is already stored and this re-read differs` | a stored read never changes, and this one added, dropped or reassigned a trace | read another window (it is kept beside the first) |
 | `... trace(s) came back without their message content` in an arms read | the agent writes its messages as span attributes, not as the `otel-rt-logs` records the ingest reads, so the ingest refuses those traces | the arms are still read from the spans' stamps; the traces can't be replayed from this window |
 | `calibrated-agent-evaluation audit retest ... needs --development-root` | a re-test must show its held-out slice was not what the change was developed on | pass the store of the development traces; a session-span recommendation names them by trace id |

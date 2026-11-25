@@ -133,6 +133,12 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   it looked in (`--root`) and gives both ways out: load the judge's records from the root that
   certified it (`dump --judges-only`, then `load`), or run `calibrate` or `bias`. It named only the
   replay store the verdict was in and said to run `calibrate`, which needs new gold labels.
+- `calibrated-agent-evaluation audit arms` says how many traces it assigned to each arm and how
+  many it refused, and exits 1 when it assigned none (the read is still stored, with each trace's
+  reason); it printed the number of assignments stored, refused ones included, and exited 0. Its
+  count of assigned traces the store does not hold reads the `--backend` store, so it works under
+  `--backend langfuse`, and an empty store counts every assigned trace; before, both cases dropped
+  the line.
 
 ## [0.1.0] - 2026-11-24
 

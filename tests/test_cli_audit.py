@@ -399,6 +399,122 @@ def test_assigned_ids_the_store_lacks_are_counted_beside_the_read_path(
     assert "read path Logs Insights, re-key sessions on" in out
 
 
+def _assigned_ids(root: Path) -> list[str]:
+    return sorted(a["trace_id"] for a in _assignments(root) if a["status"] == "assigned")
+
+
+def test_arms_into_an_empty_store_counts_every_assigned_id_as_missing(
+    tmp_path: Path,
+    aws: Any,
+    monkeypatch: pytest.MonkeyPatch,
+    readers: type[_FakeReader],
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    assert _run_abtest(tmp_path, monkeypatch) == EXIT_OK
+    monkeypatch.setattr(
+        optimization, "audit_clients", lambda region=None, profile=None: _NoClients()
+    )
+    capsys.readouterr()
+
+    assert _arms(tmp_path, "--rekey-sessions") == EXIT_OK
+
+    out = capsys.readouterr().out
+    ids = _assigned_ids(tmp_path)
+    assert len(ids) == 9
+    assert "9 assigned trace id(s) not in this root's trace store (read path " in out
+    assert ", ".join(ids) in out
+    # Counting reads the store; it does not create one.
+    assert not (tmp_path / "store.sqlite3").exists()
+
+
+def _langfuse_store(monkeypatch: pytest.MonkeyPatch, trace_ids: list[str]) -> None:
+    """``--backend langfuse`` reads a Langfuse project holding ``trace_ids``."""
+    import calibrated_agent_evaluation.cli.backends as cli_backends
+    from _helpers import make_span, make_trace
+    from calibrated_agent_evaluation.backends.langfuse import LangfuseBackend, LangfuseLike
+    from test_backends_langfuse import StubLangfuseClient
+
+    project = LangfuseBackend(cast("LangfuseLike", StubLangfuseClient()))
+    for trace_id in trace_ids:
+        project.put_trace(make_trace(trace_id=trace_id, spans=[make_span(trace_id=trace_id)]))
+    real = cli_backends.backend_from_flag
+    monkeypatch.setattr(
+        cli_backends,
+        "backend_from_flag",
+        lambda flag, **kw: project if flag == "langfuse" else real(flag, **kw),
+    )
+    monkeypatch.setenv("LANGFUSE_PUBLIC_KEY", "pk-test")
+
+
+def test_arms_under_backend_langfuse_counts_ids_missing_from_the_langfuse_store(
+    tmp_path: Path,
+    aws: Any,
+    monkeypatch: pytest.MonkeyPatch,
+    readers: type[_FakeReader],
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    from calibrated_agent_evaluation.backends.local import LocalBackend
+    from calibrated_agent_evaluation.schema.serde import trace_from_dict
+
+    # A stale local store beside the records holds another trace, and is not the one counted.
+    fixture = Path(__file__).resolve().parents[1] / "fixtures" / "normalized" / "CLM-4471.json"
+    with LocalBackend(tmp_path) as local:
+        local.put_trace(trace_from_dict(json.loads(fixture.read_text(encoding="utf-8"))))
+    assert _run_abtest(tmp_path, monkeypatch) == EXIT_OK
+    monkeypatch.setattr(
+        optimization, "audit_clients", lambda region=None, profile=None: _NoClients()
+    )
+    # A first read finds which ids the window assigns; the Langfuse store then holds two.
+    assert _arms(tmp_path, "--rekey-sessions") == EXIT_OK
+    ids = _assigned_ids(tmp_path)
+    _langfuse_store(monkeypatch, ids[:2])
+    capsys.readouterr()
+
+    arms = ["--ab-test-id", _TEST_ID, "--runtime", "fixture-runtime", *_WINDOW, "--rekey-sessions"]
+    code = main(["--backend", "langfuse", "--root", str(tmp_path), "audit", "arms", *arms])
+
+    assert code == EXIT_OK
+    out = capsys.readouterr().out
+    assert "7 assigned trace id(s) not in the Langfuse trace store" in out
+    assert ", ".join(ids[2:]) in out
+    assert ids[0] not in out.split("Langfuse trace store")[1]
+
+
+def test_an_arms_read_with_every_trace_refused_says_so_and_does_not_exit_0(
+    tmp_path: Path,
+    aws: Any,
+    monkeypatch: pytest.MonkeyPatch,
+    readers: type[_FakeReader],
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    monkeypatch.delenv("CALIBRATED_AGENT_EVALUATION_EXPLAIN")
+    assert _run_abtest(tmp_path, monkeypatch) == EXIT_OK
+    monkeypatch.setattr(
+        optimization, "audit_clients", lambda region=None, profile=None: _NoClients()
+    )
+    assert _arms(tmp_path, "--rekey-sessions") == EXIT_OK
+    out = capsys.readouterr().out
+    assert "5 trace(s) assigned to C and 4 to T1, 5 refused; 16 assignment(s) stored" in out
+
+    # A required bundle value no trace carries refuses every trace the window stamped.
+    wrong = ["--applied-bundle-attribute", "config.bundle_version"]
+    wrong += ["--applied-bundle-require", "config.source=no-such-source"]
+    code = _arms(tmp_path, "--rekey-sessions", *wrong)
+
+    assert code == EXIT_DOMAIN_ERROR
+    err = capsys.readouterr().err
+    assert "0 trace(s) assigned to C and 0 to T1, " in err
+    assert "no trace was assigned to either arm, so no re-test can use this read" in err
+    # The read is still stored, with each trace's reason.
+    reads: dict[str, list[dict[str, Any]]] = {}
+    for a in _assignments(tmp_path):
+        reads.setdefault(a["read_id"], []).append(a)
+    assert len(reads) == 2
+    refused = next(group for group in reads.values() if group[0]["applied_bundle_require"])
+    assert {a["status"] for a in refused} - {"refused", "unassigned", "other-experiment"} == set()
+    assert all(a["reason"] for a in refused)
+
+
 @pytest.mark.parametrize("omni", [False, True], ids=["logs-insights", "omni"])
 def test_audit_arms_reads_through_the_agentcore_source_over_its_real_readers(
     tmp_path: Path, aws: Any, monkeypatch: pytest.MonkeyPatch, omni: bool
