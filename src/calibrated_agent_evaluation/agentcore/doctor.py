@@ -116,9 +116,9 @@ class CheckResult(_DoctorModel):
 class DoctorTarget(_DoctorModel):
     """The account slice to check, from the CLI flags.
 
-    ``runtime_name`` is the runtime's name or its id (``<name>-<10 letters or digits>``), as
-    ``--runtime`` takes either. ``endpoint`` is the runtime endpoint whose spans are checked,
-    ``DEFAULT`` unless one is named: each endpoint of a runtime has its own log group.
+    ``runtime_name`` is the runtime's name, its id (``<name>-<10 letters or digits>``) or its
+    ARN, as ``--runtime`` takes any of them. ``endpoint`` is the runtime endpoint whose spans are
+    checked, ``DEFAULT`` unless one is named: each endpoint of a runtime has its own log group.
     """
 
     region: str
@@ -179,11 +179,32 @@ def _pages(client: Any, method: str, key: str, **params: Any) -> Iterator[dict[s
         yield from page.get(key, [])
 
 
+def _runtime_arn_parts(value: str) -> tuple[str, str] | None:
+    """``(region, runtime id)`` of a runtime ARN, or ``None`` when ``value`` is not one."""
+    from calibrated_agent_evaluation.agentcore.runtime import AGENT_RUNTIME_ARN
+
+    if re.fullmatch(AGENT_RUNTIME_ARN, value) is None:
+        return None
+    return value.split(":")[3], value.rsplit("/", 1)[-1]
+
+
 def _find_runtime(clients: AwsClients, name_or_id: str) -> dict[str, Any] | None:
-    """The runtime ``name_or_id`` names, by its name or by its id, as ``--runtime`` takes either."""
+    """The runtime ``--runtime`` names, by its name, its id or its ARN.
+
+    An ARN names one runtime in one region and account, so it is matched whole, and one of
+    another region than the clients' is not looked for (:func:`_no_runtime` names its region).
+    """
+    arn = _runtime_arn_parts(name_or_id)
+    if arn is not None and arn[0] != clients.region:
+        return None
     control = clients.client("bedrock-agentcore-control")
     for runtime in _pages(control, "list_agent_runtimes", "agentRuntimes"):
-        if name_or_id in (runtime.get("agentRuntimeName"), runtime.get("agentRuntimeId")):
+        names = (
+            (runtime.get("agentRuntimeArn"),)
+            if arn is not None
+            else (runtime.get("agentRuntimeName"), runtime.get("agentRuntimeId"))
+        )
+        if name_or_id in names:
             return runtime
     return None
 
@@ -194,13 +215,23 @@ def _no_runtime(check: str, name: str | None, region: str) -> CheckResult:
             name=check,
             status="unknown",
             observed="no runtime named",
-            next_step="pass --runtime NAME (or its id) to check a deployed AgentCore Runtime",
+            next_step=(
+                "pass --runtime NAME (or its id or ARN) to check a deployed AgentCore Runtime"
+            ),
+        )
+    arn = _runtime_arn_parts(name)
+    if arn is not None and arn[0] != region:
+        return CheckResult(
+            name=check,
+            status="fail",
+            observed=f"runtime {name} is in {arn[0]}, and the check reads {region}",
+            next_step=f"pass --region {arn[0]}, the runtime ARN's region",
         )
     return CheckResult(
         name=check,
         status="fail",
-        observed=f"no runtime with the name or id {name!r} in {region}",
-        next_step="check the runtime's name or id and --region",
+        observed=f"no runtime with the name, id or ARN {name!r} in {region}",
+        next_step="check the runtime's name, id or ARN, and --region",
     )
 
 

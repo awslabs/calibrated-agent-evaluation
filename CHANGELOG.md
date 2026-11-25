@@ -266,8 +266,9 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - A refusal of the CLI's own (`CliError`) no longer prints its class name under `--explain` or
   `CALIBRATED_AGENT_EVALUATION_EXPLAIN=1`: the message is printed as it is, followed by the type of
   the error it wraps, `(from AgentCoreError)`. It read `CliError: ...`.
-- `calibrated-agent-evaluation doctor --agentcore --runtime` takes the runtime's id as well as its
-  name; given the id, it reported that no runtime had that name.
+- `calibrated-agent-evaluation doctor --agentcore --runtime` takes the runtime's id or its ARN as
+  well as its name; given the id, it reported that no runtime had that name. An ARN is matched
+  whole, and one of another region than `--region` is refused saying to pass its region.
 - `calibrated-agent-evaluation doctor --agentcore` takes `--endpoint` (default `DEFAULT`) and
   passes its runtime check only when the window ingest will read that endpoint: the endpoint's own
   log group exists and is among the groups the ingest finds from the runtime's service name. It says

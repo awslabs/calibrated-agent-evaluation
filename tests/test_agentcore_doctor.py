@@ -740,7 +740,54 @@ def test_an_unknown_runtime_name_fails_the_runtime_checks() -> None:
 
     assert result.status == "fail"
     assert "nl_sql_agent" in result.observed
-    assert "name or id" in result.observed
+    assert "name, id or ARN" in result.observed
+
+
+def test_a_runtime_arn_given_to_runtime_finds_the_runtime() -> None:
+    account = Account()
+    account.respond(
+        "bedrock-agentcore-control",
+        "list_agent_runtimes",
+        {"agentRuntimes": [_runtime_summary("other", "other-0000000001"), _runtime_summary()]},
+    )
+    account.respond(
+        "bedrock-agentcore-control",
+        "get_agent_runtime",
+        _runtime_detail({"AWS_GENAI_CONTENT_EXTRACTION_OPT_OUT": "true"}),
+    )
+
+    (result,) = account.run(
+        _target(runtime_name=_runtime_summary()["agentRuntimeArn"]),
+        checks=(ContentExtractionCheck(),),
+    ).results
+
+    assert result.status == "pass", result
+    account.stub("bedrock-agentcore-control").assert_no_pending_responses()
+
+
+def test_a_runtime_arn_of_another_region_says_to_pass_its_region() -> None:
+    arn = f"arn:aws:bedrock-agentcore:eu-west-1:000000000000:runtime/{_RUNTIME_ID}"
+    account = Account()
+
+    (result,) = account.run(_target(runtime_name=arn), checks=(ContentExtractionCheck(),)).results
+
+    # The ARN names a runtime of another region; the region read is not searched for it.
+    assert result.status == "fail", result
+    assert result.next_step == "pass --region eu-west-1, the runtime ARN's region"
+    account.stub("bedrock-agentcore-control").assert_no_pending_responses()
+
+
+def test_a_runtime_arn_of_another_account_is_not_matched_by_its_id() -> None:
+    arn = f"arn:aws:bedrock-agentcore:{_REGION}:999999999999:runtime/{_RUNTIME_ID}"
+    account = Account()
+    account.respond(
+        "bedrock-agentcore-control", "list_agent_runtimes", {"agentRuntimes": [_runtime_summary()]}
+    )
+
+    (result,) = account.run(_target(runtime_name=arn), checks=(ContentExtractionCheck(),)).results
+
+    assert result.status == "fail", result
+    assert "name, id or ARN" in result.observed
 
 
 def test_a_runtime_id_given_to_runtime_finds_the_runtime() -> None:
