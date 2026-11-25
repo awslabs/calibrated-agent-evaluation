@@ -338,13 +338,15 @@ def read_span_groups(
     service_name: str | None = None,
     trace_id: str | None = None,
     cross_check: bool = False,
+    named_content: bool = True,
 ) -> SpanGroupRead:
     """Read a runtime's spans and content over ``config.window`` from both groups, Logs Insights.
 
     Reads ``aws/spans`` (keeping only the spans whose ``service.name`` is ``service_name``, when
     given, since that group holds every service's), then the runtime's own group once, splitting
     its records by stream (:func:`split_by_stream`), then any other content group the spans name.
-    With ``trace_id`` every query filters to that one trace.
+    With ``trace_id`` every query filters to that one trace. ``named_content=False`` skips the
+    other content groups, for a read that needs the spans only.
 
     With ``cross_check`` (a window read), an empty read is checked against the log store, because
     the Logs Insights index lags it: a read that found no record at all while the runtime's
@@ -366,7 +368,7 @@ def read_span_groups(
     own_spans, content = split_by_stream(own)
     spans = merge_spans(shared, own_spans)
     groups = [SHARED_SPANS_GROUP, runtime_group]
-    for group in _named_content_groups(spans, runtime_group):
+    for group in _named_content_groups(spans, runtime_group) if named_content else []:
         content.extend(
             run_logs_insights(
                 client,

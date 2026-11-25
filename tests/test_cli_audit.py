@@ -611,7 +611,13 @@ def test_an_arms_read_with_every_trace_refused_says_so_and_does_not_exit_0(
 def test_audit_arms_reads_through_the_agentcore_source_over_its_real_readers(
     tmp_path: Path, aws: Any, monkeypatch: pytest.MonkeyPatch, omni: bool
 ) -> None:
-    from _arms_fixture import content_records, span_records, stub_insights, stub_omni
+    from _arms_fixture import (
+        content_records,
+        span_records,
+        stub_insights,
+        stub_omni,
+        stub_omni_counts,
+    )
 
     # One trace per runtime session, so re-keying each to its session collides nowhere.
     one = [s for s in MAIN if s.label in {"c-1", "c-2", "t-1", "t-2", "c-nosession"}]
@@ -625,6 +631,11 @@ def test_audit_arms_reads_through_the_agentcore_source_over_its_real_readers(
         (stub_omni if omni else stub_insights)(stub, span_records(one), content_records(one))
         stub.activate()
         stubs.append(stub)
+        if omni:
+            counts = Stubber(made.client("logs"))
+            stub_omni_counts(counts, span_records(one))
+            counts.activate()
+            stubs.append(counts)
         return made
 
     monkeypatch.setattr(optimization, "audit_clients", stubbed)

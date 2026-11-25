@@ -470,11 +470,12 @@ def _omni_round(stub: Stubber, rows: list[dict[str, Any]]) -> None:
 def test_audit_clients_let_the_omni_trace_reader_finish_and_stop_its_session(
     clients: AwsClients,
 ) -> None:
+    from _arms_fixture import stub_omni_counts
     from calibrated_agent_evaluation.agentcore.readers import OmniReader
     from calibrated_agent_evaluation.agentcore.sources import AgentCoreSourceConfig, TimeWindow
 
     config = AgentCoreSourceConfig(
-        runtime="fixture-runtime",
+        runtime="fixture-runtime.DEFAULT",
         window=TimeWindow(start="2026-10-28T19:00:00+00:00", end="2026-10-28T20:00:00+00:00"),
         omni=True,
     )
@@ -482,13 +483,22 @@ def test_audit_clients_let_the_omni_trace_reader_finish_and_stop_its_session(
     span = {"traceId": "t-1", "spanId": "sp-1", "session_id": "s-1", "@message": json.dumps({})}
     _omni_round(stub, [span])
     _omni_round(stub, [])
+    # The read's trace count is checked against Logs Insights, through the guard too.
+    counts = Stubber(clients.client("logs"))
+    held = {
+        "traceId": "t-1",
+        "spanId": "sp-1",
+        "resource": {"attributes": {"service.name": "fixture-runtime.DEFAULT"}},
+    }
+    stub_omni_counts(counts, [held])
 
-    with stub:
+    with stub, counts:
         traces = list(OmniReader(clients, config).read_traces())
 
     assert [t.trace_id for t in traces] == ["t-1"]
     # Both session stops were consumed: a guard without the stop would leave a response queued.
     stub.assert_no_pending_responses()
+    counts.assert_no_pending_responses()
 
 
 # --- recommendations ------------------------------------------------------------------------

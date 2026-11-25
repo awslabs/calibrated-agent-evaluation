@@ -8,6 +8,7 @@ Also what both readers agree on: which traces a window holds.
 
 from __future__ import annotations
 
+import contextlib
 import json
 import math
 from datetime import UTC, datetime, timedelta
@@ -62,6 +63,33 @@ def _complete(rows: list[dict], partial: bool = False) -> dict:
         "rows": rows,
         "statistics": {"partialResults": {"partialResultsDetected": partial}},
     }
+
+
+def _stub_counts(
+    stub: Stubber, reads: list[list[dict[str, Any]]], group: str, *, discover: bool = True
+) -> None:
+    """Queue the Omni reader's Logs Insights count read, once per read, holding ``reads``' spans.
+
+    The Omni reader checks each read against the traces Logs Insights holds for the runtime: the
+    runtime's own group found (unless named), then aws/spans and that group, its spans only.
+    """
+    if discover:
+        stub.add_response("describe_log_groups", {"logGroups": [{"logGroupName": group}]})
+    for spans in reads:
+        for docs in (spans, []):
+            rows = [
+                [{"field": "@message", "value": json.dumps(d)}, {"field": "@ptr", "value": f"p{i}"}]
+                for i, d in enumerate(docs)
+            ]
+            stub.add_response("start_query", {"queryId": "q"})
+            stub.add_response(
+                "get_query_results",
+                {
+                    "results": rows,
+                    "statistics": {"recordsMatched": float(len(rows))},
+                    "status": "Complete",
+                },
+            )
 
 
 def _stub_query(stub: Stubber, rows: list[dict], *, partial: bool = False) -> None:
@@ -136,8 +164,16 @@ def test_read_traces_runs_two_queries_and_joins_content() -> None:
     ]
     _stub_query(stub, span_rows)  # spans query
     _stub_query(stub, content_rows)  # content query
-    with stub:
-        traces = list(OmniReader(clients, _config()).read_traces())
+    group = "/aws/bedrock-agentcore/runtimes/nl_sql_agent-a1b2c3d4e5-DEFAULT"
+    logs = Stubber(clients.client("logs"))
+    held = {
+        "traceId": "t-1",
+        "spanId": "sp-1",
+        "resource": {"attributes": {"service.name": "nl_sql_agent"}},
+    }
+    _stub_counts(logs, [[held]], group, discover=False)
+    with stub, logs:
+        traces = list(OmniReader(clients, _config(log_group=group)).read_traces())
     assert len(traces) == 1
     assert traces[0].trace_id == "t-1"
     assert traces[0].session_ids == ("s-1",)
@@ -268,6 +304,7 @@ def _read_window(
     """Read one window through ``kind``'s reader, the AWS reads stubbed, checking each bound."""
     padded = _padded(config)
     clients = _clients()
+    extra: list[Stubber] = []
     reader: OmniReader | LogsInsightsReader
     if kind == "omni":
         stub = Stubber(clients.client("cloudwatchomni"))
@@ -282,6 +319,9 @@ def _read_window(
             )
             stub.add_response("get_telemetry_query_results", _complete(rows))
             stub.add_response("stop_telemetry_query_session", {})
+        counts = Stubber(clients.client("logs"))
+        _stub_counts(counts, [spans], content_group or _TIMED_GROUP, discover=discover)
+        extra.append(counts)
         reader = OmniReader(clients, config.model_copy(update={"omni": True}))
     else:
         stub = Stubber(clients.client("logs"))
@@ -305,9 +345,12 @@ def _read_window(
         if spans and not logs:  # spans without content are checked against the log store
             stub.add_response("filter_log_events", {"events": []})
         reader = LogsInsightsReader(clients, config.model_copy(update={"omni": False}))
-    with stub:
+    with contextlib.ExitStack() as stack:
+        for stubber in (stub, *extra):
+            stack.enter_context(stubber)
         traces = list(reader.read_traces())
-    stub.assert_no_pending_responses()
+    for stubber in (stub, *extra):
+        stubber.assert_no_pending_responses()
     return traces, reader
 
 
@@ -426,16 +469,20 @@ class _Clock:
         self.t += timedelta(seconds=seconds)
 
 
-def _stub_reads(kind: str, clients: AwsClients, reads: list[tuple[list[Any], list[Any]]]) -> Any:
-    """Queue each read's span and content responses on ``kind``'s client, in order."""
+def _stub_reads(
+    kind: str, clients: AwsClients, reads: list[tuple[list[Any], list[Any]]]
+) -> list[Stubber]:
+    """Queue each read's span and content responses on ``kind``'s clients, in order."""
+    group = reads[-1][0][0]["resource"]["attributes"]["aws.log.group.names"]
     if kind == "omni":
         stub = Stubber(clients.client("cloudwatchomni"))
         for spans, logs in reads:
             for rows in (_omni_rows(spans), _content_rows(logs)):
                 _stub_query(stub, rows)
-        return stub
+        counts = Stubber(clients.client("logs"))
+        _stub_counts(counts, [spans for spans, _ in reads], group)
+        return [stub, counts]
     stub = Stubber(clients.client("logs"))
-    group = reads[-1][0][0]["resource"]["attributes"]["aws.log.group.names"]
     stub.add_response("describe_log_groups", {"logGroups": [{"logGroupName": group}]})
     for spans, logs in reads:
         stub.add_response("start_query", {"queryId": "q"})
@@ -444,7 +491,7 @@ def _stub_reads(kind: str, clients: AwsClients, reads: list[tuple[list[Any], lis
         stub.add_response("get_query_results", _insights_results(logs, stream="otel-rt-logs"))
         if not spans and not logs:  # an empty read is checked against the runtime's spans stream
             stub.add_response("filter_log_events", {"events": []})
-    return stub
+    return [stub]
 
 
 @pytest.mark.parametrize("kind", ["omni", "logs-insights"])
@@ -470,16 +517,53 @@ def test_a_young_window_whose_first_read_is_empty_is_read_again(kind: str, tmp_p
     clock = _Clock(datetime.fromisoformat(window.end) + timedelta(seconds=30))
     settle = SettlePolicy(lag_seconds=30, now=clock.now, sleep=clock.sleep)
     clients = _clients()
-    stub = _stub_reads(kind, clients, [([], []), (spans, logs), (spans, logs)])
+    stubs = _stub_reads(kind, clients, [([], []), (spans, logs), (spans, logs)])
     reader = OmniReader(clients, config) if kind == "omni" else LogsInsightsReader(clients, config)
     backend = LocalBackend(":memory:")
 
-    with stub:
+    with contextlib.ExitStack() as stack:
+        for stub in stubs:
+            stack.enter_context(stub)
         report = ingest_agentcore(
             AgentCoreTraceSource(reader, config, settle=settle), backend=backend
         )
 
-    stub.assert_no_pending_responses()
+    for stub in stubs:
+        stub.assert_no_pending_responses()
     assert report.ingested == 1
     assert report.exit_code == 0
     assert backend.get_trace(run["trace_id"]).spans
+
+
+def test_an_omni_read_that_returns_fewer_traces_than_logs_insights_holds_is_refused() -> None:
+    # Omni's copy of the account's telemetry holds 13 of the window's 18 traces: its integration
+    # did not exist for part of the window.
+    since = datetime(2026, 10, 1, 0, 0, tzinfo=UTC)
+    spans = [
+        _timed_span(
+            f"{n:032x}",
+            f"s-{n}",
+            since + timedelta(minutes=n),
+            since + timedelta(minutes=n, seconds=30),
+        )
+        for n in range(1, 19)
+    ]
+    config = AgentCoreSourceConfig(
+        runtime=_TIMED_RUNTIME,
+        window=TimeWindow(start=since.isoformat(), end=(since + timedelta(hours=1)).isoformat()),
+        omni=True,
+    )
+    clients = _clients()
+    omni = Stubber(clients.client("cloudwatchomni"))
+    _stub_query(omni, _omni_rows(spans[:13]))
+    _stub_query(omni, [])
+    logs = Stubber(clients.client("logs"))
+    _stub_counts(logs, [spans], _TIMED_GROUP)
+
+    with omni, logs, pytest.raises(AgentCorePartialResult) as refused:
+        list(OmniReader(clients, config).read_traces())
+
+    message = str(refused.value)
+    assert "13 of the 18 traces" in message
+    assert "5 missing" in message
+    assert "without --omni" in message

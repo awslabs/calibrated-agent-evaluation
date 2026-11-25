@@ -33,6 +33,7 @@ from typing import TYPE_CHECKING, Any
 from calibrated_agent_evaluation.agentcore.errors import (
     AgentCoreArmSessionAmbiguous,
     AgentCoreError,
+    AgentCorePartialResult,
     AgentCoreTruncatedResult,
 )
 from calibrated_agent_evaluation.agentcore.sources import (
@@ -300,11 +301,19 @@ def traces_in_window(
 
 
 class OmniReader:
-    """Reads a runtime's traces and evaluator scores through one CloudWatch Omni SQL client."""
+    """Reads a runtime's traces and evaluator scores through one CloudWatch Omni SQL client.
+
+    Omni reads a copy of the account's telemetry, which has gaps when its integration started
+    after the traces or was recreated, so each trace read is checked against the trace count
+    Logs Insights holds for the same runtime and window (one more scan): a shortfall is refused.
+    """
 
     def __init__(self, clients: AwsClients, config: AgentCoreSourceConfig) -> None:
         self._clients = clients
         self._config = config
+        # The log groups the last cross-check read, in order.
+        self.groups_read: tuple[str, ...] = ()
+        self._runtime_group = config.log_group
 
     def _client(self) -> Any:
         return self._clients.client(_OMNI_SERVICE)
@@ -314,13 +323,43 @@ class OmniReader:
 
         Reads back before the window by the longest run and :data:`WINDOW_PAD_SECONDS` past it,
         and keeps the traces whose root span ended in the window (see :func:`traces_in_window`).
+        Refuses (:class:`AgentCorePartialResult`) before yielding anything when Logs Insights
+        holds a trace of the window that Omni's copy does not.
         """
         client = self._client()
         padded = _padded(self._config)
         span_rows, _ = run_omni_query(client, build_omni_sql(padded, session_name="spans"))
         content_rows, _ = run_omni_query(client, _content_sql(padded))
         logs_by_trace = _group_content(content_rows)
-        yield from traces_in_window(_group_traces(span_rows, logs_by_trace), self._config)
+        traces = list(traces_in_window(_group_traces(span_rows, logs_by_trace), self._config))
+        self._refuse_a_shortfall(traces, padded)
+        yield from traces
+
+    def _refuse_a_shortfall(self, traces: list[RawTrace], padded: AgentCoreSourceConfig) -> None:
+        """Refuse a read missing a trace Logs Insights holds for the same runtime and window."""
+        logs = self._clients.client(_LOGS_SERVICE)
+        if self._runtime_group is None:
+            self._runtime_group = discover_runtime_log_group(logs, self._config.runtime)
+        read = read_span_groups(
+            logs,
+            self._runtime_group,
+            padded,
+            service_name=self._config.runtime,
+            named_content=False,
+        )
+        self.groups_read = read.groups
+        held = {raw.trace_id for raw in traces_in_window(group_spans(read.spans), self._config)}
+        missing = sorted(held - {raw.trace_id for raw in traces})
+        if missing:
+            shown = ", ".join(missing[:5]) + (", ..." if len(missing) > 5 else "")
+            raise AgentCorePartialResult(
+                f"the Omni read of runtime {self._config.runtime!r} returned "
+                f"{len(held) - len(missing)} of the {len(held)} traces Logs Insights holds for the "
+                f"window ({len(missing)} missing: {shown}), so Omni's copy of the telemetry has a "
+                "gap there (its integration started after the traces, or was recreated, or a "
+                "window read this soon has not been copied yet); refused rather than returned "
+                "short. Read the window without --omni, or again later"
+            )
 
     def read_scores(self) -> Iterator[dict[str, Any]]:
         """Yield each successful evaluator-result record for the window (empty when none).
@@ -835,6 +874,40 @@ def _session_id(span: dict[str, Any]) -> str | None:
     return (span.get("attributes") or {}).get("session.id")
 
 
+def group_spans(
+    spans: list[dict[str, Any]], logs_by_trace: dict[str, list[dict[str, Any]]] | None = None
+) -> Iterator[RawTrace]:
+    """Group decoded span records into :class:`RawTrace` s, in first-seen order.
+
+    Each trace gets its content records from ``logs_by_trace``, its distinct session ids, and
+    the runtime session its ``/invocations`` span names.
+    """
+    logs_by_trace = logs_by_trace or {}
+    order: list[str] = []
+    spans_by_trace: dict[str, list[dict[str, Any]]] = {}
+    sessions_by_trace: dict[str, list[str]] = {}
+    for span in spans:
+        trace_id = span.get("traceId")
+        if not isinstance(trace_id, str):
+            continue
+        if trace_id not in spans_by_trace:
+            spans_by_trace[trace_id] = []
+            sessions_by_trace[trace_id] = []
+            order.append(trace_id)
+        spans_by_trace[trace_id].append(span)
+        session = _session_id(span)
+        if isinstance(session, str) and session and session not in sessions_by_trace[trace_id]:
+            sessions_by_trace[trace_id].append(session)
+    for trace_id in order:
+        yield RawTrace(
+            trace_id=trace_id,
+            span_records=spans_by_trace[trace_id],
+            log_records=logs_by_trace.get(trace_id, []),
+            session_ids=tuple(sorted(sessions_by_trace[trace_id])),
+            runtime_session_id=_runtime_session(spans_by_trace[trace_id]),
+        )
+
+
 class LogsInsightsReader:
     """Reads a runtime's traces (and scores) from CloudWatch Logs Insights — the non-Omni path.
 
@@ -893,29 +966,7 @@ class LogsInsightsReader:
     def _group_traces(
         self, spans: list[dict[str, Any]], logs_by_trace: dict[str, list[dict[str, Any]]]
     ) -> Iterator[RawTrace]:
-        order: list[str] = []
-        spans_by_trace: dict[str, list[dict[str, Any]]] = {}
-        sessions_by_trace: dict[str, list[str]] = {}
-        for span in spans:
-            trace_id = span.get("traceId")
-            if not isinstance(trace_id, str):
-                continue
-            if trace_id not in spans_by_trace:
-                spans_by_trace[trace_id] = []
-                sessions_by_trace[trace_id] = []
-                order.append(trace_id)
-            spans_by_trace[trace_id].append(span)
-            session = _session_id(span)
-            if isinstance(session, str) and session and session not in sessions_by_trace[trace_id]:
-                sessions_by_trace[trace_id].append(session)
-        for trace_id in order:
-            yield RawTrace(
-                trace_id=trace_id,
-                span_records=spans_by_trace[trace_id],
-                log_records=logs_by_trace.get(trace_id, []),
-                session_ids=tuple(sorted(sessions_by_trace[trace_id])),
-                runtime_session_id=_runtime_session(spans_by_trace[trace_id]),
-            )
+        return group_spans(spans, logs_by_trace)
 
     def read_scores(self) -> Iterator[dict[str, Any]]:
         """Yield each successful evaluator-result in the window (empty when not requested).

@@ -113,7 +113,10 @@ default for agents created since July 2026. It merges the two, so a runtime that
 inside the window, or a run whose Gateway spans stay in `aws/spans`, reads as one set of traces.
 It finds the runtime's group from `--runtime` with `logs:DescribeLogGroups`, and stops if no group
 or more than one group matches. A window that held no trace says so on a `[read]` line naming
-the groups it read.
+the groups it read. With `--omni`, the ingest also counts the window's traces through Logs
+Insights (one more scan, under the same Logs permissions) and stops, naming the missing traces,
+when Omni returned fewer: Omni reads a copy of the account's telemetry, which has a gap where its
+integration did not exist yet.
 
 The ingest reads the window once its telemetry has settled:
 `CALIBRATED_AGENT_EVALUATION_AGENTCORE_SETTLE_SECONDS` after `--until`, 300 by default. It waits

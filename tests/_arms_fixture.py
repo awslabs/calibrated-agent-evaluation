@@ -318,6 +318,22 @@ def stub_omni(
     _omni_round(stub, omni_content_rows(content))
 
 
+def stub_omni_counts(stub: Any, spans: Sequence[dict[str, Any]], *, discover: bool = True) -> None:
+    """Queue, on a CloudWatch Logs client, the Omni reader's check of its trace count.
+
+    The runtime's own group found by listing (unless named), then aws/spans holding ``spans``
+    and that group holding none, as on a split runtime.
+    """
+    if discover:
+        stub.add_response(
+            "describe_log_groups", {"logGroups": [{"logGroupName": runtime_group(spans)}]}
+        )
+    stub.add_response("start_query", {"queryId": "q-count-spans"})
+    stub.add_response("get_query_results", insights_results(spans))
+    stub.add_response("start_query", {"queryId": "q-count-group"})
+    stub.add_response("get_query_results", insights_results([], stream="spans"))
+
+
 STAMPED_DIR = "fixtures/raw/agentcore/abtest/stamped"
 
 

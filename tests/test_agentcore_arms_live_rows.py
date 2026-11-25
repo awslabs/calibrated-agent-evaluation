@@ -26,7 +26,7 @@ pytest.importorskip("boto3")
 
 from botocore.stub import Stubber
 
-from _arms_fixture import insights_results, runtime_group
+from _arms_fixture import insights_results, runtime_group, stub_omni_counts
 from _fixture_json import read_json
 from calibrated_agent_evaluation.agentcore import optimization
 from calibrated_agent_evaluation.cli import main
@@ -134,6 +134,10 @@ def _read(
         if omni:
             _omni_round(stub, _load("omni_spans.json.gz"))
             _omni_round(stub, _load("omni_content.json.gz"))
+            # Omni's trace count is checked against the traces Logs Insights holds.
+            counts = Stubber(clients.client("logs"))
+            stub_omni_counts(counts, _load("insights_spans.json.gz"))
+            return [stub, counts]
         else:
             spans = _load("insights_spans.json.gz")
             stub.add_response(

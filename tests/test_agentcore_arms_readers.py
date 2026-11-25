@@ -9,6 +9,7 @@ the ingest's session re-keying and its collision refusal are its own and not a d
 
 from __future__ import annotations
 
+import contextlib
 from typing import Any
 
 import pytest
@@ -28,6 +29,7 @@ from _arms_fixture import (
     span_records,
     stub_insights,
     stub_omni,
+    stub_omni_counts,
 )
 from calibrated_agent_evaluation.agentcore.arms import ARM_ARN_ATTRIBUTE, RawTraceLog, read_arms
 from calibrated_agent_evaluation.agentcore.errors import AgentCoreArmsMissing
@@ -73,10 +75,13 @@ def _read(
     stub = Stubber(clients.client(service))
     spans, content = span_records(specs, order), content_records(specs)
     (stub_omni if omni else stub_insights)(stub, spans, content)
+    counts = Stubber(clients.client("logs"))
+    if omni:
+        stub_omni_counts(counts, spans)
     reader = OmniReader(clients, config) if omni else LogsInsightsReader(clients, config)
     log = RawTraceLog(reader)
     source = AgentCoreTraceSource(log, config)
-    with stub:
+    with stub, counts if omni else contextlib.nullcontext():
         read = read_arms(
             source,
             ab_test_arn=AB_TEST_ARN,
