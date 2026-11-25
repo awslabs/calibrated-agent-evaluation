@@ -29,10 +29,12 @@ from _agentcore_runtime_fakes import (
     ANSWER,
     REGION,
     RUNTIME_ARN,
+    RUNTIME_GROUP,
     StubbedAwsClients,
     add_invocation_response,
     add_preflight_responses,
     add_stop_response,
+    add_store_read,
     json_body,
     sse_body,
     stop_params,
@@ -131,10 +133,12 @@ def _stop_fails(clients: StubbedAwsClients) -> None:
 
 
 def _one_prompt(clients: StubbedAwsClients, *, preflight: bool = True) -> None:
-    """Queue a whole successful prompt: the preflight when asked for, one answer and one stop."""
+    """Queue a whole successful prompt: the preflight when asked for, one answer, the log store
+    read that finds the run's root span, and one stop."""
     if preflight:
         add_preflight_responses(clients)
     add_invocation_response(clients)
+    add_store_read(clients)
     add_stop_response(clients)
 
 
@@ -303,6 +307,195 @@ def test_each_probe_prompt_gets_its_own_session_and_one_stop(
     assert [record.session_id for record in adapter.run_records] == sessions
     assert [record.session_stop for record in adapter.run_records] == ["stopped", "stopped"]
     clients.assert_no_pending_responses()
+
+
+# --- the wait for the run's root span before the stop -------------------------------------------
+
+# A span of the run that is not its root: the agent's own, whose parent is the /invocations span.
+_CHILD_SPAN = {"traceId": "0" * 31 + "1", "spanId": "c" * 16, "parentSpanId": "a" * 16}
+
+
+class _Sleeps:
+    """Records each wait instead of sleeping."""
+
+    def __init__(self) -> None:
+        self.waits: list[float] = []
+
+    def __call__(self, seconds: float) -> None:
+        self.waits.append(seconds)
+
+
+def _operations(clients: StubbedAwsClients) -> list[str]:
+    return [call.operation for call in clients.calls if call.operation != "GetAgentRuntime"][1:]
+
+
+@pytest.mark.parametrize("layout", ["split", "unified"])
+def test_the_probe_stops_a_session_only_after_the_runs_root_span_is_in_the_log_store(
+    tmp_path: Path, clients: StubbedAwsClients, layout: str
+) -> None:
+    add_preflight_responses(clients)
+    add_invocation_response(clients)
+    # The first read finds the agent's span and no root yet; the second finds the root.
+    add_store_read(clients, root=False, spans=[_CHILD_SPAN], layout=layout)
+    add_store_read(clients, spans=[_CHILD_SPAN], layout=layout)
+    add_stop_response(clients)
+    sleeps = _Sleeps()
+
+    with _adapter(clients, tmp_path, sleep=sleeps, span_poll_seconds=5.0) as adapter:
+        response = adapter.send(_PROMPT)
+
+    assert response.text == ANSWER
+    assert _operations(clients) == [
+        "InvokeAgentRuntime",
+        *["FilterLogEvents"] * 4,
+        "StopRuntimeSession",
+    ]
+    # Both groups are read each time: aws/spans and the endpoint's own, in that order.
+    assert [c.params["logGroupName"] for c in clients.calls_to("FilterLogEvents")] == [
+        "aws/spans",
+        RUNTIME_GROUP,
+    ] * 2
+    [sent] = clients.calls_to("InvokeAgentRuntime")
+    w3c = _w3c_trace_id(sent.params["traceParent"])
+    assert all(w3c in c.params["filterPattern"] for c in clients.calls_to("FilterLogEvents"))
+    assert sleeps.waits == [5.0]
+    [record] = adapter.run_records
+    assert record.session_stop == "stopped"
+    assert record.spans_incomplete is None
+    clients.assert_no_pending_responses()
+
+
+def test_the_probe_stops_at_the_deadline_and_records_spans_may_be_incomplete(
+    tmp_path: Path, clients: StubbedAwsClients, caplog: pytest.LogCaptureFixture
+) -> None:
+    add_preflight_responses(clients)
+    add_invocation_response(clients)
+    # A 10 s wait read every 5 s is three reads, none of which finds the root.
+    for _ in range(3):
+        add_store_read(clients, root=False, spans=[_CHILD_SPAN])
+    add_stop_response(clients)
+    sleeps = _Sleeps()
+
+    adapter = _adapter(
+        clients, tmp_path, sleep=sleeps, span_wait_seconds=10.0, span_poll_seconds=5.0
+    )
+    with caplog.at_level(logging.WARNING), adapter:
+        response = adapter.send(_PROMPT)
+
+    # The reply is the probe's result, and it is returned; the session is stopped all the same.
+    assert response.text == ANSWER
+    assert sleeps.waits == [5.0, 5.0]
+    assert _operations(clients)[-1] == "StopRuntimeSession"
+    [record] = adapter.run_records
+    assert record.session_stop == "stopped"
+    assert record.spans_incomplete is not None
+    assert record.spans_incomplete.startswith("spans may be incomplete: its root span was not")
+    assert "about 10 s after the reply" in record.spans_incomplete
+    assert _manifest(tmp_path) == [record]
+    assert any(record.session_id in r.getMessage() for r in caplog.records)
+    clients.assert_no_pending_responses()
+
+
+def test_a_failed_store_check_still_stops_the_session(
+    tmp_path: Path, clients: StubbedAwsClients
+) -> None:
+    add_preflight_responses(clients)
+    add_invocation_response(clients)
+    clients.stub("logs").add_client_error(
+        "filter_log_events",
+        service_error_code="AccessDeniedException",
+        service_message=f"not allowed {_SENTINEL}",
+        http_status_code=400,
+    )
+    add_stop_response(clients)
+
+    with _adapter(clients, tmp_path) as adapter:
+        response = adapter.send(_PROMPT)
+
+    assert response.text == ANSWER
+    [record] = adapter.run_records
+    assert record.session_stop == "stopped"
+    assert record.spans_incomplete is not None
+    assert "could not be read for its root span (AccessDeniedException)" in record.spans_incomplete
+    assert _SENTINEL not in record.spans_incomplete
+    clients.assert_no_pending_responses()
+
+
+def test_an_interrupted_wait_for_the_root_span_still_stops_the_session(
+    tmp_path: Path, clients: StubbedAwsClients
+) -> None:
+    def interrupt(_seconds: float) -> None:
+        raise KeyboardInterrupt
+
+    add_preflight_responses(clients)
+    add_invocation_response(clients)
+    add_store_read(clients, root=False)
+    add_stop_response(clients)
+
+    with _adapter(clients, tmp_path, sleep=interrupt) as adapter:
+        with pytest.raises(KeyboardInterrupt):
+            adapter.send(_PROMPT)
+        stopped_by_the_prompt = _sessions(clients, "StopRuntimeSession")
+
+    [record] = adapter.run_records
+    assert stopped_by_the_prompt == [record.session_id]
+    assert record.error_code == "KeyboardInterrupt"
+
+
+def test_a_reply_with_an_agent_error_waits_for_the_root_span_then_is_refused(
+    tmp_path: Path, clients: StubbedAwsClients
+) -> None:
+    # The runtime ran and answered, so its spans are worth keeping whatever the reply says.
+    add_preflight_responses(clients)
+    add_invocation_response(clients, sse_body({"error": "boom", "error_type": "ValueError"}))
+    add_store_read(clients)
+    add_stop_response(clients)
+
+    with _adapter(clients, tmp_path) as adapter, pytest.raises(AgentReportedError):
+        adapter.send(_PROMPT)
+
+    assert _operations(clients) == [
+        "InvokeAgentRuntime",
+        "FilterLogEvents",
+        "FilterLogEvents",
+        "StopRuntimeSession",
+    ]
+    [record] = adapter.run_records
+    assert record.error_code == "AgentReportedError"
+    assert record.spans_incomplete is None
+
+
+def test_an_invocation_that_got_no_reply_is_stopped_at_once(
+    tmp_path: Path, clients: StubbedAwsClients
+) -> None:
+    add_preflight_responses(clients)
+    _fail(clients, "RuntimeClientError", 424)
+    add_stop_response(clients)
+
+    with _adapter(clients, tmp_path) as adapter, pytest.raises(RuntimeInvocationError):
+        adapter.send(_PROMPT)
+
+    assert _operations(clients) == ["InvokeAgentRuntime", "StopRuntimeSession"]
+    clients.assert_no_pending_responses()
+
+
+@pytest.mark.parametrize(
+    ("overrides", "named"),
+    [
+        ({"span_wait_seconds": -1.0}, "span_wait_seconds=-1.0"),
+        ({"span_wait_seconds": math.inf}, "span_wait_seconds=inf"),
+        ({"span_wait_seconds": True}, "span_wait_seconds=True"),
+        ({"span_poll_seconds": 0}, "span_poll_seconds=0"),
+        ({"span_poll_seconds": math.nan}, "span_poll_seconds=nan"),
+    ],
+)
+def test_the_probe_adapter_refuses_a_span_wait_it_cannot_keep_naming_it(
+    tmp_path: Path, clients: StubbedAwsClients, overrides: dict[str, Any], named: str
+) -> None:
+    with pytest.raises(RuntimeInvocationError, match=named):
+        _adapter(clients, tmp_path, **overrides)
+
+    assert clients.built == []
 
 
 def test_a_busy_probe_session_is_retried_with_the_same_session_and_payload(
@@ -512,13 +705,12 @@ def test_the_preflight_runs_once_before_the_first_probe_invocation(
         adapter.send(_PROMPT)
         adapter.send(_PROMPT)
 
+    prompt = ["InvokeAgentRuntime", "FilterLogEvents", "FilterLogEvents", "StopRuntimeSession"]
     assert [call.operation for call in clients.calls] == [
         "GetAgentRuntimeEndpoint",
         "GetAgentRuntime",
-        "InvokeAgentRuntime",
-        "StopRuntimeSession",
-        "InvokeAgentRuntime",
-        "StopRuntimeSession",
+        *prompt,
+        *prompt,
     ]
     assert [(r.runtime_version, r.runtime_version_source) for r in adapter.run_records] == [
         ("24", source),

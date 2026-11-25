@@ -342,14 +342,20 @@ calibrated-agent-evaluation probe --executor agentcore --runtime-arn "$RUNTIME_A
 
 This sends each `--prompt`, or the probe's two built-in prompts when none is given, through the same
 SigV4 call path as `calibrated-agent-evaluation generate --run --executor agentcore`, signed with
-the credentials of `--profile` (default `AWS_PROFILE`). It reads no spans, so it needs no span
+the credentials of `--profile` (default `AWS_PROFILE`). It stores no spans, so it needs no span
 reader and runs live today, and each reply is stored as a probed, outcome-only trace: the prompt as
 input, the final text as output, no spans. Use it when you may invoke an agent on AgentCore Runtime
 but cannot read its spans.
 
-- Each prompt runs in a session of its own, stopped once the reply is read, whatever the outcome.
-  Its trace ID holds the run's W3C trace ID, so probing again adds traces and never replaces
-  earlier ones.
+- Each prompt runs in a session of its own. Stopping a session ends the runtime before its
+  exporter sends the spans it still holds, among them the run's root span, which ends last, so
+  after a reply the probe waits for the run's root span to reach the log store before it stops the
+  session: it reads the run's trace from `aws/spans` and the endpoint's own log group with
+  `FilterLogEvents` (unbilled) every 5 seconds, for about 60. When the root span isn't there by
+  then, or the log store can't be read, the probe stops the session anyway, records on the run's
+  record that its spans may be incomplete (`spans_incomplete`), and its summary counts those runs.
+  A prompt whose invocation got no reply is stopped at once. Each trace ID holds the run's W3C
+  trace ID, so probing again adds traces and never replaces earlier ones.
 - Both `--authorized` and `--yes` are required. Without `--authorized` the probe is refused before
   its plan is printed. With it, the plan (the runtime ARN, the qualifier, the configuration bundle
   when one is named, and how many billed invocations) is printed before any billed call, and
@@ -365,7 +371,10 @@ but cannot read its spans.
 - `--endpoint`, the `--auth-*` flags, `--timeout` (pass `--read-timeout`, default 300 seconds) and
   the `--battery` flags are refused with `--executor agentcore`.
 
-The probe makes the same four calls as the executor, so it needs the same permissions. An endpoint
+The probe makes the same four calls as the executor, so it needs the same permissions, plus
+`logs:FilterLogEvents` on `aws/spans` and on the endpoint's own log group,
+`/aws/bedrock-agentcore/runtimes/<runtime id>-<qualifier>`, for the wait; without it, every run is
+stopped as one whose spans may be incomplete. An endpoint
 you call over HTTP with a bearer token, an API key or raw headers still goes through the URL probe
 (`--endpoint`), which speaks the AgentCore request shapes and reads server-sent event replies. Both
 are in [Probe a black-box endpoint](probe-black-box.md).

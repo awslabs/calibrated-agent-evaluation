@@ -25,10 +25,12 @@ from calibrated_agent_evaluation.cli.agentcore_route import (
     billed_call_budget,
     cassette_mode_from_env,
     check_trace_store,
+    incomplete_spans_note,
     manifest_dir,
     manifest_report,
     require_agentcore_extra,
     require_agentcore_options,
+    root_span_wait,
     target_fields,
 )
 from calibrated_agent_evaluation.cli.dispatch import EXIT_OK, StageOutcome
@@ -169,6 +171,9 @@ def policy_battery_through_agentcore(args: argparse.Namespace) -> StageOutcome:
         "(never gold: a human label is needed before any calibration uses one)"
     )
     lines.append(manifest_report(adapter, manifest))
+    note = incomplete_spans_note(adapter)
+    if note is not None:
+        lines.append(note)
     lines.append(f"probe record {record_id}")
     return StageOutcome(stage="probe", exit_code=EXIT_OK, summary="\n".join(lines))
 
@@ -194,7 +199,8 @@ def _print_plan(
         "against the AgentCore "
         f"runtime {target.runtime_arn} at qualifier {target.qualifier}{bundle}: each trial is one "
         "billed invocation, retried with the same session when it is busy or throttled, after "
-        "read-only calls that check the runtime. Then read-only Logs Insights and FilterLogEvents "
+        f"read-only calls that check the runtime, and {root_span_wait('trial')}. Then read-only "
+        "Logs Insights and FilterLogEvents "
         "reads of aws/spans fetch each trial's Policy decisions. After the last trial they are "
         f"read every {POLL_INTERVAL_SECONDS:g} s until, for each trial, the span index holds every "
         f"span the log store has on two reads in a row, for about {wait:g} s "

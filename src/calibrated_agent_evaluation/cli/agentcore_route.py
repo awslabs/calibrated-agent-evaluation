@@ -331,6 +331,7 @@ def print_plan(
     reads_spans: bool,
     cassette: str | None = None,
     billed_reads: int = 0,
+    waits_for_root: bool = False,
 ) -> None:
     """Print to stderr what a run that can call AWS will call; call it before any AWS call.
 
@@ -352,6 +353,8 @@ def print_plan(
         cassette: The cassette the runs are recorded in, which keeps them when one fails.
         billed_reads: The most billed calls the span reader makes per ``noun``, as
             :func:`billed_span_reads` gives them; 0 when its reads are not billed.
+        waits_for_root: True when each session is stopped only once its run's root span is in
+            the log store, as the probe adapter stops them (:func:`root_span_wait`).
     """
     sends = f"{count} {noun}" if count == 1 else f"{count} {noun}s"
     bundle = (
@@ -361,7 +364,9 @@ def print_plan(
         else ""
     )
     if not reads_spans:
-        reads = "no spans are read, so the replies are stored as probed, outcome-only traces"
+        reads = "no spans are stored, so the replies are stored as probed, outcome-only traces"
+        if waits_for_root:
+            reads += f"; {root_span_wait()}"
     elif billed_reads:
         reads = (
             f"the span reader reads each run's spans through CloudWatch Omni, whose queries are "
@@ -388,6 +393,37 @@ def print_plan(
         f"It stops at the first {noun} that fails, and {lost}: {kept}.",
         file=sys.stderr,
         flush=True,
+    )
+
+
+def root_span_wait(noun: str = "run") -> str:
+    """How the probe adapter stops each session, in the words its plans use.
+
+    Args:
+        noun: What one invocation is called, as in "each trial's session".
+    """
+    from calibrated_agent_evaluation.agentcore.runtime_probe import (
+        DEFAULT_SPAN_POLL_SECONDS,
+        DEFAULT_SPAN_WAIT_SECONDS,
+    )
+
+    return (
+        f"each {noun}'s session is stopped once its root span is in the log store, which "
+        "read-only FilterLogEvents reads of aws/spans and the endpoint's own log group check "
+        f"every {DEFAULT_SPAN_POLL_SECONDS:g} s for about {DEFAULT_SPAN_WAIT_SECONDS:g} s; a "
+        "session stopped without it is recorded as one whose spans may be incomplete"
+    )
+
+
+def incomplete_spans_note(runs: RecordsRuns) -> str | None:
+    """A line counting the runs stopped before their root span was seen, or ``None`` for none."""
+    unseen = [r for r in runs.run_records if getattr(r, "spans_incomplete", None)]
+    if not unseen:
+        return None
+    return (
+        f"{len(unseen)} of the {len(runs.run_records)} run(s) had their session stopped before "
+        "its root span reached the log store, so their spans in AWS may be incomplete; each one's "
+        "run record says why (spans_incomplete)"
     )
 
 

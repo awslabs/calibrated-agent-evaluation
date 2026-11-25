@@ -262,6 +262,15 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   so, naming the runtime, the window, the read path and the log groups read, and suggests
   `--omni` (or dropping it) or another window. It blamed the agent's build, saying only agents on
   `BedrockAgentCoreApp` carry the arm stamps, which it still says when traces came back unstamped.
+- `calibrated-agent-evaluation probe --executor agentcore`, and `--policy-cases` through it, stops
+  each session only once the run's root span is in the log store: after the reply it reads the
+  run's trace from `aws/spans` and the endpoint's own log group with `FilterLogEvents` (unbilled)
+  every 5 seconds for about 60, then stops the session. At that deadline, or when the log store
+  can't be read, it stops the session anyway, records why the run's spans may be incomplete on its
+  run record (the new `spans_incomplete` field; earlier manifests still load), and the summary
+  counts those runs. It stopped each session as soon as the reply was read, which ended the
+  runtime before it sent the run's last spans, so AWS kept traces without their root span.
+  `RuntimeProbeAdapter` takes `span_wait_seconds` and `span_poll_seconds`.
 
 ## [0.1.0] - 2026-11-24
 

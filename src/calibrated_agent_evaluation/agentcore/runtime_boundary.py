@@ -122,7 +122,9 @@ class RunState:
     Make one with :meth:`RuntimeCallBoundary.start_run`. ``ids`` are what a live invocation
     carries. ``trace_id``, ``session_id``, ``w3c_trace_id`` and the timing are what the record
     names: the run's own, or a replayed entry's. ``ended`` stays ``None`` unless a replay names the
-    recorded end; the record otherwise ends when it is built.
+    recorded end; the record otherwise ends when it is built. ``spans_incomplete`` is set by a
+    caller that waits for the run's spans before its session is stopped and stopped it without
+    seeing them, saying why.
     """
 
     ids: RunIds
@@ -138,6 +140,7 @@ class RunState:
     runtime_info: RuntimeInfo | None = None
     replayed: bool = False
     session_stop: SessionStop = "not_started"
+    spans_incomplete: str | None = None
 
 
 @dataclass(frozen=True)
@@ -288,6 +291,7 @@ class RuntimeCallBoundary:
         read: Callable[[Invocation], _T],
         *,
         stop_session: bool = True,
+        before_stop: Callable[[Invocation], None] | None = None,
     ) -> tuple[Invocation, _T]:
         """Send ``run``'s invocation, read its answer with ``read``, and stop its session.
 
@@ -311,6 +315,11 @@ class RuntimeCallBoundary:
         :meth:`stop_session` or :meth:`stop_open_sessions`, whatever the call's outcome; a session
         already open from an earlier turn is held once.
 
+        ``before_stop`` runs once ``read`` has succeeded, before the session is stopped: a caller
+        that reads no spans waits there for the run's telemetry to leave the runtime, since a stop
+        ends the runtime before its exporter sends its last spans. Whatever it raises, an
+        interrupt included, the session is still stopped, as on any failure after a send.
+
         Args:
             run: The run, from :meth:`start_run`.
             body: The request body, built before this is called, so a body that can't be made
@@ -318,6 +327,7 @@ class RuntimeCallBoundary:
             read: Reads the answer; what it returns is returned with the invocation.
             stop_session: Whether to stop the session once the call ends; ``False`` keeps it open
                 for the conversation's next turn.
+            before_stop: Runs on the answered invocation after ``read`` and before the stop.
 
         Returns:
             The invocation, and what ``read`` returned.
@@ -372,6 +382,8 @@ class RuntimeCallBoundary:
             run.content_type = raw.content_type
             run.response_traceparent = raw.response_traceparent
             answer = read(invocation)
+            if before_stop is not None:
+                before_stop(invocation)
         except Exception:
             if not sent and not already_open:
                 # Nothing reached the service, so no session was opened.
@@ -455,6 +467,7 @@ class RuntimeCallBoundary:
             replayed=run.replayed,
             session_stop=run.session_stop,
             error_code=None if failure is None else _error_code(failure),
+            spans_incomplete=run.spans_incomplete,
         )
 
     def finish(

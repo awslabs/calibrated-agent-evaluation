@@ -69,6 +69,7 @@ __all__ = [
     "REGION",
     "RETURNED_TRACEPARENT",
     "RUNTIME_ARN",
+    "RUNTIME_GROUP",
     "RUNTIME_ID",
     "BuiltClient",
     "CountingAwsClients",
@@ -83,12 +84,14 @@ __all__ = [
     "add_preflight_responses",
     "add_reader_response",
     "add_stop_response",
+    "add_store_read",
     "clm_4471_spans",
     "fake_session",
     "json_answer",
     "json_body",
     "preflight_sends",
     "register_fake_agentcore_span_reader",
+    "root_span_record",
     "sse_body",
     "stop_params",
     "streaming_body",
@@ -563,6 +566,57 @@ def add_invocation_response(
     if traceparent is not None:
         answer["traceParent"] = traceparent
     clients.stub("bedrock-agentcore", view=True).add_response("invoke_agent_runtime", answer)
+
+
+#: The runtime's own log group of :data:`RUNTIME_ARN`'s DEFAULT endpoint.
+RUNTIME_GROUP = f"/aws/bedrock-agentcore/runtimes/{RUNTIME_ID}-DEFAULT"
+
+
+def root_span_record(trace_id: str = "0" * 31 + "1") -> dict[str, Any]:
+    """The runtime's ``POST /invocations`` server span as the log store holds it: a run's root."""
+    return {
+        "traceId": trace_id,
+        "spanId": "a" * 16,
+        "parentSpanId": "b" * 16,
+        "name": "POST /invocations",
+        "kind": "SERVER",
+        "attributes": {"http.route": "/invocations"},
+    }
+
+
+def add_store_read(
+    clients: StubbedAwsClients,
+    *,
+    root: bool = True,
+    spans: Sequence[dict[str, Any]] = (),
+    layout: str = "split",
+) -> None:
+    """Queue one read of a run's trace from the log store, as the probe's wait for its root makes.
+
+    ``FilterLogEvents`` of ``aws/spans``, then of the runtime's own group, :data:`RUNTIME_GROUP`.
+    The run's records are ``spans``, plus its root span when ``root``: in ``aws/spans`` on a
+    ``split`` runtime, in the ``spans`` stream of its own group on a ``unified`` one.
+    """
+    held = [*spans, root_span_record()] if root else list(spans)
+    stream = "spans" if layout == "unified" else None
+    events = [
+        {
+            "eventId": f"e{i}",
+            "message": json.dumps(s),
+            **({"logStreamName": stream} if stream else {}),
+        }
+        for i, s in enumerate(held)
+    ]
+    stub = clients.stub("logs")
+    for group, answer in (
+        ("aws/spans", [] if stream else events),
+        (RUNTIME_GROUP, events if stream else []),
+    ):
+        stub.add_response(
+            "filter_log_events",
+            {"events": answer},
+            {"logGroupName": group, "startTime": ANY, "endTime": ANY, "filterPattern": ANY},
+        )
 
 
 def add_stop_response(clients: StubbedAwsClients, session_id: Any = ANY) -> None:

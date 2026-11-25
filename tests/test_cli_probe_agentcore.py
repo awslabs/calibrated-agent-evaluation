@@ -48,10 +48,15 @@ from _agentcore_runtime_fakes import (
     add_invocation_response,
     add_preflight_responses,
     add_stop_response,
+    add_store_read,
     sse_body,
 )
 from calibrated_agent_evaluation.agentcore import AwsClients
 from calibrated_agent_evaluation.agentcore.run_manifest import RUN_RECORD_STORE, manifest_path
+from calibrated_agent_evaluation.agentcore.runtime_probe import (
+    DEFAULT_SPAN_WAIT_SECONDS,
+    span_wait_polls,
+)
 from calibrated_agent_evaluation.agentcore.session import DEFAULT_CLIENT_CONFIG, BeforeCallHandler
 from calibrated_agent_evaluation.backends.langfuse import LangfuseBackend, LangfuseLike
 from calibrated_agent_evaluation.backends.local import LocalBackend
@@ -174,9 +179,10 @@ class _StubbedRuntime:
 
     Each set it builds, for the region, profile and handlers it is given, answers the two
     read-only preflight calls, then ``replies`` invocations, each followed by the stop of its
-    session. Each reply names :data:`_TOOL` and says :data:`ANSWER`; the one at index ``fail_at``
-    is a 424 instead. No span reader is offered: a probe reads none. ``on_build`` runs as each
-    set is built, before any call goes through it.
+    session. Each reply names :data:`_TOOL` and says :data:`ANSWER`, and the log store holds its
+    run's root span by the first read after it; the one at index ``fail_at`` is a 424 instead. No
+    span reader is offered: a probe stores no spans. ``on_build`` runs as each set is built,
+    before any call goes through it.
     """
 
     def __init__(
@@ -185,10 +191,12 @@ class _StubbedRuntime:
         *,
         fail_at: int | None = None,
         on_build: Callable[[], None] | None = None,
+        root_lands: bool = True,
     ) -> None:
         self.replies = replies
         self.fail_at = fail_at
         self.on_build = on_build
+        self.root_lands = root_lands
         self.built: list[StubbedAwsClients] = []
         self.requested: list[tuple[str | None, str | None]] = []
 
@@ -216,6 +224,12 @@ class _StubbedRuntime:
             else:
                 reply = sse_body({"type": "tool_use", "tool_name": _TOOL}, {"response": ANSWER})
                 add_invocation_response(clients, reply)
+                if self.root_lands:
+                    # The run's root span is in the log store on the first read after the reply.
+                    add_store_read(clients)
+                else:
+                    for _ in range(span_wait_polls(DEFAULT_SPAN_WAIT_SECONDS, 5.0)):
+                        add_store_read(clients, root=False)
             add_stop_response(clients)
         self.built.append(clients)
         return clients
@@ -550,17 +564,25 @@ def test_an_agentcore_probe_stores_one_probed_outcome_only_trace_per_prompt(
     assert trace.taxonomy_cell == {}
     assert trace.endpoint_fingerprint == endpoint_fingerprint(f"{RUNTIME_ARN}@DEFAULT")
     [clients] = runtime.built
+    # The session is stopped only once the run's root span is in the log store, read from
+    # aws/spans and the endpoint's own group: a stop at once loses the spans still unsent.
     assert [call.operation for call in clients.calls] == [
         "GetAgentRuntimeEndpoint",
         "GetAgentRuntime",
         "InvokeAgentRuntime",
+        "FilterLogEvents",
+        "FilterLogEvents",
         "StopRuntimeSession",
     ]
+    reads = clients.calls_to("FilterLogEvents")
+    w3c = trace.trace_id.rsplit("-", 1)[-1]
+    assert all(w3c in str(call.params["filterPattern"]) for call in reads)
     clients.assert_no_pending_responses()
     [record] = _manifest(manifest_path(logs))
     assert record["trace_id"] == trace.trace_id
     assert record["replayed"] is False
     assert record["session_stop"] == "stopped"
+    assert record["spans_incomplete"] is None
     summary = captured.out
     assert f"{RUNTIME_ARN}@DEFAULT" in summary
     assert "1 probed trace(s) stored" in summary
@@ -746,7 +768,13 @@ def test_an_agentcore_probe_prints_its_plan_before_any_request(
     assert "up to 1 prompts" not in plan
     assert "billed invocation" in plan
     assert "retried when the session is busy or the runtime throttles" in plan
-    assert "no spans are read, so the replies are stored as probed, outcome-only traces" in plan
+    assert "no spans are stored, so the replies are stored as probed, outcome-only traces" in plan
+    # The session is stopped once the run's root span is in the log store, by unbilled reads.
+    assert (
+        "each run's session is stopped once its root span is in the log store, which read-only "
+        "FilterLogEvents reads of aws/spans and the endpoint's own log group check every 5 s for "
+        "about 60 s"
+    ) in plan
     assert "It stops at the first prompt that fails, and none of the replies are then" in plan
     assert str(_default_manifest(root)) in plan
     assert "configuration bundle" not in plan
@@ -814,10 +842,36 @@ def test_an_agentcore_probe_stops_at_the_billed_call_budget(
     assert [record["session_stop"] for record in records] == ["stopped", "not_started"]
 
 
+def test_a_probe_whose_root_span_never_lands_says_its_spans_may_be_incomplete(
+    monkeypatch: pytest.MonkeyPatch, root: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    import time
+
+    waits: list[float] = []
+    monkeypatch.setattr(time, "sleep", waits.append)
+    runtime = _stubbed_runtime(monkeypatch, _StubbedRuntime(replies=1, root_lands=False))
+
+    rc = _agentcore_probe(root, "--prompt", _PROMPT)
+
+    out = capsys.readouterr().out
+    # The reply is stored as ever; the session was stopped at the wait's deadline.
+    assert rc == EXIT_OK
+    assert len(_stored_probed(root)) == 1
+    [clients] = runtime.built
+    assert clients.calls[-1].operation == "StopRuntimeSession"
+    assert waits == [5.0] * (span_wait_polls(DEFAULT_SPAN_WAIT_SECONDS, 5.0) - 1)
+    clients.assert_no_pending_responses()
+    assert "1 of the 1 run(s) had their session stopped before its root span reached" in out
+    assert "may be incomplete" in out
+    [record] = _manifest(_default_manifest(root))
+    assert str(record["spans_incomplete"]).startswith("spans may be incomplete")
+
+
 def test_probe_preflight_reads_and_stops_do_not_spend_the_budget(
     monkeypatch: pytest.MonkeyPatch, root: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    # The one billed call is the invocation; the two preflight reads and the stop are free.
+    # The one billed call is the invocation; the two preflight reads, the two log store reads of
+    # the wait for the run's root span and the stop are free.
     monkeypatch.setenv(_BUDGET_VARIABLE, "1")
     runtime = _stubbed_runtime(monkeypatch, _StubbedRuntime(replies=1))
 
@@ -825,7 +879,8 @@ def test_probe_preflight_reads_and_stops_do_not_spend_the_budget(
 
     assert rc == EXIT_OK, capsys.readouterr().err
     [clients] = runtime.built
-    assert len(clients.calls) == 4
+    assert len(clients.calls) == 6
+    assert len(clients.calls_to("FilterLogEvents")) == 2
     assert len(clients.calls_to("StopRuntimeSession")) == 1
     assert len(_stored_probed(root)) == 1
 

@@ -24,8 +24,10 @@ With ``--executor agentcore`` the prompts go to an agent hosted on Amazon Bedroc
 Runtime, named by ``--runtime-arn``, through
 ``calibrated_agent_evaluation.agentcore.RuntimeProbeAdapter`` and
 ``calibrated_agent_evaluation.probe.probe_with``. Calls are signed with SigV4 from ``--profile``,
-each prompt is one run in a session of its own, and no spans are read, so each reply is stored as a
-``probed``, outcome-only trace. Before any AWS request, and without ever asking on a terminal, the
+each prompt is one run in a session of its own, and no spans are stored, so each reply is stored as
+a ``probed``, outcome-only trace; each session is stopped once its run's root span is in the log
+store, or at the adapter's deadline, and a run stopped without it is counted in the summary as one
+whose spans may be incomplete. Before any AWS request, and without ever asking on a terminal, the
 route refuses the URL probe's endpoint, auth, timeout and battery flags, a missing runtime ARN or
 payload format, an empty ``--prompt``, a missing ``--authorized``,
 ``CALIBRATED_AGENT_EVALUATION_CASSETTE_MODE=replay`` (a probe keeps no cassette), a missing
@@ -65,6 +67,7 @@ from calibrated_agent_evaluation.cli.agentcore_route import (
     cassette_mode_from_env,
     check_trace_store,
     flag_given,
+    incomplete_spans_note,
     manifest_dir,
     manifest_report,
     print_plan,
@@ -266,7 +269,15 @@ def _probe_through_agentcore(args: argparse.Namespace) -> StageOutcome:
     # billed call.
     with open_backend(args) as backend:
         check_trace_store(backend)
-        print_plan("probe", target, manifest, count=len(seeds), noun="prompt", reads_spans=False)
+        print_plan(
+            "probe",
+            target,
+            manifest,
+            count=len(seeds),
+            noun="prompt",
+            reads_spans=False,
+            waits_for_root=True,
+        )
         if not getattr(args, "yes", False):
             raise CliError(
                 "nothing was sent: this probe makes the billed AWS calls listed above, so it "
@@ -307,7 +318,11 @@ def _probe_through_agentcore(args: argparse.Namespace) -> StageOutcome:
                     flush=True,
                 )
             raise
-    return _agentcore_outcome(adapter.target_label, report, manifest_report(adapter, manifest))
+    manifest_line = manifest_report(adapter, manifest)
+    note = incomplete_spans_note(adapter)
+    if note is not None:
+        manifest_line += "\n" + note
+    return _agentcore_outcome(adapter.target_label, report, manifest_line)
 
 
 def _agentcore_outcome(label: str, report: ProbeReport, manifest_line: str) -> StageOutcome:
