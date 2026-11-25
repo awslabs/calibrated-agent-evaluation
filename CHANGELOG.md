@@ -102,6 +102,10 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   and maps a model's refusal of its prompt as over its input limit to the same error, the new
   `DraftNamingTooLarge`, which names the cluster count and `max_critiques_per_cluster`. Before, it
   checked nothing before the billed call, and the overflow was a generic `DetectorCallError`.
+- A cassette keeps one answer per prompt and model: recording a prompt with a second model keeps
+  the first model's answer beside it, and each model replays its own. Before, the second recording
+  replaced the first, a paid answer lost. Recording again with the same model replaces its answer
+  as before, and existing cassettes read and replay unchanged.
 
 ## [0.1.0] - 2026-11-24
 

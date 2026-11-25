@@ -971,6 +971,34 @@ def test_one_detector_records_and_replays_every_trace_in_one_cassette(
     assert scripted.calls == []
 
 
+def test_one_cassette_keeps_two_models_detections_of_one_trace(
+    corpus_ord: Trace, tmp_path: Path
+) -> None:
+    path = tmp_path / "detector.cassette.json"
+    answers = {
+        "m-1": _answer(),
+        "m-2": _answer(_entry("ORD-1001/orderbot", _finding(PREMATURE, "low", "refunded"))),
+    }
+    recorded: dict[str, Detection] = {}
+    for model_id, answer in answers.items():
+        recorder, _ = _detector(
+            answer, config={"model_id": model_id}, cassette_path=path, cassette_mode=Mode.RECORD
+        )
+        recorded[model_id] = recorder.detect(corpus_ord)
+
+    assert [entry["model"]["id"] for entry in _entries(path)] == ["m-1", "m-2"]
+    for model_id, detection in recorded.items():
+        replayer, scripted = _detector(
+            config={"model_id": model_id},
+            cassette_path=path,
+            cassette_mode=Mode.REPLAY,
+            max_live_calls=0,
+        )
+        assert replayer.detect(corpus_ord) == detection
+        assert scripted.calls == []
+    assert recorded["m-1"].failures != recorded["m-2"].failures
+
+
 @pytest.mark.parametrize(
     "vendor_default",
     [None, "global.anthropic.claude-sonnet-4-6"],

@@ -4,9 +4,10 @@
 """Record/replay cassette for deterministic agent execution.
 
 A framework-agnostic store that intercepts model calls and either records or replays them keyed
-by a stable content fingerprint (SHA-256). Three modes:
+by a stable content fingerprint (SHA-256) and the model stamp of the model that answered. Three
+modes:
 
-  * **RECORD**: call the live provider, persist ``(fingerprint → response)`` atomically.
+  * **RECORD**: call the live provider, persist ``(fingerprint, model → response)`` atomically.
   * **REPLAY**: never call the provider; a miss raises ``CassetteMiss``.
   * **AUTO**: replay on hit, record on miss.
 
@@ -16,7 +17,10 @@ configs) and response content are stored (secrets stay in the process).
 
 A cassette file is standard JSON: an object with a ``version`` and a list of ``entries``, each an
 object with a string ``fingerprint``, ``request`` and ``response`` objects, and an optional
-``model`` stamp. Reading refuses any other shape as a :class:`CassetteError` naming the file.
+``model`` stamp. One fingerprint holds one entry per model stamp, so one prompt answered by two
+models keeps both answers; a cassette with one entry per fingerprint, as every cassette written
+before held, reads the same. Reading refuses any other shape as a :class:`CassetteError` naming
+the file.
 Reading and writing both refuse a NaN or infinite number (a token, or a literal such as
 ``1e999``) and an entry's request, response or model stamp nested more than 256 levels deep,
 counted from that part, so what one Python version writes every other one reads.
@@ -88,11 +92,12 @@ class CassetteError(RuntimeError):
 
 
 class CassetteModelMismatch(CassetteError):
-    """A cassette entry was recorded with a different model or decoding config than this run's.
+    """A request's entries were recorded only with other models or decoding configs than this run's.
 
-    Replaying it would attribute one model's answers to another. Entries record the model that
+    Replaying one would attribute one model's answers to another. Entries record the model that
     produced them; an entry with no record of its model (a cassette recorded before entries carried
-    one) is replayed as before, unless the caller requires the record, which refuses it too.
+    one) is replayed as before, unless the caller requires the record, which refuses it too. A run
+    that names no model is refused when the request was answered under more than one.
     """
 
 
@@ -149,7 +154,8 @@ class Cassette:
         self._path = Path(path)
         self._mode = mode
         self._lock = Lock()
-        self._entries: dict[str, _Entry] = {}
+        # Each fingerprint's entries, one per model stamp, in the order they were first recorded.
+        self._entries: dict[str, list[_Entry]] = {}
         self._load()
 
     @property
@@ -163,9 +169,9 @@ class Cassette:
         return self._path
 
     def _load(self) -> None:
-        self._entries.update(self._read_disk())
+        _merge(self._entries, self._read_disk())
 
-    def _read_disk(self) -> dict[str, _Entry]:
+    def _read_disk(self) -> dict[str, list[_Entry]]:
         # Read rather than check `exists()` first: before Python 3.14 that check raises when a
         # directory on the way can't be searched, and the read reports it the same way anyway.
         try:
@@ -198,10 +204,10 @@ class Cassette:
             raise CassetteError(
                 f"cassette {self._path} is corrupt: 'entries' is {_json_kind(entries)}, not a list"
             )
-        read: dict[str, _Entry] = {}
+        read: dict[str, list[_Entry]] = {}
         for position, item in enumerate(entries):
-            entry = self._entry_from(position, item)
-            read[entry.fingerprint] = entry
+            # A later entry for the same fingerprint and stamp replaces an earlier one, as before.
+            _put(read, self._entry_from(position, item))
         return read
 
     def _lock_path(self) -> Path:
@@ -216,19 +222,15 @@ class Cassette:
         """
         try:
             with exclusive_lock(self._lock_path()):
-                self._entries.update(self._read_disk())
-                previous = self._entries.get(entry.fingerprint)
-                self._entries[entry.fingerprint] = entry
-                try:
-                    self._flush()
-                except CassetteError:
-                    # The file holds what it held before; memory goes back to match, so no later
-                    # lookup serves, and no later write saves, an unsaved response.
-                    if previous is None:
-                        del self._entries[entry.fingerprint]
-                    else:
-                        self._entries[entry.fingerprint] = previous
-                    raise
+                _merge(self._entries, self._read_disk())
+                updated = {fp: list(held) for fp, held in self._entries.items()}
+                # A stamped recording also takes the place of the request's unstamped entry, which
+                # may be the same model's answer from before entries carried a stamp.
+                _put(updated, entry, replace_unstamped=True)
+                # On failure the file holds what it held before and memory is left matching it,
+                # so no later lookup serves, and no later write saves, an unsaved response.
+                self._flush(updated)
+                self._entries = updated
         except OSError as exc:
             raise CassetteError(
                 f"failed to write cassette {self._path} (could not take its lock): {exc}"
@@ -257,10 +259,11 @@ class Cassette:
             raise CassetteError(f"{where} has a 'model' that is {_json_kind(model)}, not an object")
         return _Entry(fp, item["request"], item["response"], model)
 
-    def _flush(self) -> None:
+    def _flush(self, entries: dict[str, list[_Entry]]) -> None:
+        every = [entry for held in entries.values() for entry in held]
         payload = {
             "version": 1,
-            "entries": [_entry_json(e) for e in self._entries.values()],
+            "entries": [_entry_json(e) for e in every],
         }
         # `default=str` matches `fingerprint`'s encoder. Without it a recordable-but-not-JSON
         # -serializable response raised a raw TypeError AFTER the paid live call had happened, and
@@ -268,7 +271,7 @@ class Cassette:
         # Checked first, so the writer never writes a file the reader refuses, and every failure
         # (a RecursionError from an object's text included) is a CassetteError `record` rolls back.
         try:
-            for entry in self._entries.values():
+            for entry in every:
                 _require_standard_entry(entry)
             encoded = json.dumps(payload, indent=2, sort_keys=True, default=str, allow_nan=False)
         except (NonFiniteNumberError, NestedTooDeepError) as exc:
@@ -295,29 +298,48 @@ class Cassette:
     ) -> dict[str, Any] | None:
         """Return a copy of the recorded response for fingerprint ``fp``, or ``None`` if absent.
 
-        ``model`` is this run's :func:`model_stamp`. An entry recorded under a different stamp
-        raises :class:`CassetteModelMismatch`. An entry recorded with no stamp is returned, unless
-        ``require_model`` is set: then it raises :class:`CassetteModelMismatch` too, since nothing
-        shows it came from ``model``.
+        ``model`` is this run's :func:`model_stamp`, and the entry recorded under it is returned.
+        Without one, an entry recorded with no stamp is returned, unless ``require_model`` is set:
+        then it raises :class:`CassetteModelMismatch`, since nothing shows it came from ``model``.
+        When ``fp`` was recorded only under other stamps, :class:`CassetteModelMismatch` names
+        them. A run with no stamp gets the entry with none, or the one entry ``fp`` has; it is
+        refused when ``fp`` was answered under more than one stamp and none is unstamped.
         """
         with self._lock:
-            entry = self._entries.get(fp)
-            if entry is None:
-                return None
-            if model is not None and entry.model is None and require_model:
-                raise CassetteModelMismatch(
-                    f"cassette {self._path.name}: the recorded response for fingerprint {fp} has "
-                    f"no record of the model it came from, so it can't be credited to "
-                    f"{_describe(model)}. Re-record the cassette with this model"
-                )
-            if model is not None and entry.model is not None and entry.model != model:
-                raise CassetteModelMismatch(
-                    f"cassette {self._path.name}: the recorded response for fingerprint {fp} came "
-                    f"from {_describe(entry.model)}, but this run uses {_describe(model)}; "
-                    "replaying it would credit one model's answer to another. Re-record the "
-                    "cassette with this model, or run with the model it was recorded with"
-                )
-            return json.loads(json.dumps(entry.response))
+            entry = self._find(fp, model=model, require_model=require_model)
+            return None if entry is None else json.loads(json.dumps(entry.response))
+
+    def _find(self, fp: str, *, model: dict[str, Any] | None, require_model: bool) -> _Entry | None:
+        held = self._entries.get(fp, [])
+        if not held:
+            return None
+        unstamped = next((entry for entry in held if entry.model is None), None)
+        if model is None:
+            if unstamped is not None or len(held) == 1:
+                return unstamped or held[0]
+            raise CassetteModelMismatch(
+                f"cassette {self._path.name}: fingerprint {fp} was answered by "
+                f"{_describe_all(held)}, and this run names no model, so which answer to replay is "
+                "unknown. Run with the model's id set, so its own answer is replayed"
+            )
+        own = next((entry for entry in held if entry.model == model), None)
+        if own is not None:
+            return own
+        if unstamped is not None and require_model:
+            raise CassetteModelMismatch(
+                f"cassette {self._path.name}: the recorded response for fingerprint {fp} has "
+                f"no record of the model it came from, so it can't be credited to "
+                f"{_describe(model)}. Re-record the cassette with this model"
+            )
+        if unstamped is not None:
+            return unstamped
+        raise CassetteModelMismatch(
+            f"cassette {self._path.name}: the recorded response for fingerprint {fp} came "
+            f"from {_describe_all(held)}, but this run uses {_describe(model)}; replaying it "
+            "would credit one model's answer to another. Record the prompt with this model "
+            "(record mode keeps the answers already recorded), or run with a model it was "
+            "recorded with"
+        )
 
     def record(
         self,
@@ -328,6 +350,9 @@ class Cassette:
         model: dict[str, Any] | None = None,
     ) -> None:
         """Record ``response`` for ``fp`` under ``model`` and write the cassette file.
+
+        The entry replaces the one ``fp`` holds under the same stamp. A stamped entry also
+        replaces the one ``fp`` holds with no stamp; entries under other stamps are kept.
 
         Raises:
             CassetteError: The file could not be written. The cassette is left as it was, in
@@ -457,3 +482,40 @@ def _describe(stamp: dict[str, Any]) -> str:
     config = stamp.get("config") or {}
     settings = ", ".join(f"{k}={v}" for k, v in sorted(config.items()))
     return f"model {stamp.get('id')!r}" + (f" ({settings})" if settings else "")
+
+
+def _describe_all(entries: list[_Entry]) -> str:
+    named = [
+        "a model it has no record of" if e.model is None else _describe(e.model) for e in entries
+    ]
+    return " and ".join(named)
+
+
+def _put(
+    entries: dict[str, list[_Entry]], entry: _Entry, *, replace_unstamped: bool = False
+) -> None:
+    """Put ``entry`` among its fingerprint's entries, where the one it replaces stood.
+
+    It replaces the entry under the same stamp and, with ``replace_unstamped``, a stamped entry
+    also replaces the unstamped one; entries under other stamps stay, in their order.
+    """
+
+    def replaced(old: _Entry) -> bool:
+        if old.model == entry.model:
+            return True
+        return replace_unstamped and entry.model is not None and old.model is None
+
+    held = entries.setdefault(entry.fingerprint, [])
+    for index, old in enumerate(held):
+        if replaced(old):
+            held[index] = entry
+            held[index + 1 :] = [later for later in held[index + 1 :] if not replaced(later)]
+            return
+    held.append(entry)
+
+
+def _merge(entries: dict[str, list[_Entry]], read: dict[str, list[_Entry]]) -> None:
+    """Merge what was read from disk into ``entries``; an entry read wins over one it matches."""
+    for held in read.values():
+        for entry in held:
+            _put(entries, entry)

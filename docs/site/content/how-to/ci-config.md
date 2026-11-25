@@ -154,7 +154,7 @@ rater in the store.
   `--cassette PATH --cassette-mode record` on `calibrate`, `bias` or `judge`, commit the cassette,
   and pass `--cassette PATH` in the job. Replay is the default mode and needs no credentials; a
   trace the cassette never recorded fails. Record mode always calls the live model and overwrites
-  replies already in the cassette.
+  the replies the same model already recorded in the cassette.
 - Live, for new PR traces: the `inspect` extra, and credentials from the CI secret store. For
   Bedrock, use an assumed IAM role, not long-lived keys.
 

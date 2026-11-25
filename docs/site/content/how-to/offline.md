@@ -63,8 +63,9 @@ not fall back to the live model. Use replay in CI and to reproduce a past run.
 To record a cassette, run the same command once where the judge's model is reachable, with
 `--cassette PATH --cassette-mode record`. It calls the live model for every judge call (so it
 needs `inspect` and the model's credentials), overwrites any reply the file already holds for the
-same prompt, and writes each reply as it arrives. A run that stops part way keeps what it
-recorded. Commit the file, then replay it everywhere else with `--cassette PATH`.
+same prompt from the same model, and writes each reply as it arrives. Replies from another model
+stay, so one file can hold two models' replies to the same prompts. A run that stops part way
+keeps what it recorded. Commit the file, then replay it everywhere else with `--cassette PATH`.
 
 ## Run the judge on your own hardware
 
