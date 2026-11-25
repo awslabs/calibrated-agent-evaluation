@@ -331,57 +331,91 @@ class AgentCoreTraceSource:
         # Mixed-session traces re-keyed this pull: (original id, runtime-session id). The ingest
         # report reads this to record the re-key for each such trace.
         self.rekeyed: list[tuple[str, str]] = []
+        # Set by a pull whose window was young and did not settle: what to tell the user.
+        self.young_note: str | None = None
 
     def pull(self) -> Iterator[SourceTrace]:
         """Yield each AgentCore trace as a :class:`SourceTrace` carrying canonical OTLP-JSON.
 
         The window is read once its writes have settled. A read that comes sooner than the
         settle policy takes as final (the lag was lowered) is read again until two reads agree and
-        every trace is whole, or refused (:class:`AgentCoreSettlingLag`) before any trace is
-        yielded; see :meth:`SettlePolicy.read_until_settled`.
+        every trace is whole (see :meth:`SettlePolicy.read_until_settled`). When the re-reads stop
+        first, the last read is final: each whole trace is yielded, each trace still incomplete is
+        yielded as an error naming why, and ``young_note`` says the window was young and when to
+        read it again, so an empty young window reads as one, not as a window with no traffic.
         """
         # Wait for the window's writes to settle (bounded); a window too recent to settle in time
         # raises before any trace is yielded, so a partial trace is never ingested.
         window = self._config.window
+        self.young_note = None
         self._settle.wait_for_window(window)
         # The reader raises before its first yield when the account is unreachable or the read is
         # incomplete (partial/truncated/indexing), so those propagate out of pull untouched.
-        raws = self._settle.read_until_settled(
+        read = self._settle.read_until_settled(
             window, lambda: list(self._reader.read_traces()), self._check_read
         )
-        for raw in raws:
-            yield self._to_source_trace(raw)
+        if read.settled:
+            for raw in read.value:
+                yield self._to_source_trace(raw)
+            return
+        rerun = self._settle.rerun_advice(window)
+        self.young_note = (
+            f"the window was first read {read.first_read_age_seconds:g}s after it ended, sooner "
+            "than one read of it is final, and it had not settled when its re-reads stopped "
+            f"({read.reads} reads over {read.rereads_seconds:g}s): {read.reason}; {rerun}"
+        )
+        for raw in read.value:
+            pending = self._pending(raw)
+            if pending is None:
+                yield self._to_source_trace(raw)
+            else:
+                yield SourceTrace(
+                    source_id=raw.trace_id,
+                    error=(
+                        f"{pending} when the young window's re-reads stopped, so it was not "
+                        f"stored; {rerun}"
+                    ),
+                )
 
     def _check_read(self, raws: list[RawTrace]) -> tuple[tuple[Any, ...], str | None]:
         """A read's signature, and why it is not yet whole (``None`` when it is).
 
         The signature is each trace's id with its span and content-record counts, so a trace still
         arriving changes it. A read is not whole while it holds no trace (a window read this soon
-        cannot tell no traffic from telemetry that has not landed), while a trace has no agent
-        span (the runtime's HTTP span, or model and tool spans, can land first), or while a
-        trace's agent comes back without its content.
+        cannot tell no traffic from telemetry that has not landed), or while one of its traces is
+        not (:meth:`_pending`).
         """
         signature = tuple(
             sorted((raw.trace_id, len(raw.span_records), len(raw.log_records)) for raw in raws)
         )
         if not raws:
             return signature, (
-                f"no trace of runtime {self._config.runtime!r} has been read yet; check that "
+                f"no trace of runtime {self._config.runtime!r} had been read; check that "
                 "--runtime is the agent's service.name (<agent>.<endpoint>) and that the agent ran "
                 "in the window"
             )
-        for raw in raws:
-            if raw.awaiting_root:
-                return signature, f"trace {raw.trace_id!r}'s root span has not been read yet"
-            if raw.incomplete is not None:
-                continue  # read as whole as it will be; reported by name
-            if agent_spans_missing(raw.span_records):
-                return signature, f"trace {raw.trace_id!r} has no agent (invoke_agent) span yet"
-            try:
-                adot_to_otlp(raw.span_records, raw.log_records)
-            except AgentCoreContentMissing as exc:
-                return signature, f"trace {raw.trace_id!r} came back without its content ({exc})"
-        return signature, None
+        return signature, next((p for raw in raws if (p := self._pending(raw)) is not None), None)
+
+    @staticmethod
+    def _pending(raw: RawTrace) -> str | None:
+        """Why one trace of a young read is not whole yet, or ``None`` when it is.
+
+        Its root span not read yet, no agent span (the runtime's HTTP span, or model and tool
+        spans, can land first), or an agent that came back without its content. A trace the reader
+        flagged for good (it began before the read did) is as whole as it will be, and is reported
+        by its own reason.
+        """
+        if raw.awaiting_root:
+            return f"trace {raw.trace_id!r}'s root span had not been read"
+        if raw.incomplete is not None:
+            return None
+        if agent_spans_missing(raw.span_records):
+            return f"trace {raw.trace_id!r} had no agent (invoke_agent) span"
+        try:
+            adot_to_otlp(raw.span_records, raw.log_records)
+        except AgentCoreContentMissing as exc:
+            return f"trace {raw.trace_id!r} came back without its content ({exc})"
+        return None
 
     def read_scores(self) -> Iterator[dict[str, Any]]:
         """The reader's evaluator-result records (mapped to labels by the scores module)."""

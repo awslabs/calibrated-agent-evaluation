@@ -117,11 +117,13 @@ The ingest reads the window once its telemetry has settled:
 for a window that ended less than that long ago, and refuses at once a window that cannot settle
 within the wait, such as one that ends in the future. If your account's telemetry lands sooner,
 lower the setting. A read less than 300 seconds after the window ended can find traces still
-arriving, or none yet, so the ingest reads the window again every 10 seconds until two reads in a
-row agree and every trace has its agent span and its content. If that has not happened 5 minutes
-after the first read, the ingest stops and names the trace it was waiting for, or says no trace
-had arrived; run it again once the window ended more than 300 seconds ago, when one read is
-final. With `--omni`, each read is two billed queries.
+arriving, or none yet, so the ingest reads the window again until two reads in a row agree and
+every trace has its agent span and its content: after 10 seconds, then twice as long each time,
+up to a minute, since each read is a billed scan. The re-reads stop when the window ended 300
+seconds ago, when one read is final, and the last read is taken as final: the ingest stores the
+traces that are whole and names, as skipped, each trace still incomplete, and a `[young window]`
+line says the window was read young and when to read it again. A young window that held no trace
+reports `0 ingested` with that line. With `--omni`, each read is two billed queries.
 
 `--with-scores` also stores AgentCore's evaluator results for the window's traces as advisory
 labels. A result with a label and no value, which is what a categorical rating scale gives, is not

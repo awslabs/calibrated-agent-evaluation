@@ -245,22 +245,33 @@ def test_a_young_window_whose_first_read_is_empty_is_read_again_until_its_traces
     assert clock.slept
 
 
-def test_a_young_window_that_stays_empty_is_refused_at_the_deadline() -> None:
+def test_a_young_window_that_stays_empty_reports_no_trace_and_says_it_was_young() -> None:
     clock, settle = _young()
     reader = _Reads([])
+    source = _source(reader, settle=settle)
 
-    with pytest.raises(AgentCoreSettlingLag, match="no trace") as refused:
-        list(_source(reader, settle=settle).pull())
+    assert list(source.pull()) == []
 
-    assert sum(clock.slept) >= 300
-    assert reader.count > 2
-    # The refusal says when one read of this window is taken as final, and what else to check.
-    advice = str(refused.value)
-    assert (_ENDED + timedelta(seconds=300)).isoformat() in advice
-    assert "--runtime" in advice
+    # Read again until the window was old enough for one read to be final, then taken as final.
+    assert clock.t == _ENDED + timedelta(seconds=300)
+    note = source.young_note or ""
+    assert "first read 30s after it ended" in note
+    assert "no trace" in note
+    assert "--runtime" in note
+    # The window is final now, so the advice names no time that has already passed.
+    assert "again now" in note
 
 
-def test_a_young_window_still_changing_at_the_deadline_is_refused() -> None:
+def test_the_re_reads_of_a_young_window_back_off() -> None:
+    clock, settle = _young()
+
+    list(_source(_Reads([]), settle=settle).pull())
+
+    # Each read is a billed scan: the waits double up to a minute, and end at the final age.
+    assert clock.slept == [10, 20, 40, 60, 60, 60, 20]
+
+
+def test_a_young_window_still_changing_when_its_re_reads_stop_is_stored_as_read() -> None:
     _, settle = _young()
 
     class _Growing(_Reads):
@@ -268,8 +279,12 @@ def test_a_young_window_still_changing_at_the_deadline_is_refused() -> None:
             self.count += 1
             yield from (_raw(f"t-{n}") for n in range(self.count))
 
-    with pytest.raises(AgentCoreSettlingLag, match="still changing"):
-        list(_source(_Growing(), settle=settle).pull())
+    source = _source(_Growing(), settle=settle)
+    pulled = list(source.pull())
+
+    assert pulled
+    assert all(p.otlp is not None for p in pulled)
+    assert "still changing" in (source.young_note or "")
 
 
 def test_a_young_trace_whose_content_has_not_landed_is_read_again() -> None:
@@ -304,14 +319,31 @@ def test_a_young_trace_with_no_agent_span_yet_is_read_again() -> None:
     assert reader.count == 3
 
 
-def test_a_young_trace_still_incomplete_at_the_deadline_is_refused_naming_it() -> None:
+def test_a_trace_still_incomplete_when_the_re_reads_stop_is_named_and_the_rest_stored() -> None:
     _, settle = _young()
+    # One run cut off for good: its content never arrives. The window's other run is whole.
     without_content = RawTrace(
         trace_id="t-1", span_records=_raw("t-1").span_records, log_records=[], session_ids=()
     )
 
-    with pytest.raises(AgentCoreSettlingLag, match="'t-1'"):
-        list(_source(_Reads([without_content]), settle=settle).pull())
+    cut, whole = list(_source(_Reads([without_content, _raw("t-2")]), settle=settle).pull())
+
+    assert cut.source_id == "t-1"
+    assert cut.otlp is None
+    assert "'t-1' came back without its content" in (cut.error or "")
+    assert whole.otlp is not None
+
+
+def test_a_re_read_that_stops_early_names_the_time_the_window_becomes_final() -> None:
+    clock = _Clock(_ENDED + timedelta(seconds=30))
+    settle = SettlePolicy(lag_seconds=30, reread_seconds=60, now=clock.now, sleep=clock.sleep)
+    source = _source(_Reads([]), settle=settle)
+
+    list(source.pull())
+
+    final_at = _ENDED + timedelta(seconds=300)
+    assert final_at > clock.now()
+    assert f"after {final_at.isoformat()}" in (source.young_note or "")
 
 
 def test_a_window_old_enough_to_be_final_is_read_once_even_when_empty() -> None:

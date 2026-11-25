@@ -105,6 +105,11 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   own group, and the ingest reported `0 ingested` with exit 0 over windows with traffic. The
   runtime's group is found from `--runtime` with `logs:DescribeLogGroups`; no match, or two, is
   refused (`AgentCoreLogGroupUnresolved`). A window that holds no trace names the groups it read.
+- A young AgentCore window (read less than 300 s after it ended, with a lowered settle lag) is
+  read again with waits that double from 10 s to a minute, and when the re-reads stop the last
+  read is final: the whole traces are stored, each incomplete one is named as skipped, and a
+  `[young window]` line says when to read it again, naming only a time still ahead. One cut-off
+  run used to make the whole window refuse, after a "re-run after" time already past.
 - An AgentCore window read places a trace in the window its root span ended in, and reads back
   before `--since` by `CALIBRATED_AGENT_EVALUATION_AGENTCORE_MAX_RUN_SECONDS` (900 by default), so
   a run that started before `--since` is stored whole. A run longer than the window's padding

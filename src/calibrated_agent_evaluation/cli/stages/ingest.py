@@ -380,6 +380,9 @@ def _ingest_agentcore(
     )
     if not report.results:
         lines.append(_empty_window_line(config, getattr(source, "groups_read", ())))
+    young_note = getattr(source, "young_note", None)
+    if young_note:
+        lines.append(f"  [young window] {young_note}")
     if lines:
         outcome = dataclasses.replace(outcome, summary=outcome.summary + "\n" + "\n".join(lines))
     window = (str(config.window.start), str(config.window.end))
