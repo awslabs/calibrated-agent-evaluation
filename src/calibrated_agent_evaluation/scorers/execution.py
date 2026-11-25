@@ -59,8 +59,8 @@ _RESULT_MARKER = "__CALIBRATED_AGENT_EVALUATION_EXEC_RESULT__ "
 # never sees the nonce on disk. It then imports the candidate under a non-``__main__`` name from its
 # own file (so an ``if __name__ == "__main__"`` block never fires and a leading ``from __future__``
 # import stays valid), runs the tests in the candidate's namespace, captures the candidate's output
-# into a bounded tail, and prints ONE nonce-tagged result record to its real stdout. The harness
-# trusts only that record; a missing or extra record, or an early exit, is a FAIL.
+# into a bounded tail, and writes ONE nonce-tagged result record to a private copy of its stdout.
+# The harness trusts only that record; a missing or extra record, or an early exit, is a FAIL.
 #
 # This raises the bar; it is not a proof. The tests share the candidate's interpreter, so a
 # candidate can in principle reach into the runner (frames, ``gc``, patched builtins or ``__eq__``)
@@ -110,6 +110,15 @@ def _main():
     nonce, tests = payload["nonce"], payload["tests"]
     del payload
     dumps = json.dumps
+    # The record leaves on a private copy of the result pipe, which a program the candidate runs
+    # does not inherit (os.dup's copy is closed on exec). The candidate's descriptors 1 and 2 point
+    # at /dev/null, so a process it leaves running holds nothing the harness reads, and what it
+    # writes there is dropped rather than buffered.
+    result_out = os.fdopen(os.dup(1), "w", encoding="utf-8")
+    sink = os.open(os.devnull, os.O_WRONLY)
+    os.dup2(sink, 1)
+    os.dup2(sink, 2)
+    os.close(sink)
     real_out, real_err = sys.stdout, sys.stderr
     cap = _Tail()
     passed, err, test_line = False, None, None
@@ -127,8 +136,8 @@ def _main():
     finally:
         sys.stdout, sys.stderr = real_out, real_err
     record = dumps({"passed": passed, "error": err, "test_line": test_line, "tail": cap.value()})
-    real_out.write(nonce + " " + record + "\n")
-    real_out.flush()
+    result_out.write(nonce + " " + record + "\n")
+    result_out.flush()
 
 
 _main()
@@ -142,19 +151,48 @@ _main()
 # ``os._exit``, which an in-process watchdog would have required). The nonce is generated here at
 # run time and handed to the runner over stdin only, never written to a file.
 #
-# A runner that cannot be started is reported as a harness error, which the scorer raises as an
-# infrastructure failure: the candidate never ran, so there is no verdict to give.
+# The runner leads a session and process group of its own. The harness waits for the runner to
+# exit, never for its output pipe to close (a forked copy of the runner holds that pipe too), then
+# kills the whole group, so nothing the candidate started outlives scoring. A process that moved
+# itself into a new session of its own escapes the group kill; closing that gap takes an OS-level
+# boundary such as a cgroup. A runner that cannot be started is reported as a harness error, which
+# the scorer raises as an infrastructure failure: the candidate never ran, so there is no verdict.
 _HARNESS_TEMPLATE = r"""
-import base64, json, secrets, subprocess, sys
+import base64, json, os, secrets, signal, subprocess, sys, threading
 
 _MARKER = @@MARKER@@
 _TIMEOUT = @@TIMEOUT@@
+# Once the runner's group is killed, how long its output may take to finish arriving. The record
+# was written before the runner exited; only a process that left the group can hold the pipe open.
+_DRAIN_S = 2.0
 _TESTS = base64.b64decode(@@TESTS_B64@@).decode("utf-8")
+
+
+def _read_all(fd, chunks):
+    while True:
+        chunk = os.read(fd, 65536)
+        if not chunk:
+            return
+        chunks.append(chunk)
+
+
+def _kill_group(proc):
+    # The group outlives its reaped leader while any member lives, and its id is not reused until
+    # then, so this reaches what the candidate left behind and nothing else.
+    try:
+        os.killpg(proc.pid, signal.SIGKILL)
+    except ProcessLookupError:
+        pass  # nothing of the group is left
+    except (AttributeError, OSError):
+        # No process groups on this platform, or the group can't be signalled: end the runner.
+        if proc.poll() is None:
+            proc.kill()
+
 
 _nonce = secrets.token_hex(16)
 _timed_out = False
 _start_error = None
-_stdout = b""
+_chunks = []
 try:
     for _name, _b64 in (
         ("_calibrated_agent_evaluation_solution.py", @@CODE_B64@@),
@@ -162,16 +200,38 @@ try:
     ):
         with open(_name, "w", encoding="utf-8") as _f:
             _f.write(base64.b64decode(_b64).decode("utf-8"))
-    _stdout = subprocess.run(
+    _runner = subprocess.Popen(
         [sys.executable, "-I", "_calibrated_agent_evaluation_runner.py"],
-        input=json.dumps({"nonce": _nonce, "tests": _TESTS}).encode("utf-8"),
-        timeout=_TIMEOUT,
-        capture_output=True,
-    ).stdout
-except subprocess.TimeoutExpired:
-    _timed_out = True
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.DEVNULL,
+        start_new_session=True,
+    )
 except Exception as _exc:
     _start_error = "%s: %s" % (type(_exc).__name__, _exc)
+
+if _start_error is None:
+    _reader = threading.Thread(
+        target=_read_all, args=(_runner.stdout.fileno(), _chunks), daemon=True
+    )
+    _reader.start()
+    # A runner that ended before reading its input reports no record, which reads as a FAIL below.
+    try:
+        _runner.stdin.write(json.dumps({"nonce": _nonce, "tests": _TESTS}).encode("utf-8"))
+    except BrokenPipeError:
+        pass
+    try:
+        _runner.stdin.close()
+    except BrokenPipeError:
+        pass
+    try:
+        _runner.wait(timeout=_TIMEOUT)
+    except subprocess.TimeoutExpired:
+        _timed_out = True
+    _kill_group(_runner)
+    _runner.wait()
+    if not _timed_out:
+        _reader.join(_DRAIN_S)
 
 _result = {
     "passed": False, "error": None, "test_line": None, "tail": "", "timed_out": _timed_out,
@@ -181,7 +241,7 @@ if _start_error is None and not _timed_out:
     _tag = _nonce + " "
     _records = [
         _line[len(_tag):]
-        for _line in _stdout.decode("utf-8", "replace").splitlines()
+        for _line in b"".join(list(_chunks)).decode("utf-8", "replace").splitlines()
         if _line.startswith(_tag)
     ]
     if not _records:

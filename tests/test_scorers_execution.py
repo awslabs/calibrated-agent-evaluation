@@ -5,9 +5,17 @@
 
 from __future__ import annotations
 
+import contextlib
+import os
+import signal
+import subprocess
+import time
+from pathlib import Path
+
 import pytest
 
 from calibrated_agent_evaluation.execute import LocalSubprocessSandbox, SandboxError, SandboxResult
+from calibrated_agent_evaluation.schema.types import Label
 from calibrated_agent_evaluation.scorers import CodeExecutionScorer, SqlExecutionScorer
 from calibrated_agent_evaluation.scorers.base import ScorerLane
 from calibrated_agent_evaluation.scorers.errors import ScorerError
@@ -144,6 +152,70 @@ def test_a_runner_that_cannot_start_raises_scorer_error_and_returns_no_label() -
             {"code": _GOOD}, {"tests": _TESTS}, trace_id="t-no-runner"
         )
     assert "/nonexistent/python3" in str(refused.value)
+
+
+# Each starts a 30 s process that outlives the candidate's import and binds its pid to ``_pid``.
+_BACKGROUND_STARTERS = {
+    "subprocess": "import subprocess\n_pid = subprocess.Popen(['sleep', '30']).pid\n",
+    # A forked copy of the runner holds every descriptor the runner has open, its result pipe too.
+    "fork": (
+        "import os, time\n_pid = os.fork()\nif _pid == 0:\n    time.sleep(30)\n    os._exit(0)\n"
+    ),
+}
+
+
+def _running(pid: int) -> bool:
+    """Whether ``pid`` is a live process; a zombie waiting for its reaper has already ended."""
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    stat = subprocess.run(
+        ["ps", "-o", "stat=", "-p", str(pid)], capture_output=True, text=True, check=False
+    ).stdout.strip()
+    return bool(stat) and not stat.startswith("Z")
+
+
+def _score_leaving_a_background_process(tmp_path: Path, starter: str) -> tuple[Label, float, bool]:
+    """Score a correct ``add`` that first starts a 30 s background process. Returns the label, the
+    seconds scoring took, and whether that process was still running two seconds after."""
+    pid_file = tmp_path / "background.pid"
+    code = (
+        _BACKGROUND_STARTERS[starter] + f"open({str(pid_file)!r}, 'w').write(str(_pid))\n" + _GOOD
+    )
+    started = time.monotonic()
+    label = CodeExecutionScorer(timeout_s=10).score(
+        {"code": code}, {"tests": _TESTS}, trace_id="t-background"
+    )
+    elapsed = time.monotonic() - started
+    pid = int(pid_file.read_text())
+    deadline = time.monotonic() + 2.0
+    while _running(pid) and time.monotonic() < deadline:
+        time.sleep(0.05)
+    survived = _running(pid)
+    if survived:  # don't leave it behind when the check fails
+        with contextlib.suppress(ProcessLookupError):
+            os.kill(pid, signal.SIGKILL)
+    return label, elapsed, survived
+
+
+@pytest.mark.parametrize("starter", sorted(_BACKGROUND_STARTERS))
+def test_a_passing_solution_that_leaves_a_background_process_scores_pass_promptly(
+    tmp_path, starter
+) -> None:
+    """The timeout bounds the candidate and its tests, not a process the candidate left running:
+    the scorer does not wait for that process to let go of the runner's output."""
+    label, elapsed, _ = _score_leaving_a_background_process(tmp_path, starter)
+    assert label.outcome == "PASS", label.critique
+    assert elapsed < 5.0, f"scoring took {elapsed:.1f}s against a 10s timeout"
+
+
+@pytest.mark.parametrize("starter", sorted(_BACKGROUND_STARTERS))
+def test_no_process_from_scored_code_outlives_scoring(tmp_path, starter) -> None:
+    """The runner leads a process group of its own and the harness ends that group once the
+    tests are done, so a process the scored code left running is gone when scoring returns."""
+    _, _, survived = _score_leaving_a_background_process(tmp_path, starter)
+    assert not survived, "a process the scored code started was still running after scoring"
 
 
 def test_missing_code_is_refused() -> None:
