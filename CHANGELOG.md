@@ -243,6 +243,8 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   spans from it (a record written before finds it with `logs:DescribeLogGroups`). `online publish`
   refuses, naming each read, when the reads recorded name no verdict; it gave the reason for
   verdicts that overlap the calibration.
+- `calibrated-agent-evaluation doctor --agentcore --runtime` takes the runtime's id as well as its
+  name; given the id, it reported that no runtime had that name.
 
 ## [0.1.0] - 2026-11-24
 

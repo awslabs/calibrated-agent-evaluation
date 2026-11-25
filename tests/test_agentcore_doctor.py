@@ -467,6 +467,28 @@ def test_an_unknown_runtime_name_fails_the_runtime_checks() -> None:
 
     assert result.status == "fail"
     assert "nl_sql_agent" in result.observed
+    assert "name or id" in result.observed
+
+
+def test_a_runtime_id_given_to_runtime_finds_the_runtime() -> None:
+    account = Account()
+    account.respond(
+        "bedrock-agentcore-control",
+        "list_agent_runtimes",
+        {"agentRuntimes": [_runtime_summary("other", "other-0000000001"), _runtime_summary()]},
+    )
+    account.respond(
+        "bedrock-agentcore-control",
+        "get_agent_runtime",
+        _runtime_detail({"AWS_GENAI_CONTENT_EXTRACTION_OPT_OUT": "true"}),
+    )
+
+    (result,) = account.run(
+        _target(runtime_name=_RUNTIME_ID), checks=(ContentExtractionCheck(),)
+    ).results
+
+    assert result.status == "pass", result
+    account.stub("bedrock-agentcore-control").assert_no_pending_responses()
 
 
 def test_a_missing_span_log_group_fails_with_a_next_step() -> None:

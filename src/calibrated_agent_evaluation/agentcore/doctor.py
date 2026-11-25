@@ -91,7 +91,11 @@ class CheckResult(_DoctorModel):
 
 
 class DoctorTarget(_DoctorModel):
-    """The account slice to check, from the CLI flags."""
+    """The account slice to check, from the CLI flags.
+
+    ``runtime_name`` is the runtime's name or its id (``<name>-<10 letters or digits>``), as
+    ``--runtime`` takes either.
+    """
 
     region: str
     profile: str | None = None
@@ -129,10 +133,11 @@ def _pages(client: Any, method: str, key: str, **params: Any) -> Iterator[dict[s
         yield from page.get(key, [])
 
 
-def _find_runtime(clients: AwsClients, name: str) -> dict[str, Any] | None:
+def _find_runtime(clients: AwsClients, name_or_id: str) -> dict[str, Any] | None:
+    """The runtime ``name_or_id`` names, by its name or by its id, as ``--runtime`` takes either."""
     control = clients.client("bedrock-agentcore-control")
     for runtime in _pages(control, "list_agent_runtimes", "agentRuntimes"):
-        if runtime.get("agentRuntimeName") == name:
+        if name_or_id in (runtime.get("agentRuntimeName"), runtime.get("agentRuntimeId")):
             return runtime
     return None
 
@@ -143,13 +148,13 @@ def _no_runtime(check: str, name: str | None, region: str) -> CheckResult:
             name=check,
             status="unknown",
             observed="no runtime named",
-            next_step="pass --runtime NAME to check a deployed AgentCore Runtime",
+            next_step="pass --runtime NAME (or its id) to check a deployed AgentCore Runtime",
         )
     return CheckResult(
         name=check,
         status="fail",
-        observed=f"no runtime named {name!r} in {region}",
-        next_step="check the runtime name and --region",
+        observed=f"no runtime with the name or id {name!r} in {region}",
+        next_step="check the runtime's name or id and --region",
     )
 
 

@@ -165,7 +165,8 @@ default X-Ray indexing rule covers 100% of spans, that the `aws/spans` and runti
 that the CloudWatch Omni domain is active, and that the runtime sets
 `AWS_GENAI_CONTENT_EXTRACTION_OPT_OUT=true` so prompts and responses stay on its spans. Each check
 prints pass, fail or unknown with the next step; `--explain` adds what it observed. Every call is
-read-only: the command makes no other call and changes no setting, including the ones it reports. It exits 0 only when every check passes. `--runtime` and `--omni-domain` are
+read-only: the command makes no other call and changes no setting, including the ones it reports. It exits 0 only when every check passes. `--runtime` takes the runtime's name or
+its id. `--runtime` and `--omni-domain` are
 optional; without them those checks report unknown. The credentials need the read-only actions the
 checks call: `bedrock-agentcore:ListEvaluators`, `ListAgentRuntimes` and `GetAgentRuntime`,
 `xray:GetTraceSegmentDestination` and `GetIndexingRules`, `logs:DescribeLogGroups` and
