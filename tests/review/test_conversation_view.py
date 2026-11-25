@@ -88,13 +88,13 @@ def test_a_conversations_last_reply_is_shown_once_not_again_as_its_output(
         m["text"] for m in reversed(trace.input["conversation"]) if m["role"] == "assistant"
     )
     # The committed conversation's output is that reply and nothing else.
-    assert trace.output == {"text": last}
+    assert trace.output == {"answer": last}
     client, _app = make_client(FakeBackend(conversations))
 
     terminal = html.unescape(_terminal(client.get("/").text))
 
     assert terminal.count(last) == 1
-    assert '"text":' not in terminal
+    assert '"answer":' not in terminal
     replies = sum(1 for m in trace.input["conversation"] if m["role"] == "assistant")
     assert f"the agent's last reply, Turn {replies} above" in _text(terminal)
 
@@ -110,7 +110,7 @@ def test_what_else_a_conversations_output_holds_is_still_shown(
 
     assert "output, besides the last reply:" in _text(terminal)
     assert '"refund_id": "RF-77"' in terminal
-    assert terminal.count(trace.output["text"]) == 1
+    assert terminal.count(trace.output["answer"]) == 1
 
 
 def _span_heads(page: str) -> dict[str, str]:

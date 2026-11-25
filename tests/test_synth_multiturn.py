@@ -128,7 +128,7 @@ class TestGenerateAndRunMultiTurn:
         # One stored conversation per input, answering with the LAST turn's reply.
         assert len(traces) == 1
         assert traces[0].trace_id.startswith("sim-gen-1-")
-        assert traces[0].output == {"text": f"the agent's answer ({len(executor.histories)})"}
+        assert traces[0].output == {"answer": f"the agent's answer ({len(executor.histories)})"}
         assert traces[0].frame == "discovery"
         assert traces[0].taxonomy_cell == {"feature": "returns", "persona": "consumer"}
 

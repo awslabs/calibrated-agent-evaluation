@@ -100,7 +100,9 @@ def test_a_live_sigv4_runtime_run_returns_an_owned_trace_with_the_expected_agent
     validate(trace)
     assert trace.ownership == "owned"
     assert trace.input == {"prompt": question}
-    assert trace.output["text"]
+    # The reply is decoded as ingest decodes it: the live agents answer in prose, which the shared
+    # normalizer keeps under "answer".
+    assert trace.output["answer"]
     assert {span.agent for span in trace.spans} == expected_agents
     [record] = executor.run_records
     assert record.trace_id == trace.trace_id

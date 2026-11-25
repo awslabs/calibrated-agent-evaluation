@@ -116,6 +116,7 @@ from calibrated_agent_evaluation.execute.cassette import (
     fingerprint,
     mode_from_env,
 )
+from calibrated_agent_evaluation.normalize.content import as_object
 from calibrated_agent_evaluation.schema.errors import SchemaError
 from calibrated_agent_evaluation.schema.types import Frame, Span, Trace
 from calibrated_agent_evaluation.schema.validate import validate
@@ -721,7 +722,8 @@ class AgentCoreRuntimeExecutor:
                 frame=self._frame,
                 ownership="owned",
                 input={"prompt": task.prompt},
-                output={"text": text},
+                # Decoded as ingest decodes the agent's reply, so one run gets one output shape.
+                output=as_object(text),
                 taxonomy_cell=dict(task.taxonomy_cell),
                 spans=rekey_spans(recorded.spans, recorded.trace_id, trace_id),
                 captured_at=recorded.started_at,

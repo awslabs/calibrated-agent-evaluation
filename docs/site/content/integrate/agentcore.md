@@ -41,7 +41,9 @@ Each live run goes like this:
    text joins, in order, every string value and, for each object, the first string under
    `response`, `content`, `message`, `text`, `output` or `answer` (then `data` in an event
    stream). An error event, an empty body, or an answer under another key stops the run with a
-   message that names the session and leaves out the agent's text.
+   message that names the session and leaves out the agent's text. The trace's `output` is that
+   text decoded as `calibrated-agent-evaluation ingest` decodes an agent's reply: a reply that is
+   a JSON object is stored as that object, and any other reply under `answer`.
 4. Read the spans. The span reader returns the run's span tree, every span keyed to the
    run's trace ID.
 5. Stop the session. Once an invocation was sent, the session is stopped whether the run
@@ -622,7 +624,8 @@ and the most `Evaluate` calls. A scenario with more assertions than one `Evaluat
 (100) is refused before the plan. With `--yes`, the run first reads the judge's evaluator, and a
 judge whose evaluator is not a session evaluator is refused before any conversation runs. Then it
 holds every conversation and stores each as one trace: its transcript, the goal, the assertions,
-why it stopped, and every turn's spans. A slice that was published also names its dataset id and
+why it stopped, and every turn's spans, with the agent's last reply as its output, decoded as a
+single run's reply is. A slice that was published also names its dataset id and
 version on each trace. Then it sends each conversation to the evaluator as one session, each turn
 as its own trace and the scenario's assertions as the session's ground truth. It prints the
 estimate and one verdict per scenario, and stores each verdict as an advisory `llm-judge` label

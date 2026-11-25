@@ -63,6 +63,7 @@ from calibrated_agent_evaluation.agentcore import (
     RuntimeInvocationError,
     RuntimeTarget,
 )
+from calibrated_agent_evaluation.agentcore.adot import adot_to_otlp
 from calibrated_agent_evaluation.agentcore.run_manifest import (
     RUN_RECORD_STEM,
     RUN_RECORD_STORE,
@@ -73,6 +74,9 @@ from calibrated_agent_evaluation.agentcore.runtime import STOP_TIMEOUT_SECONDS
 from calibrated_agent_evaluation.agentcore.session import DEFAULT_CLIENT_CONFIG, BeforeCallHandler
 from calibrated_agent_evaluation.execute import ExecutorBackend, Mode
 from calibrated_agent_evaluation.execute.strands_executor import StrandsTask
+from calibrated_agent_evaluation.ingest.detect import detect_source
+from calibrated_agent_evaluation.normalize import normalize
+from calibrated_agent_evaluation.normalize.content import as_object
 from calibrated_agent_evaluation.schema.errors import SchemaError
 from calibrated_agent_evaluation.schema.types import Span, Trace
 from calibrated_agent_evaluation.schema.validate import validate
@@ -416,7 +420,7 @@ def test_live_clients_use_the_arns_region_not_the_environments(
         [trace] = executor.run(_task())
 
     [clients] = factory.built
-    assert trace.output == {"text": _ANSWER}
+    assert trace.output == {"answer": _ANSWER}
     assert {entry.client.meta.region_name for entry in clients.built} == {REGION}
 
 
@@ -664,7 +668,7 @@ def test_a_mode_or_budget_variable_that_does_not_apply_leaves_the_run_live(
     ) as executor:
         [trace] = executor.run(_task())
 
-    assert trace.output == {"text": _ANSWER}
+    assert trace.output == {"answer": _ANSWER}
     assert len(clients.calls_to("InvokeAgentRuntime")) == 1
 
 
@@ -714,7 +718,7 @@ def test_a_read_timeout_a_socket_can_wait_for_is_accepted(
     with _executor(clients, tmp_path, read_timeout_seconds=seconds) as executor:
         [trace] = executor.run(_task())
 
-    assert trace.output == {"text": _ANSWER}
+    assert trace.output == {"answer": _ANSWER}
     [invoker] = [entry.client for entry in clients.built if entry.view]
     assert invoker.meta.config.read_timeout == seconds
 
@@ -872,7 +876,7 @@ def test_a_clm_4471_run_returns_one_owned_trace_with_prompt_text_cell_and_five_a
     assert trace.ownership == "owned"
     assert trace.frame == "production-representative"
     assert trace.input == {"prompt": _NARRATIVE}
-    assert trace.output == {"text": _ANSWER}
+    assert trace.output == {"answer": _ANSWER}
     assert trace.taxonomy_cell == _CELL
     assert {span.agent for span in trace.spans} == _FIVE_AGENTS
     validate(trace)
@@ -882,6 +886,81 @@ def test_a_clm_4471_run_returns_one_owned_trace_with_prompt_text_cell_and_five_a
     assert session.startswith("calibrated-agent-evaluation-")
     assert _baggage(sent.params["baggage"])["session.id"] == session
     assert sent.params["traceParent"].startswith("00-")
+
+
+_CODE = "def add(a, b):\n    return a + b"
+_JSON_REPLY = json.dumps({"code": _CODE, "language": "python"})
+
+
+@pytest.mark.parametrize(
+    ("reply", "stored"),
+    [(_ANSWER, {"answer": _ANSWER}), (_JSON_REPLY, {"code": _CODE, "language": "python"})],
+    ids=["prose", "a-bare-json-object"],
+)
+def test_the_reply_is_stored_as_the_shared_normalizer_decodes_it(
+    tmp_path: Path, clients: StubbedAwsClients, reply: str, stored: dict[str, str]
+) -> None:
+    _preflight(clients)
+    _answer(clients, sse_body({"response": reply}))
+    _stopped(clients)
+
+    with _executor(clients, tmp_path) as executor:
+        [trace] = executor.run(_task())
+
+    # Prose is kept under "answer" and a reply that is a JSON object is that object.
+    assert trace.output == stored == as_object(reply)
+
+
+def _ingested(reply: str, tmp_path: Path) -> Trace:
+    """The trace ingest stores for a run whose agent gave ``reply``.
+
+    The run's span records and the content records of its model call are joined the way the
+    AgentCore ingest joins them, then normalized the way every ingest normalizes a trace.
+    """
+    spans = [
+        {
+            "spanId": "agent",
+            "traceId": "t1",
+            "name": "invoke_agent",
+            "attributes": {"gen_ai.operation.name": "invoke_agent"},
+        },
+        {
+            "spanId": "chat",
+            "traceId": "t1",
+            "parentSpanId": "agent",
+            "name": "chat",
+            "attributes": {"gen_ai.operation.name": "chat"},
+        },
+    ]
+    logs = [
+        {
+            "spanId": "chat",
+            "eventName": "gen_ai.user.message",
+            "body": {"content": [{"text": _NARRATIVE}]},
+        },
+        {
+            "spanId": "chat",
+            "eventName": "gen_ai.choice",
+            "body": {"message": {"content": [{"text": reply}]}},
+        },
+    ]
+    path = tmp_path / "run.otlp.json"
+    path.write_text(json.dumps(adot_to_otlp(spans, logs)), encoding="utf-8")
+    return normalize(detect_source(path, trace_id="t1"))
+
+
+@pytest.mark.parametrize("reply", [_ANSWER, _JSON_REPLY], ids=["prose", "a-bare-json-object"])
+def test_generate_run_and_ingest_store_one_shape_for_one_reply(
+    tmp_path: Path, clients: StubbedAwsClients, reply: str
+) -> None:
+    _preflight(clients)
+    _answer(clients, sse_body({"response": reply}))
+    _stopped(clients)
+
+    with _executor(clients, tmp_path / "logs") as executor:
+        [generated] = executor.run(_task())
+
+    assert generated.output == _ingested(reply, tmp_path).output
 
 
 @pytest.mark.parametrize(
@@ -1339,7 +1418,7 @@ def test_a_session_that_is_already_gone_counts_as_stopped(
     with _executor(clients, tmp_path) as executor:
         [trace] = executor.run(_task())
 
-    assert trace.output == {"text": _ANSWER}
+    assert trace.output == {"answer": _ANSWER}
     assert executor.run_records[0].session_stop == "already_gone"
     # Already gone counts as stopped, so leaving the context stops nothing more.
     assert len(clients.calls_to("StopRuntimeSession")) == 1
@@ -1386,7 +1465,7 @@ def test_a_stop_that_succeeds_on_an_sdk_retry_is_recorded_as_stopped(
         with executor:
             [trace] = executor.run(_task())
 
-    assert trace.output == {"text": _ANSWER}
+    assert trace.output == {"answer": _ANSWER}
     assert sends.count("StopRuntimeSession") == 2
     [record] = executor.run_records
     assert record.session_stop == "stopped"
@@ -1421,7 +1500,7 @@ def test_a_failed_stop_warns_keeps_the_trace_and_is_retried_once_on_exit_within_
             warnings = [r.getMessage() for r in caplog.records if r.levelno == logging.WARNING]
             caplog.clear()
 
-    assert trace.output == {"text": _ANSWER}
+    assert trace.output == {"answer": _ANSWER}
     assert record.session_stop == "failed"
     assert any(record.session_id in warning for warning in warnings)
     stops = [call.params["runtimeSessionId"] for call in clients.calls_to("StopRuntimeSession")]
@@ -1477,7 +1556,7 @@ def test_a_stop_that_fails_below_the_sdk_keeps_the_trace_and_is_retried_on_exit(
             with _executor(clients, tmp_path) as executor:
                 traces = [executor.run(_task())[0], executor.run(_task())[0]]
 
-    assert [trace.output for trace in traces] == [{"text": _ANSWER}] * 2
+    assert [trace.output for trace in traces] == [{"answer": _ANSWER}] * 2
     assert [record.session_stop for record in executor.run_records] == ["failed", "failed"]
     # Each run's own stop, then one more each on exit: one failing stop did not end the others.
     assert failing.raised == 4
@@ -1843,7 +1922,7 @@ def test_a_budget_of_one_refuses_the_second_task(
                 executor.run(_task())
 
     [clients] = factory.built if from_variable else [caller_clients]
-    assert first.output == {"text": _ANSWER}
+    assert first.output == {"answer": _ANSWER}
     assert len(clients.calls_to("InvokeAgentRuntime")) == 1
     assert len(clients.calls_to("StopRuntimeSession")) == 1
 

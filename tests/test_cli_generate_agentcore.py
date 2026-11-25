@@ -322,7 +322,7 @@ def test_a_live_cli_run_sends_every_input_through_the_clients_its_flags_build_wi
     assert len(clients.calls_to("InvokeAgentRuntime")) == 2
     stored = _stored(root)
     assert len(stored) == 2
-    assert {trace.output["text"] for trace in stored} == {_ANSWER}
+    assert {trace.output["answer"] for trace in stored} == {_ANSWER}
     assert {trace.frame for trace in stored} == {"discovery"}
     # The CLI builds the clients from --profile and gives the executor the clients alone.
     assert runtime.profiles == ["p"]
@@ -889,7 +889,7 @@ def test_a_live_cli_run_whose_invocation_view_fails_to_close_still_stores_every_
     assert "Traceback" not in err
     # The run finished and its session was stopped before the view was closed.
     [trace] = _stored(root)
-    assert trace.output["text"] == _ANSWER
+    assert trace.output["answer"] == _ANSWER
     [line] = _manifest(_default_manifest(root))
     assert line["trace_id"] == trace.trace_id
     assert line["session_stop"] == "stopped"

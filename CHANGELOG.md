@@ -15,6 +15,12 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   judge, such as ones brought in with `load` without their records, are refused with
   `JudgeNotAdmittedError` (exit 1). Before, `judge` refused to score with an unadmitted judge, but
   `run` gated whatever judge verdicts were in scope.
+- `generate --run --executor agentcore` and simulated multi-turn conversations (`generate
+  --multi-turn`, `dataset run`) store the agent's reply as `ingest` does: a reply that is a JSON
+  object is stored as that object, and any other reply under `answer`. Before, they stored
+  `{"text": <reply>}`, so one AgentCore run read by `generate --run` and by `ingest --source
+  agentcore` had two output shapes, and `score --scorer code` refused a JSON reply the executor
+  stored. `probe` traces still store `{"text": <reply>}`.
 
 ### Fixed
 

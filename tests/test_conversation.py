@@ -9,6 +9,7 @@ from typing import Any
 
 import pytest
 
+from calibrated_agent_evaluation.normalize.content import as_object
 from calibrated_agent_evaluation.schema.types import Span, Trace
 from calibrated_agent_evaluation.synth.conversation import (
     ConversationTurn,
@@ -187,7 +188,7 @@ def test_a_conversation_becomes_one_trace_with_every_turns_spans() -> None:
     assert trace.input["stop_reason"] == "goal_completed"
     assert trace.input["turns"] == 2
     assert trace.input["dataset"] == {"dataset_id": "orderbot_sim-abc", "version": "2"}
-    assert trace.output == {"text": run.transcript[-1]["text"]}
+    assert trace.output == {"answer": run.transcript[-1]["text"]}
     assert [s.span_id for s in trace.spans] == ["t1:root", "t1:policy", "t2:root", "t2:policy"]
     seqs = [s.seq for s in trace.spans]
     assert seqs == sorted(seqs)
@@ -270,7 +271,22 @@ def test_a_users_goodbye_as_it_stops_is_kept_with_no_agent_turn_after_it() -> No
     trace = _assemble(run)
     assert trace.input["turns"] == 1
     # The trace's output is the agent's last reply, not the customer's goodbye.
-    assert trace.output == {"text": run.transcript[1]["text"]}
+    assert trace.output == {"answer": run.transcript[1]["text"]}
+
+
+def test_a_last_reply_that_is_a_json_object_is_stored_as_that_object() -> None:
+    reply = '{"refund": "denied", "reason": "outside the 30-day window"}'
+
+    def agent(turn: ConversationTurn, history: list[dict[str, Any]]) -> Trace:
+        trace = SpanAgent()(turn, history)
+        return trace.model_copy(update={"output": {"answer": reply}})
+
+    run = _run(ScriptedUser([UserTurn(message=None, stop=True)]), agent)
+    trace = _assemble(run)
+
+    # Decoded as the shared normalizer decodes an agent's reply, the way ingest stores it.
+    assert trace.output == {"refund": "denied", "reason": "outside the 30-day window"}
+    assert trace.output == as_object(reply)
 
 
 def test_a_failing_end_hook_does_not_hide_the_conversations_own_failure(

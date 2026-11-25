@@ -37,6 +37,7 @@ from calibrated_agent_evaluation._conversation import (
     UserTurn,
 )
 from calibrated_agent_evaluation._model import replace
+from calibrated_agent_evaluation.normalize.content import as_object
 from calibrated_agent_evaluation.schema.types import Frame, Span, Trace
 from calibrated_agent_evaluation.schema.validate import validate
 from calibrated_agent_evaluation.synth.errors import ConversationError, SynthError
@@ -361,8 +362,9 @@ def assemble_conversation_trace(
         frame=frame,
         ownership="probed" if probed else "owned",
         input=conversation_input,
-        # The agent's last reply, not a customer's goodbye that may follow it.
-        output={"text": next(m["text"] for m in reversed(run.transcript) if m["role"] == _AGENT)},
+        # The agent's last reply, not a customer's goodbye that may follow it, decoded as ingest
+        # decodes an agent's reply.
+        output=as_object(next(m["text"] for m in reversed(run.transcript) if m["role"] == _AGENT)),
         taxonomy_cell=dict(taxonomy_cell),
         spans=spans,
         captured_at=first.captured_at,
