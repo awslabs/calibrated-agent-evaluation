@@ -351,8 +351,29 @@ def test_a_prompt_over_the_check_only_with_its_instructions_is_refused_before_an
             "This model's maximum context length is 8192 tokens. Please reduce the length of the "
             "prompt"
         ),
+        # Bedrock's own messages about the input's size, as Strands' Bedrock model lists them.
+        RuntimeError(
+            "An error occurred (ValidationException) when calling the ConverseStream operation: "
+            "input length and `max_tokens` exceed context limit"
+        ),
+        RuntimeError(
+            "An error occurred (ValidationException) when calling the ConverseStream operation: "
+            "too many total text bytes"
+        ),
+        RuntimeError(
+            "An error occurred (ValidationException) when calling the ConverseStream operation: "
+            "Input Tokens Exceeded"
+        ),
     ],
-    ids=["context window overflow", "too-long input", "too-long prompt", "context length"],
+    ids=[
+        "context window overflow",
+        "too-long input",
+        "too-long prompt",
+        "context length",
+        "input and max_tokens over the context limit",
+        "too many text bytes",
+        "input tokens exceeded",
+    ],
 )
 def test_a_model_context_overflow_is_refused_without_a_second_call(
     corpus_ord: Trace, overflow: Exception

@@ -89,7 +89,9 @@ __all__ = [
 #: detection or a naming reads a model exception whose lower-cased message holds one as "too large".
 #: Each holds one of the substrings the detector library reads as a context overflow, which also
 #: match messages about other things: "max_tokens" alone names the output setting, and "too long"
-#: alone can be about a stop sequence or a wait.
+#: alone can be about a stop sequence or a wait. The last three are Bedrock's own messages about
+#: the input's size, as Strands' Bedrock model lists them among the ones it raises as a context
+#: window overflow.
 INPUT_SIZE_SUBSTRINGS: tuple[str, ...] = (
     "context window",
     "context length",
@@ -98,6 +100,9 @@ INPUT_SIZE_SUBSTRINGS: tuple[str, ...] = (
     "prompt is too long",
     "input_limit",
     "input too large",
+    "input length and `max_tokens` exceed context limit",
+    "too many total text bytes",
+    "input tokens exceeded",
 )
 
 #: The stop reason a Bedrock ``ConverseStream`` reply carries when the model stopped it at its

@@ -9,8 +9,8 @@ read from strands-agents-evals 1.6.0, strands-agents 1.45.0 and botocore 1.43.10
 changes any of them fails here, in ``just check``, before a detection or a replay meets the
 changed surface. The two private vendor helpers the adapter mirrors, ``_serialize_session`` (the
 preflight rebuilds the prompt's session string) and ``_is_context_exceeded`` (the adapter reads as
-"too large" only input-size messages, each of which this helper reads as an overflow too), are
-read here and nowhere else.
+"too large" only input-size messages, each of which this helper reads as an overflow too, or which
+Strands' Bedrock model raises as one), are read here and nowhere else.
 """
 
 from __future__ import annotations
@@ -30,7 +30,7 @@ pytest.importorskip("strands_evals")
 import botocore.exceptions
 import botocore.loaders
 import strands.models.model as strands_model_module
-from strands.models.bedrock import BedrockModel
+from strands.models.bedrock import BEDROCK_CONTEXT_WINDOW_OVERFLOW_MESSAGES, BedrockModel
 from strands.models.model import Model
 from strands_evals.detectors import FailureDetectionStructuredOutput, detect_failures
 from strands_evals.detectors.chunking import estimate_tokens, would_exceed_context
@@ -328,8 +328,16 @@ def test_the_installed_detector_matches_the_verified_surface() -> None:
         converted = trace_to_session(load_corpus_trace(trace_id))
         assert session_json(converted) == _serialize_session(converted.session), trace_id
     # A subset, not a copy: the library also reads "max_tokens" and "too long" anywhere as an
-    # overflow, and the adapter does not, since those can be about the request's settings.
-    assert [s for s in INPUT_SIZE_SUBSTRINGS if not _is_context_exceeded(RuntimeError(s))] == []
+    # overflow, and the adapter does not, since those can be about the request's settings. The rest
+    # are Bedrock's input-size messages, which Strands' Bedrock model raises as an overflow.
+    bedrock_overflows = [m.lower() for m in BEDROCK_CONTEXT_WINDOW_OVERFLOW_MESSAGES]
+    assert [
+        s
+        for s in INPUT_SIZE_SUBSTRINGS
+        if not _is_context_exceeded(RuntimeError(s)) and s not in bedrock_overflows
+    ] == []
+    # Every message Bedrock sends about the input's size reads as too large.
+    assert [m for m in bedrock_overflows if not any(s in m for s in INPUT_SIZE_SUBSTRINGS)] == []
 
     assert Model.__abstractmethods__ == frozenset(
         {"get_config", "stream", "structured_output", "update_config"}

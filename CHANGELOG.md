@@ -296,6 +296,10 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   `--frame` that trace is not in say the trace is in another frame, name it, and suggest dropping
   `--frame` or passing the trace's own. They said no human FAIL label was agreed on the trace and
   to label failures first.
+- The failure detector and the draft namer read Bedrock's own input-size messages, "input length
+  and `max_tokens` exceed context limit", "too many total text bytes" and "Input Tokens Exceeded",
+  as a trace (or a naming prompt) too large. The first was a `DetectorCallError` once a message
+  that only mentions `max_tokens` stopped counting, and the other two never counted.
 
 ## [0.1.0] - 2026-11-24
 
