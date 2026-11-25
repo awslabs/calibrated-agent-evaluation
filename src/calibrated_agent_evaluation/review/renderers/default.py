@@ -8,7 +8,8 @@ shows the trace's terminal input/output and, for an ``owned`` trace, the span tr
 span's received handoff ``input``, ``tool_calls`` (name/args/result), and emitted ``output``;
 the "look at the data" primary view. A ``probed`` trace (no spans) shows the
 terminal input/output only. A simulated conversation shows its transcript as a dialogue, each
-message under its turn and speaker, and the rest of its input below it. Each span is named as the
+message under its turn and speaker, and the rest of its input below it; its output leaves out the
+last agent reply, which the dialogue already shows. Each span is named as the
 attribution choices name it (``turns.span_labels``). Produces FastHTML components; imported only
 when the ``[ui]`` extra is installed.
 """
@@ -130,11 +131,30 @@ def _terminal(trace: Trace) -> Any:
             cls="hd-terminal",
         )
     rest = {key: value for key, value in trace.input.items() if key != "conversation"}
+    shown = dialogue(messages)
+    replies = [m for m in shown if m.role == "assistant"]
+    # A conversation's output is its last agent reply, which the dialogue already shows; only what
+    # else the output holds is shown below it.
+    last = replies[-1] if replies else None
+    other = {
+        key: value
+        for key, value in trace.output.items()
+        if last is None or not (isinstance(value, str) and value == last.text)
+    }
+    if last is None or len(other) == len(trace.output):
+        output = Div(Strong("output: "), _block(trace.output, "hd-io"))
+    elif other:
+        output = Div(Strong("output, besides the last reply: "), _block(other, "hd-io"))
+    else:
+        output = Div(
+            Strong("output: "),
+            Span(f"the agent's last reply, Turn {last.turn} above", cls="hd-muted"),
+        )
     return Section(
         H4("Conversation"),
         _dialogue(messages),
         Div(Strong("input, besides the transcript: "), _block(rest, "hd-io")) if rest else "",
-        Div(Strong("output: "), _block(trace.output, "hd-io")),
+        output,
         cls="hd-terminal",
     )
 

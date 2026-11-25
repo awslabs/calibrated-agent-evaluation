@@ -83,7 +83,9 @@ optional field for the correct output as JSON, for an objective FAIL.
 
 A simulated conversation (from `calibrated-agent-evaluation generate --multi-turn`) shows its
 transcript as a dialogue: each message under its turn and speaker, `Turn 2 · Customer` or
-`Turn 2 · Agent`, with the rest of the trace's input below it. Its span tree has one or more
+`Turn 2 · Agent`, with the rest of the trace's input below it. The trace's output is the agent's
+last reply, so the page shows it once, in the dialogue, and lists below it only what else the
+output holds. Its span tree has one or more
 spans per agent turn, and the span tree and the span fields of the form name each span the same
 way, by turn and agent (`turn 2 · orderbot`), so the span you pick is the one you read.
 

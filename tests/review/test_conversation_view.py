@@ -74,6 +74,45 @@ def test_a_conversation_trace_shows_its_transcript_as_a_dialogue(
     assert trace.input["goal"] in html.unescape(page)
 
 
+def _terminal(page: str) -> str:
+    block = re.search(r'<section class="hd-terminal">(.*?)</section>', page, re.S)
+    assert block is not None, "no terminal section"
+    return block.group(1)
+
+
+def test_a_conversations_last_reply_is_shown_once_not_again_as_its_output(
+    make_client: Callable[..., Any], conversations: list[Trace]
+) -> None:
+    trace = conversations[0]
+    last = next(
+        m["text"] for m in reversed(trace.input["conversation"]) if m["role"] == "assistant"
+    )
+    # The committed conversation's output is that reply and nothing else.
+    assert trace.output == {"text": last}
+    client, _app = make_client(FakeBackend(conversations))
+
+    terminal = html.unescape(_terminal(client.get("/").text))
+
+    assert terminal.count(last) == 1
+    assert '"text":' not in terminal
+    replies = sum(1 for m in trace.input["conversation"] if m["role"] == "assistant")
+    assert f"the agent's last reply, Turn {replies} above" in _text(terminal)
+
+
+def test_what_else_a_conversations_output_holds_is_still_shown(
+    make_client: Callable[..., Any], conversations: list[Trace]
+) -> None:
+    trace = conversations[0]
+    extra = trace.model_copy(update={"output": {**trace.output, "refund_id": "RF-77"}})
+    client, _app = make_client(FakeBackend([extra, conversations[1]]))
+
+    terminal = html.unescape(_terminal(client.get("/").text))
+
+    assert "output, besides the last reply:" in _text(terminal)
+    assert '"refund_id": "RF-77"' in terminal
+    assert terminal.count(trace.output["text"]) == 1
+
+
 def _span_heads(page: str) -> dict[str, str]:
     heads = re.findall(
         r'<li [^>]*data-span-id="([^"]+)"[^>]*>\s*<div class="hd-span-head">\s*'
