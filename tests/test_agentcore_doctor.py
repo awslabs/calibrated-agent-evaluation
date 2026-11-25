@@ -81,6 +81,10 @@ def _domain(name: str = "nl-sql-agent", status: str = "ACTIVE") -> dict[str, Any
     }
 
 
+def _group(endpoint: str = "DEFAULT", runtime_id: str = _RUNTIME_ID) -> str:
+    return f"/aws/bedrock-agentcore/runtimes/{runtime_id}-{endpoint}"
+
+
 def _indexing(percent: float) -> dict[str, Any]:
     return {
         "IndexingRules": [
@@ -130,7 +134,12 @@ class Account:
         return self
 
     def healthy(
-        self, *, runtime_pages: int = 1, domain_pages: int = 1, span_pages: int = 1
+        self,
+        *,
+        runtime_pages: int = 1,
+        domain_pages: int = 1,
+        span_pages: int = 1,
+        layout: str = "split",
     ) -> Account:
         self.respond("bedrock-agentcore-control", "list_evaluators", {"evaluators": []})
         self.respond(
@@ -149,15 +158,7 @@ class Account:
             "nextToken",
         )
         self._runtime_listing(runtime_pages)
-        self.respond(
-            "logs",
-            "describe_log_groups",
-            {
-                "logGroups": [
-                    {"logGroupName": f"/aws/bedrock-agentcore/runtimes/{_RUNTIME_ID}-DEFAULT"}
-                ]
-            },
-        )
+        self.endpoint_groups({"DEFAULT": layout})
         self._paged(
             "cloudwatchomni",
             "list_domains",
@@ -174,6 +175,41 @@ class Account:
             _runtime_detail({"AWS_GENAI_CONTENT_EXTRACTION_OPT_OUT": "true"}),
         )
         return self
+
+    def endpoint_groups(
+        self,
+        layouts: dict[str, str],
+        *,
+        endpoint: str = "DEFAULT",
+        found: tuple[str, ...] | None = None,
+    ) -> None:
+        """The runtime's log group listings, and the ``spans`` stream probe of ``endpoint``'s.
+
+        ``layouts`` maps each endpoint that has run to ``split`` or ``unified``; a unified
+        endpoint's group holds a ``spans`` stream. ``found`` is what the ingest's lookup by
+        service name lists (the runtime's group for ``endpoint`` by default); an endpoint with
+        no group, or a lookup that lists two, ends the check before the stream probe.
+        """
+        group = _group(endpoint)
+        self.respond(
+            "logs",
+            "describe_log_groups",
+            {"logGroups": [{"logGroupName": _group(e)} for e in sorted(layouts)]},
+        )
+        if endpoint not in layouts:
+            return
+        listed = (group,) if found is None else found
+        self.respond(
+            "logs", "describe_log_groups", {"logGroups": [{"logGroupName": g} for g in listed]}
+        )
+        if listed != (group,):
+            return
+        unified = layouts[endpoint] == "unified"
+        self.stub("logs").add_response(
+            "describe_log_streams",
+            {"logStreams": [{"logStreamName": "spans"}] if unified else []},
+            {"logGroupName": group, "logStreamNamePrefix": "spans"},
+        )
 
     def _runtime_listing(self, pages: int) -> None:
         self._paged(
@@ -213,8 +249,16 @@ def _by_name(report: Any) -> dict[str, CheckResult]:
     return {r.name: r for r in report.results}
 
 
-def test_a_healthy_account_passes_all_seven_checks_with_what_was_observed() -> None:
-    report = Account().healthy().run(_target())
+_LANDS_IN = {
+    "split": "endpoint DEFAULT's spans land in aws/spans",
+    "unified": f"endpoint DEFAULT's spans land in the spans stream of {_group()}",
+}
+
+
+@pytest.mark.parametrize("layout", ["split", "unified"])
+def test_a_healthy_account_passes_all_seven_checks_with_what_was_observed(layout: str) -> None:
+    account = Account().healthy(layout=layout)
+    report = account.run(_target())
 
     results = _by_name(report)
     assert report.ok
@@ -229,9 +273,91 @@ def test_a_healthy_account_passes_all_seven_checks_with_what_was_observed() -> N
     ]
     assert results["transaction_search"].observed == "Destination=CloudWatchLogs Status=ACTIVE"
     assert "100.0%" in results["indexing"].observed
-    assert _RUNTIME_ID in results["runtime_log_group"].observed
+    # Ready means the ingest reads this endpoint: its group is the one found, and where its spans
+    # land is named, in either layout.
+    assert _LANDS_IN[layout] in results["runtime_log_group"].observed
+    assert f"the ingest reads aws/spans and {_group()}" in results["runtime_log_group"].observed
     assert results["content_extraction"].observed == "AWS_GENAI_CONTENT_EXTRACTION_OPT_OUT=true"
     assert report.identity.endswith("assumed-role/calibrated-agent-evaluation-live/s")
+    account.stub("logs").assert_no_pending_responses()
+
+
+def test_a_runtime_with_split_and_unified_endpoints_is_checked_for_the_endpoint_named() -> None:
+    account = Account()
+    account.respond(
+        "bedrock-agentcore-control",
+        "list_agent_runtimes",
+        {"agentRuntimes": [_runtime_summary()]},
+    )
+    account.endpoint_groups({"DEFAULT": "split", "live": "unified"}, endpoint="live")
+
+    (result,) = account.run(_target(endpoint="live"), checks=(RuntimeLogGroupCheck(),)).results
+
+    assert result.status == "pass", result
+    assert result.finding == (
+        f"endpoint live's spans land in the spans stream of {_group('live')} (unified telemetry)"
+    )
+    account.stub("logs").assert_no_pending_responses()
+
+
+def test_an_endpoint_that_has_not_run_fails_naming_the_endpoints_that_have() -> None:
+    account = Account()
+    account.respond(
+        "bedrock-agentcore-control",
+        "list_agent_runtimes",
+        {"agentRuntimes": [_runtime_summary()]},
+    )
+    account.endpoint_groups({"DEFAULT": "unified"}, endpoint="live")
+
+    (result,) = account.run(_target(endpoint="live"), checks=(RuntimeLogGroupCheck(),)).results
+
+    assert result.status == "fail"
+    assert f"no log group {_group('live')} for endpoint live" in result.observed
+    assert "the endpoints with a group are DEFAULT" in result.observed
+    assert result.next_step is not None
+    assert "invoke endpoint live once" in result.next_step
+
+
+def test_an_endpoint_the_ingests_lookup_finds_two_groups_for_is_not_ready() -> None:
+    # A runtime deleted and created again under the same name leaves its old group behind: the
+    # Logs Insights ingest refuses to guess between them, so the endpoint is not ready for it.
+    old = _group(runtime_id="nl_sql_agent-ZzZzZz9876")
+    account = Account()
+    account.respond(
+        "bedrock-agentcore-control",
+        "list_agent_runtimes",
+        {"agentRuntimes": [_runtime_summary()]},
+    )
+    account.endpoint_groups({"DEFAULT": "unified"}, found=(_group(), old))
+
+    (result,) = account.run(_target(), checks=(RuntimeLogGroupCheck(),)).results
+
+    assert result.status == "fail"
+    assert old in result.observed
+    assert result.next_step is not None
+    assert "--omni" in result.next_step
+
+
+def test_a_denied_stream_probe_is_unknown_naming_the_action() -> None:
+    account = Account()
+    account.respond(
+        "bedrock-agentcore-control",
+        "list_agent_runtimes",
+        {"agentRuntimes": [_runtime_summary()]},
+    )
+    account.respond("logs", "describe_log_groups", {"logGroups": [{"logGroupName": _group()}]})
+    account.respond("logs", "describe_log_groups", {"logGroups": [{"logGroupName": _group()}]})
+    account.fail("logs", "describe_log_streams", "AccessDeniedException")
+
+    (result,) = account.run(_target(), checks=(RuntimeLogGroupCheck(),)).results
+
+    assert result.status == "unknown"
+    assert result.next_step == "grant logs:DescribeLogStreams"
+
+
+def test_a_target_endpoint_that_is_not_an_endpoint_name_is_refused() -> None:
+    with pytest.raises(CalibratedAgentEvaluationDataError, match="not an AgentCore endpoint name"):
+        _target(endpoint="live/../x")
 
 
 def test_targets_on_the_second_page_of_a_listing_are_found() -> None:
@@ -548,6 +674,59 @@ def test_the_cli_exits_zero_when_every_check_passes(
     assert "[pass] indexing" in out.out
 
 
+@pytest.mark.parametrize("layout", ["split", "unified"])
+def test_doctor_names_where_the_endpoints_spans_land(
+    monkeypatch: pytest.MonkeyPatch, capsys: Any, layout: str
+) -> None:
+    code, out = _cli(Account().healthy(layout=layout), monkeypatch, capsys)
+
+    assert code == 0
+    (line,) = [ln for ln in out.out.splitlines() if ln.startswith("[pass] runtime_log_group")]
+    assert line.startswith(f"[pass] runtime_log_group: {_LANDS_IN[layout]}")
+
+
+def test_the_cli_checks_the_endpoint_named(monkeypatch: pytest.MonkeyPatch, capsys: Any) -> None:
+    account = Account()
+    account.respond("bedrock-agentcore-control", "list_evaluators", {"evaluators": []})
+    account.respond(
+        "xray",
+        "get_trace_segment_destination",
+        {"Destination": "CloudWatchLogs", "Status": "ACTIVE"},
+    )
+    account.respond("xray", "get_indexing_rules", _indexing(100.0))
+    account.respond("logs", "describe_log_groups", {"logGroups": [{"logGroupName": "aws/spans"}]})
+    account.respond(
+        "bedrock-agentcore-control", "list_agent_runtimes", {"agentRuntimes": [_runtime_summary()]}
+    )
+    account.endpoint_groups({"DEFAULT": "split", "live": "unified"}, endpoint="live")
+
+    _code, out = _cli(account, monkeypatch, capsys, "--endpoint", "live")
+
+    assert (
+        f"endpoint live's spans land in the spans stream of {_group('live')}" in out.out + out.err
+    )
+    account.stub("logs").assert_no_pending_responses()
+
+
+def test_an_endpoint_flag_that_is_not_an_endpoint_name_is_a_usage_error(
+    monkeypatch: pytest.MonkeyPatch, capsys: Any
+) -> None:
+    from calibrated_agent_evaluation.cli.dispatch import EXIT_USAGE
+
+    code, out = _cli(Account(), monkeypatch, capsys, "--endpoint", "live/x")
+
+    assert code == EXIT_USAGE
+    assert "--endpoint 'live/x' is not an AgentCore endpoint name" in out.err
+
+
+def test_the_endpoint_flag_without_agentcore_is_refused(capsys: Any) -> None:
+    from calibrated_agent_evaluation.cli import main
+    from calibrated_agent_evaluation.cli.dispatch import EXIT_USAGE
+
+    assert main(["doctor", "--endpoint", "live"]) == EXIT_USAGE
+    assert "--endpoint" in capsys.readouterr().err
+
+
 def _one_fail_one_unknown() -> Account:
     account = Account()
     account.respond("bedrock-agentcore-control", "list_evaluators", {"evaluators": []})
@@ -561,11 +740,7 @@ def _one_fail_one_unknown() -> Account:
     account.respond(
         "bedrock-agentcore-control", "list_agent_runtimes", {"agentRuntimes": [_runtime_summary()]}
     )
-    account.respond(
-        "logs",
-        "describe_log_groups",
-        {"logGroups": [{"logGroupName": f"/aws/bedrock-agentcore/runtimes/{_RUNTIME_ID}-DEFAULT"}]},
-    )
+    account.endpoint_groups({"DEFAULT": "split"})
     account.respond("cloudwatchomni", "list_domains", {"items": [_domain()]})
     account.respond(
         "bedrock-agentcore-control", "list_agent_runtimes", {"agentRuntimes": [_runtime_summary()]}

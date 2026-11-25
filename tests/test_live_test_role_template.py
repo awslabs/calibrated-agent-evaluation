@@ -377,7 +377,7 @@ def test_logs_reads_reach_only_the_spans_group_the_endpoints_group_and_live_resu
 
 
 def test_the_only_logs_actions_granted_are_reads() -> None:
-    """The span reader's three reads and the doctor's group listing: no write, no StopQuery."""
+    """The span reader's three reads and the doctor's two listings: no write, no StopQuery."""
     granted = {
         action
         for statement in _statements(_template())
@@ -388,10 +388,27 @@ def test_the_only_logs_actions_granted_are_reads() -> None:
 
     assert granted == {
         "logs:DescribeLogGroups",
+        "logs:DescribeLogStreams",
         "logs:FilterLogEvents",
         "logs:GetQueryResults",
         "logs:StartQuery",
     }
+
+
+def test_the_doctors_stream_listing_is_granted_on_the_named_endpoints_group_alone() -> None:
+    """``doctor --agentcore`` lists that group's streams to say where the endpoint's spans land."""
+    from calibrated_agent_evaluation.agentcore.doctor import DEFAULT_CHECKS
+
+    assert ("logs", "DescribeLogStreams") in {op for c in DEFAULT_CHECKS for op in c.operations}
+    resources = [
+        resource
+        for statement in _statements(_template())
+        if statement.get("Effect") == "Allow"
+        and "logs:DescribeLogStreams" in _as_list(statement["Action"])
+        for resource in _as_list(statement["Resource"])
+    ]
+
+    assert sorted(r["!Sub"] for r in resources) == [_RUNTIME_GROUP_ARN, _RUNTIME_GROUP_ARN + ":*"]
 
 
 @pytest.mark.parametrize(

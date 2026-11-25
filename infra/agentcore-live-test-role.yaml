@@ -5,7 +5,8 @@ Description: >-
   stops and endpoint reads on one runtime endpoint; span reads (logs:StartQuery,
   logs:GetQueryResults, logs:FilterLogEvents) on the shared aws/spans group, on that endpoint's
   own log group, where unified telemetry puts its spans, and on the batch-evaluation result
-  groups, and CloudWatch Omni queries in the stack's region; the built-in Code Interpreter;
+  groups, logs:DescribeLogStreams on that endpoint's group, and CloudWatch Omni queries in the
+  stack's region; the built-in Code Interpreter;
   reads and runs of the built-in Correctness and GoalSuccessRate evaluators and the Price List
   lookup; creating, editing, versioning and deleting calibrated_agent_evaluation_live_* datasets;
   and, for the online judge, calibrated_agent_evaluation_live_* evaluators, online configs and
@@ -95,12 +96,13 @@ Resources:
         Calibrated Agent Evaluation live AgentCore tests (read-only account checks; invoke, stop sessions on and read
         the named runtime endpoint; logs:StartQuery, logs:GetQueryResults and logs:FilterLogEvents
         on aws/spans, on the named endpoint's own log group (unified telemetry's spans) and on the
-        batch-evaluation result groups; Omni telemetry queries; read and run the built-in
-        Correctness and GoalSuccessRate evaluators and look up their Price List rates; create
-        datasets, and edit, version and delete calibrated_agent_evaluation_live_* ones; create, run, read and delete
+        batch-evaluation result groups, and logs:DescribeLogStreams on that endpoint group; Omni
+        telemetry queries; read and run the built-in Correctness and GoalSuccessRate evaluators and
+        look up their Price List rates; create datasets, and edit, version and delete
+        calibrated_agent_evaluation_live_* ones; create, run, read and delete
         calibrated_agent_evaluation_live_* evaluators and online configs, read their result log groups, pass the one
-        evaluation role to AgentCore, invoke the one judge model, and publish metrics to the
-        CalibratedAgentEvaluation/Judges namespace only; when their ARNs are given, the A/B audit's reads of one A/B
+        evaluation role to AgentCore, invoke the one judge model, and publish
+        CalibratedAgentEvaluation/Judges metrics only; when their ARNs are given, the A/B audit's reads of one A/B
         test, recommendation, configuration bundle and online evaluation configuration).
       MaxSessionDuration: !Ref MaxSessionSeconds
       AssumeRolePolicyDocument:
@@ -166,6 +168,17 @@ Resources:
                 Resource:
                   - !Sub "arn:${AWS::Partition}:logs:${AWS::Region}:${AWS::AccountId}:log-group:aws/spans"
                   - !Sub "arn:${AWS::Partition}:logs:${AWS::Region}:${AWS::AccountId}:log-group:aws/spans:*"
+                  - !Sub "arn:${AWS::Partition}:logs:${AWS::Region}:${AWS::AccountId}:log-group:/aws/bedrock-agentcore/runtimes/${AgentRuntimeId}-${AgentRuntimeEndpointName}"
+                  - !Sub "arn:${AWS::Partition}:logs:${AWS::Region}:${AWS::AccountId}:log-group:/aws/bedrock-agentcore/runtimes/${AgentRuntimeId}-${AgentRuntimeEndpointName}:*"
+              # The doctor's check of where the named endpoint's spans land: whether its own log
+              # group holds a spans stream, as unified telemetry gives it. DescribeLogStreams lists
+              # the group's stream names and reads no event. The group is named as is and with
+              # ":*", as above.
+              - Sid: ListTheNamedEndpointGroupsStreams
+                Effect: Allow
+                Action:
+                  - logs:DescribeLogStreams
+                Resource:
                   - !Sub "arn:${AWS::Partition}:logs:${AWS::Region}:${AWS::AccountId}:log-group:/aws/bedrock-agentcore/runtimes/${AgentRuntimeId}-${AgentRuntimeEndpointName}"
                   - !Sub "arn:${AWS::Partition}:logs:${AWS::Region}:${AWS::AccountId}:log-group:/aws/bedrock-agentcore/runtimes/${AgentRuntimeId}-${AgentRuntimeEndpointName}:*"
               # The dataset actions that take a dataset ARN. AgentCore generates a dataset's id

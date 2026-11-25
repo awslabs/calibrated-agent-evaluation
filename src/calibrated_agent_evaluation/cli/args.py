@@ -117,6 +117,11 @@ def _doctor(sub: argparse.ArgumentParser) -> None:
     sub.add_argument("--region", default=None, help="AWS region to check (default: the profile's)")
     sub.add_argument("--profile", default=None, help="AWS profile to use (default: AWS_PROFILE)")
     sub.add_argument("--runtime", default=None, help="name or id of an AgentCore Runtime to check")
+    sub.add_argument(
+        "--endpoint",
+        default=None,
+        help="the runtime endpoint whose log group and spans are checked (default: DEFAULT)",
+    )
     sub.add_argument("--omni-domain", default=None, help="name of the CloudWatch Omni domain")
 
 

@@ -33,6 +33,8 @@ def test_doctor_checks_run_read_only_against_the_live_account(
             region=clients.region,
             runtime_name=os.environ.get("CALIBRATED_AGENT_EVALUATION_AGENTCORE_RUNTIME") or None,
             omni_domain=os.environ.get("CALIBRATED_AGENT_EVALUATION_AGENTCORE_OMNI_DOMAIN") or None,
+            # The endpoint the role reads, whose own group its DescribeLogStreams grant names.
+            endpoint=os.environ.get("CALIBRATED_AGENT_EVALUATION_AGENTCORE_ENDPOINT") or "DEFAULT",
         )
         report = run_checks(DEFAULT_CHECKS, clients, target)
 

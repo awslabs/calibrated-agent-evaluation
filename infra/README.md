@@ -4,7 +4,10 @@
 
 The IAM role the opt-in live AgentCore tests run as (`just test-agentcore-live`). It grants the
 read-only calls `calibrated-agent-evaluation doctor --agentcore` makes, on the named runtime's ARN where the action
-supports one and on `*` (pinned to the stack's region) where it doesn't. A feature that needs more
+supports one and on `*` (pinned to the stack's region) where it doesn't. Among them is
+`logs:DescribeLogStreams` on the named endpoint's own log group, named as is and with `:*`, which
+the doctor calls to see whether the group holds a `spans` stream, so where the endpoint's spans
+land; it lists stream names and reads no event. A feature that needs more
 calls adds statements here; `tests/test_live_test_role_template.py` fails on a wildcard action or
 on `*` for an action that takes resource ARNs.
 

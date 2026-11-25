@@ -11,6 +11,7 @@ checks declare, so a check can't change the account even by mistake.
 
 from __future__ import annotations
 
+import re
 import socket
 from collections.abc import Callable, Iterator, Sequence
 from typing import Any, ClassVar, Literal, Protocol
@@ -74,12 +75,17 @@ class _DoctorModel(CalibratedAgentEvaluationModel):
 
 
 class CheckResult(_DoctorModel):
-    """One check's outcome. ``next_step`` is required unless the check passed."""
+    """One check's outcome. ``next_step`` is required unless the check passed.
+
+    ``finding`` is what a passing check found that the plain report names beside it, such as
+    where an endpoint's spans land; ``observed`` stays the detail ``--explain`` adds.
+    """
 
     name: str
     status: CheckStatus
     observed: str
     next_step: str | None = Field(default=None, validate_default=True)
+    finding: str | None = None
 
     @field_validator("next_step")
     @classmethod
@@ -94,13 +100,27 @@ class DoctorTarget(_DoctorModel):
     """The account slice to check, from the CLI flags.
 
     ``runtime_name`` is the runtime's name or its id (``<name>-<10 letters or digits>``), as
-    ``--runtime`` takes either.
+    ``--runtime`` takes either. ``endpoint`` is the runtime endpoint whose spans are checked,
+    ``DEFAULT`` unless one is named: each endpoint of a runtime has its own log group.
     """
 
     region: str
     profile: str | None = None
     runtime_name: str | None = None
     omni_domain: str | None = None
+    endpoint: str = "DEFAULT"
+
+    @field_validator("endpoint")
+    @classmethod
+    def _endpoint_name(cls, value: str) -> str:
+        from calibrated_agent_evaluation.agentcore.runtime import ENDPOINT_NAME
+
+        if re.fullmatch(ENDPOINT_NAME, value) is None:
+            raise ValueError(
+                f"endpoint {value!r} is not an AgentCore endpoint name: a letter, then up to 47 "
+                "letters, digits or underscores (for example DEFAULT)"
+            )
+        return value
 
 
 class DoctorReport(_DoctorModel):
@@ -330,37 +350,107 @@ class SpanLogGroupCheck:
 
 
 class RuntimeLogGroupCheck:
-    """The named runtime writes to its own log group."""
+    """The ingest reader finds the endpoint's own log group, and where the endpoint's spans land.
+
+    A runtime's spans land in ``aws/spans`` (split telemetry) or in the ``spans`` stream of the
+    endpoint's own log group (unified telemetry); the Logs Insights ingest reads both, finding the
+    endpoint's group from the runtime's service name. So the check passes only when that group
+    exists and is the one group the ingest's lookup finds, and it says which layout the endpoint
+    writes: a ``spans`` stream in the group means unified.
+    """
 
     name: ClassVar[str] = "runtime_log_group"
     operations: ClassVar[frozenset[Operation]] = frozenset(
-        {("bedrock-agentcore-control", "ListAgentRuntimes"), ("logs", "DescribeLogGroups")}
+        {
+            ("bedrock-agentcore-control", "ListAgentRuntimes"),
+            ("logs", "DescribeLogGroups"),
+            ("logs", "DescribeLogStreams"),
+        }
     )
 
     def run(self, clients: AwsClients, target: DoctorTarget) -> CheckResult:
-        """Resolve the runtime id by name, then look for its log groups."""
+        """Find the runtime, its endpoint's group and the group's ``spans`` stream."""
+        from calibrated_agent_evaluation.agentcore.errors import AgentCoreLogGroupUnresolved
+        from calibrated_agent_evaluation.agentcore.span_groups import (
+            SHARED_SPANS_GROUP,
+            SPANS_STREAM,
+            discover_runtime_log_group,
+            runtime_log_group,
+        )
+
         runtime = _find_runtime(clients, target.runtime_name) if target.runtime_name else None
         if runtime is None:
             return _no_runtime(self.name, target.runtime_name, target.region)
-        # agentRuntimeId is required in the ListAgentRuntimes response shape.
-        prefix = f"/aws/bedrock-agentcore/runtimes/{runtime['agentRuntimeId']}"
-        groups = [
-            g.get("logGroupName", "")
-            for g in _pages(
-                clients.client("logs"),
-                "describe_log_groups",
-                "logGroups",
-                logGroupNamePrefix=prefix,
+        # agentRuntimeId and agentRuntimeName are required in the ListAgentRuntimes shape.
+        endpoint = target.endpoint
+        group = runtime_log_group(str(runtime["agentRuntimeId"]), endpoint)
+        service = f"{runtime['agentRuntimeName']}.{endpoint}"
+        logs = clients.client("logs")
+        prefix = group.removesuffix(endpoint)
+        groups = sorted(
+            str(g.get("logGroupName", ""))
+            for g in _pages(logs, "describe_log_groups", "logGroups", logGroupNamePrefix=prefix)
+        )
+        if group not in groups:
+            others = [g.removeprefix(prefix) for g in groups if g.startswith(prefix)]
+            ran = f"; the endpoints with a group are {', '.join(others)}" if others else ""
+            return CheckResult(
+                name=self.name,
+                status="fail",
+                observed=f"no log group {group} for endpoint {endpoint}{ran}",
+                next_step=(
+                    f"invoke endpoint {endpoint} once (AgentCore creates its log group on first "
+                    "use), or pass --endpoint with an endpoint of the runtime that has run"
+                ),
             )
-        ]
-        if groups:
-            return CheckResult(name=self.name, status="pass", observed=", ".join(sorted(groups)))
+        try:
+            found = discover_runtime_log_group(logs, service)
+        except AgentCoreLogGroupUnresolved as exc:
+            return CheckResult(
+                name=self.name,
+                status="fail",
+                observed=str(exc),
+                next_step=(
+                    f"the Logs Insights ingest of {service} can't tell which group is the "
+                    "runtime's, so it refuses the window: remove the old runtime's group if it is "
+                    "no longer needed, or ingest with --omni"
+                ),
+            )
+        except AgentCoreError as exc:
+            _raise_aws_cause(exc)
+            raise
+        if found != group:
+            return CheckResult(
+                name=self.name,
+                status="fail",
+                observed=f"the ingest's lookup of {service} finds {found}, not {group}",
+                next_step=f"remove {found} if it is no longer needed, or ingest with --omni",
+            )
+        streams = _pages(
+            logs,
+            "describe_log_streams",
+            "logStreams",
+            logGroupName=group,
+            logStreamNamePrefix=SPANS_STREAM,
+        )
+        if any(s.get("logStreamName") == SPANS_STREAM for s in streams):
+            where = f"the {SPANS_STREAM} stream of {group} (unified telemetry)"
+        else:
+            where = f"{SHARED_SPANS_GROUP} (split telemetry: {group} has no {SPANS_STREAM} stream)"
+        finding = f"endpoint {endpoint}'s spans land in {where}"
         return CheckResult(
             name=self.name,
-            status="fail",
-            observed=f"no log group under {prefix}",
-            next_step="invoke the runtime once; AgentCore creates its log groups on first use",
+            status="pass",
+            observed=f"{finding}; the ingest reads {SHARED_SPANS_GROUP} and {group}",
+            finding=finding,
         )
+
+
+def _raise_aws_cause(exc: AgentCoreError) -> None:
+    """Raise the AWS error under ``exc``, so the check reports it as unknown with its action."""
+    cause = exc.__cause__
+    if isinstance(cause, ClientError | BotoCoreError):
+        raise cause from exc
 
 
 class OmniDomainCheck:

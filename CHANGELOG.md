@@ -245,6 +245,12 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   verdicts that overlap the calibration.
 - `calibrated-agent-evaluation doctor --agentcore --runtime` takes the runtime's id as well as its
   name; given the id, it reported that no runtime had that name.
+- `calibrated-agent-evaluation doctor --agentcore` takes `--endpoint` (default `DEFAULT`) and
+  passes its runtime check only when the window ingest will read that endpoint: the endpoint's own
+  log group exists and is the one group the ingest finds from the runtime's service name. It says
+  where the endpoint's spans land, read with `logs:DescribeLogStreams` on that group (now granted
+  by `infra/agentcore-live-test-role.yaml`): the group's `spans` stream (unified telemetry) or
+  `aws/spans` (split). It passed when any group existed under the runtime's id, for any endpoint.
 
 ## [0.1.0] - 2026-11-24
 

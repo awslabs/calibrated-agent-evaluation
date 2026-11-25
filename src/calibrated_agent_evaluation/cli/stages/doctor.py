@@ -23,10 +23,14 @@ import sys
 import tempfile
 from importlib.metadata import PackageNotFoundError, distribution, metadata
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 from calibrated_agent_evaluation._install import install_hint
 from calibrated_agent_evaluation.cli.backends import local_root
 from calibrated_agent_evaluation.cli.dispatch import EXIT_DOMAIN_ERROR, EXIT_OK, StageOutcome
+
+if TYPE_CHECKING:
+    from calibrated_agent_evaluation.agentcore.doctor import CheckResult
 
 # What each extra unlocks, so the report reads as capabilities rather than package names. The
 # extras themselves, and the distributions each needs, come from the installed package metadata,
@@ -100,7 +104,7 @@ def _check_line(installed: bool, extra: str, unlocks: str, missing: list[str]) -
     )
 
 
-_AGENTCORE_ONLY = ("region", "profile", "runtime", "omni_domain")
+_AGENTCORE_ONLY = ("region", "profile", "runtime", "endpoint", "omni_domain")
 
 
 def doctor_handler(args: argparse.Namespace) -> StageOutcome:
@@ -223,9 +227,18 @@ def agentcore_doctor(args: argparse.Namespace) -> StageOutcome:
     # Each access below raises AgentCoreExtraMissing without the [agentcore] extra.
     import calibrated_agent_evaluation.agentcore as agentcore
     from calibrated_agent_evaluation.agentcore.aws_messages import no_region
-    from calibrated_agent_evaluation.cli.errors import CliError
+    from calibrated_agent_evaluation.cli.errors import CliError, UsageError
 
     checks = agentcore.DEFAULT_CHECKS
+    # Imported once the access above has refused a missing extra, since it needs botocore.
+    from calibrated_agent_evaluation.agentcore.runtime import ENDPOINT_NAME
+
+    endpoint = getattr(args, "endpoint", None) or "DEFAULT"
+    if re.fullmatch(ENDPOINT_NAME, endpoint) is None:
+        raise UsageError(
+            f"--endpoint {endpoint!r} is not an AgentCore endpoint name: a letter, then up to 47 "
+            "letters, digits or underscores (for example DEFAULT)"
+        )
     clients = agentcore.AwsClients.from_profile(
         region=args.region, profile=args.profile, handlers=[agentcore.read_only_guard(checks)]
     )
@@ -237,6 +250,7 @@ def agentcore_doctor(args: argparse.Namespace) -> StageOutcome:
             profile=args.profile,
             runtime_name=args.runtime,
             omni_domain=args.omni_domain,
+            endpoint=endpoint,
         )
         report = agentcore.run_checks(checks, clients, target)
 
@@ -244,10 +258,7 @@ def agentcore_doctor(args: argparse.Namespace) -> StageOutcome:
     lines = [
         f"AgentCore readiness for {target.region} as {report.identity}",
         "",
-        *(
-            f"[{r.status}] {r.name}" + ("" if r.status == "pass" else f": {r.next_step}")
-            for r in report.results
-        ),
+        *(_check_line_for(r) for r in report.results),
         "",
         f"{passed}/{len(report.results)} checks passed. Every call was read-only.",
     ]
@@ -258,3 +269,10 @@ def agentcore_doctor(args: argparse.Namespace) -> StageOutcome:
         summary="\n".join(lines),
         detail=detail,
     )
+
+
+def _check_line_for(result: CheckResult) -> str:
+    """One check's plain line: its status and name, then its next step or what it found."""
+    if result.status != "pass":
+        return f"[{result.status}] {result.name}: {result.next_step}"
+    return f"[pass] {result.name}" + (f": {result.finding}" if result.finding else "")

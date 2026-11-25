@@ -161,16 +161,21 @@ calibrated-agent-evaluation doctor --agentcore --region us-west-2 --runtime nl_s
 ```
 
 It checks that AgentCore has an endpoint in the region, that Transaction Search is on, that the
-default X-Ray indexing rule covers 100% of spans, that the `aws/spans` and runtime log groups exist,
-that the CloudWatch Omni domain is active, and that the runtime sets
-`AWS_GENAI_CONTENT_EXTRACTION_OPT_OUT=true` so prompts and responses stay on its spans. Each check
-prints pass, fail or unknown with the next step; `--explain` adds what it observed. Every call is
+default X-Ray indexing rule covers 100% of spans, that the `aws/spans` group exists, that the
+window ingest will read the runtime's endpoint, that the CloudWatch Omni domain is active, and that
+the runtime sets `AWS_GENAI_CONTENT_EXTRACTION_OPT_OUT=true` so prompts and responses stay on its
+spans. For the endpoint, `--endpoint` (`DEFAULT` unless you name another), it passes only when the
+endpoint's own log group, `/aws/bedrock-agentcore/runtimes/<runtime id>-<endpoint>`, exists and is
+the one group the ingest finds from the runtime's service name, and it says where the endpoint's
+spans land: in the `spans` stream of that group (unified telemetry), or in `aws/spans` when the
+group has no `spans` stream (split). The ingest reads both. Each check prints pass, fail or unknown
+with the next step; `--explain` adds what it observed. Every call is
 read-only: the command makes no other call and changes no setting, including the ones it reports. It exits 0 only when every check passes. `--runtime` takes the runtime's name or
 its id. `--runtime` and `--omni-domain` are
 optional; without them those checks report unknown. The credentials need the read-only actions the
 checks call: `bedrock-agentcore:ListEvaluators`, `ListAgentRuntimes` and `GetAgentRuntime`,
-`xray:GetTraceSegmentDestination` and `GetIndexingRules`, `logs:DescribeLogGroups` and
-`cloudwatch:ListDomains`. The role in `infra/agentcore-live-test-role.yaml` in the repository grants
+`xray:GetTraceSegmentDestination` and `GetIndexingRules`, `logs:DescribeLogGroups`,
+`logs:DescribeLogStreams` on the endpoint's group, and `cloudwatch:ListDomains`. The role in `infra/agentcore-live-test-role.yaml` in the repository grants
 them, and grants the other live tests more, none of which the doctor calls; the template names and
 explains each of those grants. Among them are invoking one runtime endpoint and stopping its
 sessions, creating datasets, and editing, versioning and deleting
