@@ -687,19 +687,27 @@ def read_arms(
 def _no_trace(runtime: str, window: _Window, omni: bool, groups: tuple[str, ...]) -> str:
     """The refusal of an arms read that got no trace at all, naming where it read."""
     named = ", ".join(groups)
-    if omni:
-        read = "CloudWatch Omni read" + (
-            f", and its Logs Insights count of log group(s) {named}," if groups else ""
+    if omni and groups:
+        # Both read paths found none: Omni, and its count of the same window through Logs
+        # Insights. Reading again without --omni would only repeat the count.
+        read = f"CloudWatch Omni read, and its Logs Insights count of log group(s) {named},"
+        then = "or read another window; both read paths found none, so another path would not"
+    elif omni:
+        read = "CloudWatch Omni read"
+        then = (
+            "then read the window again without --omni, through Logs Insights, or read another "
+            "window"
         )
-        other = "without --omni, through Logs Insights"
     else:
         read = "Logs Insights read" + (f" of log group(s) {named}" if groups else "")
-        other = "with --omni, through CloudWatch Omni"
+        then = (
+            "then read the window again with --omni, through CloudWatch Omni, or read another "
+            "window"
+        )
     return (
         f"no trace of runtime {runtime!r} was read in window {window.start} to {window.end}: the "
         f"{read} returned none, so no arm could be read. Check that --runtime is the agent's "
-        "service.name (<agent>.<endpoint>) and that the agent ran in the window, then read the "
-        f"window again {other}, or read another window"
+        f"service.name (<agent>.<endpoint>) and that the agent ran in the window, {then}"
     )
 
 

@@ -115,7 +115,13 @@ def test_an_arms_read_that_delivered_no_trace_names_the_log_groups_read_and_sugg
     assert ("CloudWatch Omni read" if omni else "Logs Insights read") in message
     assert "aws/spans" in message
     assert CONTENT_GROUP in message
-    assert ("without --omni" if omni else "with --omni") in message
+    if omni:
+        # Omni and its Logs Insights count both found none, so reading without --omni would
+        # repeat the count: that is not suggested.
+        assert "both read paths found none" in message
+        assert "without --omni" not in message
+    else:
+        assert "with --omni" in message
     assert "another window" in message
     assert "BedrockAgentCoreApp" not in message
 

@@ -288,7 +288,8 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   reported as it is, with no global retry.
 - `calibrated-agent-evaluation audit arms` over a window whose read returned no trace at all says
   so, naming the runtime, the window, the read path and the log groups read, and suggests
-  `--omni` (or dropping it) or another window. It blamed the agent's build, saying only agents on
+  `--omni` or another window; after an `--omni` read, whose Logs Insights count found none too, it
+  says both read paths found none and suggests another window. It blamed the agent's build, saying only agents on
   `BedrockAgentCoreApp` carry the arm stamps, which it still says when traces came back unstamped.
 - `calibrated-agent-evaluation probe --executor agentcore`, and `--policy-cases` through it, stops
   each session only once the run's root span is in the log store: after the reply it reads the

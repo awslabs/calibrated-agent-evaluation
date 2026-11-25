@@ -239,7 +239,11 @@ def test_traces_delivered_but_none_stamped_keeps_the_bedrockagentcoreapp_line() 
 
 @pytest.mark.parametrize(
     ("omni", "path", "instead"),
-    [(False, "Logs Insights", "with --omni"), (True, "CloudWatch Omni", "without --omni")],
+    [
+        (False, "Logs Insights", "then read the window again with --omni"),
+        # The Omni read and its Logs Insights count both found none: no read path is left.
+        (True, "CloudWatch Omni", "both read paths found none"),
+    ],
 )
 def test_an_arms_read_that_delivered_no_trace_says_so_naming_where_it_read(
     omni: bool, path: str, instead: str
@@ -259,6 +263,15 @@ def test_an_arms_read_that_delivered_no_trace_says_so_naming_where_it_read(
     assert "another window" in message
     assert "BedrockAgentCoreApp" not in message
     assert ARM_ARN_ATTRIBUTE not in message
+    if omni:
+        assert "without --omni" not in message
+
+
+def test_an_omni_arms_read_with_no_count_read_still_suggests_logs_insights() -> None:
+    with pytest.raises(AgentCoreArmsMissing) as refused:
+        _read([], omni=True, groups_read=lambda: ())
+
+    assert "read the window again without --omni" in str(refused.value)
 
 
 def test_a_window_whose_traces_came_back_unread_names_them_instead_of_the_gateway() -> None:
