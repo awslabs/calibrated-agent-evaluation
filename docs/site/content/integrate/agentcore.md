@@ -815,7 +815,7 @@ call, and the ones `generate` shares read as in the table above.
 | `PolicyCaseError: the decisions named the tools ..., and none of them is a tool a case lists` | the case file names tools in another form than the Gateway, usually without the `<target>___` prefix | write each tool as the decisions name it |
 | `PolicyModeMixed: case '...' got decisions under both enforce and log_only gateway modes` | the gateway's mode changed during the run | run the case again with the gateway in one mode |
 | `PolicySpanMalformed: span ... holds a Policy decision, but ...` | a decision span could not be read whole, so it is refused rather than counted or dropped | report the span; it may be a new Gateway span format |
-| `AgentCoreSettlingLag: the spans of ... trial(s) were still arriving at the ...s bound` | the span index had not caught up with the log store within the bound the plan printed (300 s plus 10 s per trial) | run again, since the index's lag varies from run to run; the trials' run records are in the run manifest |
+| `AgentCoreSettlingLag: the spans of ... trial(s) were still arriving at the ...s bound` | the span index had not caught up with the log store within the wait the plan printed (about 300 s plus 10 s per trial, plus one confirming read) | run again, since the index's lag varies from run to run; the trials' run records are in the run manifest |
 
 Once the prompts have started, the first one that is refused or fails stops the probe with
 `RuntimeInvocationError: ...`, and none of the replies are stored, not even those of the prompts

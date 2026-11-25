@@ -307,10 +307,10 @@ class AgentCorePolicyDecisionSource:
     settled through the Logs Insights index and straight from the log store. A trial settles when
     the two hold the same spans on two reads in a row, and is not read again. A trial with no span
     in either may simply not have reached the store yet, so it settles only at the bound, and then
-    counts as a trial with no decision. The wait is bounded
-    by ``settle_deadline_seconds``, by default :func:`settle_deadline_for` the number of trials;
-    a trial whose last read before the bound matched still gets its confirming read. Every read is
-    read-only, and none is billed.
+    counts as a trial with no decision. The wait lasts about ``settle_deadline_seconds``, by
+    default :func:`settle_deadline_for` the number of trials, and can end past it: the bound is
+    checked after each whole poll, and a trial whose last read before the bound matched still gets
+    its confirming read. Every read is read-only, and none is billed.
     """
 
     def __init__(

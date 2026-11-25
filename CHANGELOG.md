@@ -78,6 +78,10 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   turns and the most simulated-user model calls) and runs only with `--yes`, as `dataset run` does
   for the same spend; a cassette replay needs neither. Before, it made live model calls with no
   plan and refused `--yes` as a flag of `--executor agentcore` only.
+- The plan of `probe --executor agentcore --policy-cases` says the Policy decision read lasts
+  "about N s (300 s plus 10 s per trial), plus one confirming read". It said "at most N s", but a
+  read under way at that point finishes and a trial whose last read matched is read once more, so
+  the read can end past it.
 - A judge built from an AgentCore evaluator whose rating scale is categorical or
   multi-dimensional, or from a derived evaluator whose base's scale is, is refused with
   `AgentCoreRatingScaleUnsupported` before any billed call, and `classify_evaluator` classes such

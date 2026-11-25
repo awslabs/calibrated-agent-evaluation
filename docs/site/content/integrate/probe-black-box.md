@@ -234,7 +234,9 @@ engine. Without `--yes`, the battery prints its plan and stops before any AWS re
 With `--yes`, each trial is one billed invocation, through the same SigV4 path as `--prompt`.
 After the last trial, the decisions are read from CloudWatch Logs `aws/spans` by each trial's
 trace ID, once the span index holds every span the log store has for that trial on two reads in a
-row. The plan prints the bound on that wait: 300 s plus 10 s per trial. The role needs
+row. The plan prints how long that wait lasts: about 300 s plus 10 s per trial, plus one
+confirming read, since a read under way at that point finishes and a trial whose last read matched
+is read once more. The role needs
 `logs:StartQuery`, `logs:GetQueryResults` and `logs:FilterLogEvents` on `aws/spans`. Each case
 then gets a line like:
 
