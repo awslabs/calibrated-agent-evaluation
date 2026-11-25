@@ -729,3 +729,34 @@ def test_an_omni_read_of_a_recreated_runtime_counts_every_group_of_its_name() ->
     assert reader.read_note is not None
     assert old in reader.read_note
     logs.assert_no_pending_responses()
+
+
+@pytest.mark.parametrize("denied", ["describe_log_groups", "start_query"])
+def test_an_omni_read_whose_role_cannot_run_the_count_says_it_is_the_cross_check(
+    denied: str,
+) -> None:
+    # A role granted Omni alone: the trace-count cross-check's Logs calls are denied.
+    since = datetime(2026, 10, 1, 0, 0, tzinfo=UTC)
+    config = AgentCoreSourceConfig(
+        runtime=_TIMED_RUNTIME,
+        window=TimeWindow(start=since.isoformat(), end=(since + timedelta(hours=1)).isoformat()),
+        omni=True,
+    )
+    clients = _clients()
+    omni = Stubber(clients.client("cloudwatchomni"))
+    _stub_query(omni, [])
+    _stub_query(omni, [])
+    logs = Stubber(clients.client("logs"))
+    if denied == "start_query":
+        logs.add_response("describe_log_groups", {"logGroups": [{"logGroupName": _TIMED_GROUP}]})
+    logs.add_client_error(denied, service_error_code="AccessDeniedException", http_status_code=400)
+
+    with omni, logs, pytest.raises(AgentCoreError) as refused:
+        list(OmniReader(clients, config).read_traces())
+
+    message = str(refused.value)
+    assert "trace-count cross-check" in message
+    assert "AccessDeniedException" in message
+    for permission in ("logs:DescribeLogGroups", "logs:StartQuery", "logs:GetQueryResults"):
+        assert permission in message
+    assert "without --omni" in message

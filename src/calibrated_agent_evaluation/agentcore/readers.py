@@ -358,15 +358,34 @@ class OmniReader:
         yield from traces
 
     def _refuse_a_shortfall(self, traces: list[RawTrace], padded: AgentCoreSourceConfig) -> None:
-        """Refuse a read missing a trace Logs Insights holds for the same runtime and window."""
+        """Refuse a read missing a trace Logs Insights holds for the same runtime and window.
+
+        Raises:
+            AgentCoreCountShortfall: Logs Insights holds a trace the Omni read did not return.
+            AgentCoreError: A Logs call of the count failed; the message says it is the --omni
+                read's trace-count cross-check and which permissions it needs.
+        """
         logs = self._clients.client(_LOGS_SERVICE)
-        read = read_span_groups(
-            logs,
-            self._groups.resolve(logs),
-            padded,
-            service_name=self._config.runtime,
-            named_content=False,
-        )
+        try:
+            read = read_span_groups(
+                logs,
+                self._groups.resolve(logs),
+                padded,
+                service_name=self._config.runtime,
+                named_content=False,
+            )
+        except AgentCoreError as exc:
+            # Only a failed call is the cross-check's to explain; a refused read stands.
+            if exc.__cause__ is None or isinstance(exc.__cause__, AgentCoreError):
+                raise
+            raise AgentCoreError(
+                "an --omni read checks the traces Omni returns against the ones Logs Insights "
+                "holds for the same window, and this trace-count cross-check could not read Logs "
+                f"Insights ({exc}). The cross-check needs logs:DescribeLogGroups (to find the "
+                "runtime's own log group), and logs:StartQuery and logs:GetQueryResults on "
+                "aws/spans and on that group, as well as the Omni permissions; grant them, or "
+                "read the window without --omni"
+            ) from exc
         self.groups_read = read.groups
         self.read_note = self._groups.note
         held = {raw.trace_id for raw in traces_in_window(group_spans(read.spans), self._config)}

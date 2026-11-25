@@ -117,7 +117,10 @@ no hyphen, so every group of that name and endpoint is one of its runtimes: the 
 all and names them on a `[read]` line. When it finds none, it reads `aws/spans` alone, which holds
 a split runtime's spans and no unified runtime's, and a `[read]` line says no group was found. A
 window that held no trace says so on a `[read]` line naming the groups it read. With `--omni`, the ingest also counts the window's traces through Logs
-Insights (one more scan, under the same Logs permissions) and stops, naming the missing traces,
+Insights (one more scan, which needs `logs:DescribeLogGroups`, and `logs:StartQuery` and
+`logs:GetQueryResults` on `aws/spans` and the runtime's group, beside the Omni permissions; a
+role without them is refused naming this cross-check and those permissions) and stops, naming the
+missing traces,
 when Omni returned fewer: Omni reads a copy of the account's telemetry, which has a gap where its
 integration did not exist yet. On a young window, one read again until it settles (below), a read
 short of that count is taken as not settled yet, since Omni's copy can trail the log groups; only a

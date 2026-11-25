@@ -123,7 +123,10 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   Omni's copy of the account's telemetry did not cover, `--omni` returned 13 of 18 traces with no
   warning. A young window, read again until it settles, takes a short read as not settled yet,
   since Omni's copy can trail the log groups: only a final read is refused, and a trace still
-  missing when the re-reads stop is named as not stored.
+  missing when the re-reads stop is named as not stored. When the count's Logs calls fail, as for
+  a role granted Omni alone, the refusal says it is `--omni`'s trace-count cross-check and names
+  the permissions it needs (`logs:DescribeLogGroups`, `logs:StartQuery`, `logs:GetQueryResults`);
+  it passed on the raw "could not start a Logs Insights query" error.
 - `--rekey-sessions` (on `ingest --source agentcore` and `audit arms`) keys a mixed-session trace
   to the runtime session its `/invocations` server span names, on both readers. The Omni reader
   took the session id that sorted first and the Logs Insights reader the first it saw, so a trace
