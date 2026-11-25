@@ -18,7 +18,7 @@ import boto3
 from botocore.exceptions import EndpointConnectionError, ReadTimeoutError, UnknownEndpointError
 from botocore.stub import Stubber
 
-from calibrated_agent_evaluation.agentcore import AwsClients
+from calibrated_agent_evaluation.agentcore import AgentCoreError, AwsClients
 from calibrated_agent_evaluation.agentcore.doctor import (
     DEFAULT_CHECKS,
     CheckResult,
@@ -140,8 +140,10 @@ class Account:
         domain_pages: int = 1,
         span_pages: int = 1,
         layout: str = "split",
+        region_call: bool = True,
     ) -> Account:
-        self.respond("bedrock-agentcore-control", "list_evaluators", {"evaluators": []})
+        if region_call:
+            self.respond("bedrock-agentcore-control", "list_evaluators", {"evaluators": []})
         self.respond(
             "xray",
             "get_trace_segment_destination",
@@ -521,10 +523,48 @@ def test_a_disabled_opt_in_region_fails_the_region_check_not_the_credentials() -
 def test_credentials_both_sts_endpoints_refuse_are_reported_as_the_credentials() -> None:
     from calibrated_agent_evaluation.agentcore.errors import AwsCredentialsMissing
 
-    account = _sts_refuses_in_the_region(Account(), "ExpiredToken", globally=True)
+    account = _sts_refuses_in_the_region(Account(), "InvalidClientTokenId", globally=True)
 
     with pytest.raises(AwsCredentialsMissing, match="expired or invalid"):
         account.run(_target())
+
+
+@pytest.mark.parametrize(
+    ("code", "error"),
+    [("ExpiredToken", "expired or invalid"), ("Throttling", "could not confirm the AWS identity")],
+)
+def test_a_regional_sts_failure_that_is_not_a_disabled_region_is_not_retried_globally(
+    code: str, error: str
+) -> None:
+    # An expired token, or STS throttling in the region, says nothing about the region being
+    # enabled: the global endpoint is not asked, and the regional failure is the one reported.
+    account = _sts_refuses_in_the_region(Account(), code, globally=False)
+
+    with pytest.raises(AgentCoreError, match=error):
+        account.run(_target())
+
+    with pytest.raises(AssertionError):  # the global answer queued was never asked for
+        account.stubs["sts-global"].assert_no_pending_responses()
+
+
+def test_sts_deactivated_in_the_region_gets_its_own_message_and_the_other_checks_run() -> None:
+    account = _sts_refuses_in_the_region(Account(), "RegionDisabledException", globally=False)
+    account.healthy(region_call=False)
+
+    report = account.run(_target())
+
+    results = _by_name(report)
+    assert report.identity == _GLOBAL_ARN
+    assert results["region"].status == "fail"
+    assert results["region"].next_step is not None
+    assert f"STS is deactivated for {_REGION} in this account's settings" in (
+        results["region"].next_step
+    )
+    assert "isn't enabled" not in results["region"].next_step
+    # Only STS is off in the region, so the rest are checked as ever.
+    assert all(r.status == "pass" for name, r in results.items() if name != "region"), results
+    for stub in account.stubs.values():
+        stub.assert_no_pending_responses()
 
 
 def test_a_disabled_region_is_named_in_the_plain_output_not_missing_credentials(

@@ -270,8 +270,11 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   reads name no domain and worked in an account that listed none.
 - `calibrated-agent-evaluation doctor --agentcore --region` with a region the account has not
   enabled, such as an opt-in one, fails the region check saying the region isn't enabled: when STS
-  there refuses the credentials, the doctor asks the global STS endpoint, and only credentials both
-  refuse are reported as the credentials' fault. It said no AWS credentials were found.
+  there refuses the credentials as an invalid token, the doctor asks the global STS endpoint, and
+  only credentials both refuse are reported as the credentials' fault. It said no AWS credentials
+  were found. STS deactivated in the region (`RegionDisabledException`) fails the region check
+  saying so, and the other checks still run; any other STS failure, such as throttling, is
+  reported as it is, with no global retry.
 - `calibrated-agent-evaluation audit arms` over a window whose read returned no trace at all says
   so, naming the runtime, the window, the read path and the log groups read, and suggests
   `--omni` (or dropping it) or another window. It blamed the agent's build, saying only agents on

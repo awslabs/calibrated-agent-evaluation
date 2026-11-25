@@ -14,6 +14,7 @@ from __future__ import annotations
 import re
 import socket
 from collections.abc import Callable, Iterator, Sequence
+from dataclasses import dataclass
 from typing import Any, ClassVar, Literal, Protocol
 from urllib.parse import urlparse
 
@@ -592,23 +593,30 @@ _AGENTCORE_SERVICES = frozenset(
 def run_checks(checks: Sequence[Check], clients: AwsClients, target: DoctorTarget) -> DoctorReport:
     """Confirm the identity, then run every check, isolating each one's AWS failures.
 
-    When STS in the target region refuses the credentials and the global STS endpoint accepts
-    them, the region is one the account has not enabled: the region check fails saying so, and no
-    other check runs, since every regional call would be refused the same way. Once the region
-    check finds AgentCore isn't offered in the region, the checks that call an AgentCore service
-    are not run: each is unknown, saying AgentCore isn't offered there.
+    When STS in the target region refuses the credentials as an invalid token, as it does in an
+    opt-in region the account has not enabled, and the global STS endpoint accepts them, the
+    region is what is wrong: the region check fails saying so, and no other check runs, since
+    every regional call would be refused the same way. When STS answers that it is deactivated in
+    the region (``RegionDisabledException``), the identity is confirmed through the global
+    endpoint, the region check fails saying STS is turned off there in the account's settings,
+    and the other checks run, since only STS is off. Once the region check finds AgentCore isn't
+    offered in the region, the checks that call an AgentCore service are not run: each is
+    unknown, saying AgentCore isn't offered there.
 
     Raises:
         AwsCredentialsMissing: No credentials were found, or both STS endpoints refused them.
-        AgentCoreError: The identity could not be confirmed for another reason.
+        AgentCoreError: The identity could not be confirmed for another reason, a throttled
+            call included.
     """
-    identity, not_enabled = _identity(clients, target)
-    if not_enabled is not None:
+    identity, region_failure = _identity(clients, target)
+    if region_failure is not None and not region_failure.others_run:
         return DoctorReport(
             target=target,
             identity=identity,
             results=tuple(
-                not_enabled if isinstance(c, RegionCheck) else _region_not_enabled(c, target)
+                region_failure.result
+                if isinstance(c, RegionCheck)
+                else _region_not_enabled(c, target)
                 for c in checks
             ),
         )
@@ -618,6 +626,9 @@ def run_checks(checks: Sequence[Check], clients: AwsClients, target: DoctorTarge
         if not offered and any(service in _AGENTCORE_SERVICES for service, _ in check.operations):
             results.append(_not_offered(check, target))
             continue
+        if isinstance(check, RegionCheck) and region_failure is not None:
+            results.append(region_failure.result)
+            continue
         result = _run_one(check, clients, target)
         if isinstance(check, RegionCheck) and result.status == "fail":
             offered = False
@@ -625,13 +636,28 @@ def run_checks(checks: Sequence[Check], clients: AwsClients, target: DoctorTarge
     return DoctorReport(target=target, identity=identity, results=tuple(results))
 
 
-def _identity(clients: AwsClients, target: DoctorTarget) -> tuple[str, CheckResult | None]:
-    """The caller's ARN, and the region check's failure when the region is not enabled.
+@dataclass(frozen=True)
+class _RegionFailure:
+    """The region check's failure found while confirming the identity, and whether to go on."""
 
-    STS in a region the account has not enabled refuses credentials that work everywhere else,
-    which reads as no credentials at all. So a refusal from STS there (an answer, not a missing
-    credential or a dead network) is asked again of the global endpoint; when that one accepts
-    the credentials, the region is what is wrong, and the global identity is the caller's.
+    result: CheckResult
+    others_run: bool
+
+
+# What STS in an opt-in region the account has not enabled answers credentials valid elsewhere.
+_INVALID_TOKEN = frozenset({"InvalidClientTokenId", "UnrecognizedClientException"})
+# What STS answers in a region where the account has turned its regional endpoint off.
+_STS_DEACTIVATED = "RegionDisabledException"
+
+
+def _identity(clients: AwsClients, target: DoctorTarget) -> tuple[str, _RegionFailure | None]:
+    """The caller's ARN, and the region check's failure when STS in the region is the fault.
+
+    STS in a region the account has not enabled refuses credentials that work everywhere else as
+    an invalid token, which reads as no credentials at all. So that answer, and STS's answer that
+    it is deactivated in the region, are asked again of the global endpoint; when it accepts the
+    credentials, the region is what is wrong, and the global identity is the caller's. Any other
+    answer, a throttled call included, is the regional call's own failure and is raised.
     """
     from calibrated_agent_evaluation.agentcore.session import GLOBAL_STS_REGION
 
@@ -639,7 +665,12 @@ def _identity(clients: AwsClients, target: DoctorTarget) -> tuple[str, CheckResu
         return clients.caller_identity(), None
     except AgentCoreError as exc:
         refusal = exc.__cause__
-        if not isinstance(refusal, ClientError):
+        code = (
+            refusal.response.get("Error", {}).get("Code")
+            if isinstance(refusal, ClientError)
+            else None
+        )
+        if code not in _INVALID_TOKEN and code != _STS_DEACTIVATED:
             raise
         regional = exc
     try:
@@ -647,19 +678,41 @@ def _identity(clients: AwsClients, target: DoctorTarget) -> tuple[str, CheckResu
     except AgentCoreError:
         # Refused everywhere: the credentials are what is wrong, as the regional answer said.
         raise regional from refusal
-    code = refusal.response.get("Error", {}).get("Code") or "an error"
     region = target.region
-    return identity, CheckResult(
-        name=RegionCheck.name,
-        status="fail",
-        observed=(
-            f"STS in {region} refused the credentials ({code}), and the global STS endpoint "
-            f"accepted them as {identity}: {region} is not enabled for this account"
+    if code == _STS_DEACTIVATED:
+        return identity, _RegionFailure(
+            CheckResult(
+                name=RegionCheck.name,
+                status="fail",
+                observed=(
+                    f"STS answered {code} in {region}, and the global STS endpoint confirmed the "
+                    f"caller as {identity}: STS is deactivated for {region} in this account's "
+                    "settings"
+                ),
+                next_step=(
+                    f"STS is deactivated for {region} in this account's settings, so commands "
+                    "that confirm the identity there fail: activate the region's STS endpoint "
+                    "(IAM account settings, Security Token Service), or pass --region another "
+                    "region"
+                ),
+            ),
+            others_run=True,
+        )
+    return identity, _RegionFailure(
+        CheckResult(
+            name=RegionCheck.name,
+            status="fail",
+            observed=(
+                f"STS in {region} refused the credentials ({code}), and the global STS endpoint "
+                f"accepted them as {identity}: {region} is not enabled for this account"
+            ),
+            next_step=(
+                f"{region} isn't enabled for this account: enable it (an opt-in region, in the "
+                "account's AWS Regions settings), or pass --region a region the account has "
+                "enabled"
+            ),
         ),
-        next_step=(
-            f"{region} isn't enabled for this account: enable it (an opt-in region, in the "
-            "account's AWS Regions settings), or pass --region a region the account has enabled"
-        ),
+        others_run=False,
     )
 
 
