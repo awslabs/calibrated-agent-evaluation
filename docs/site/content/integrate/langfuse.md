@@ -46,7 +46,11 @@ refused, and a trace that cannot be read at all is reported
 as skipped while the rest of the project still comes in. The command exits 1 if anything was
 refused or skipped.
 
-Traces the library itself stored in Langfuse come back exactly as they were written.
+Traces the library itself stored in Langfuse come back exactly as they were written, and so do
+their labels: the human, judge and scorer verdicts on each ingested trace are copied into the store
+beside it. A label the store already holds is not written again, so ingesting the project twice
+adds nothing, and the summary line counts the labels copied. A dry run copies none, and a refused
+trace's labels stay in Langfuse with it.
 
 ## Use Langfuse as the store
 

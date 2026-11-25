@@ -300,6 +300,74 @@ def test_audit_retest_reaches_the_same_verdict_as_improve_evaluate(
     assert via_audit.schema_version == via_improve.schema_version == IMPROVE_SCHEMA_VERSION
 
 
+def _through_langfuse(replay: Path, dest: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    """``replay``'s traces and labels written to a Langfuse project, then ingested into ``dest``.
+
+    The project is the real Langfuse backend over the stub client, which hands metadata back the
+    way the server does. The run provenance is a record of the local root, not a Langfuse object,
+    so it is carried across as a record.
+    """
+    from types import SimpleNamespace
+    from typing import cast
+
+    import calibrated_agent_evaluation.cli.backends as cli_backends
+    from calibrated_agent_evaluation.backends.langfuse import LangfuseBackend, LangfuseLike
+    from calibrated_agent_evaluation.backends.local import LocalBackend
+    from test_backends_langfuse import StubLangfuseClient
+
+    client = StubLangfuseClient()
+    client.api.projects = SimpleNamespace(  # type: ignore[attr-defined]
+        get=lambda: SimpleNamespace(data=[SimpleNamespace(id="proj", name="replay")])
+    )
+    project = LangfuseBackend(cast("LangfuseLike", client))
+    with LocalBackend(root=replay) as local:
+        for trace in local.query():
+            project.put_trace(trace)
+            for label in local.get_scores(trace.trace_id):
+                project.put_score(label)
+    real = cli_backends.backend_from_flag
+    monkeypatch.setattr(
+        cli_backends,
+        "backend_from_flag",
+        lambda flag, **kw: project if flag == "langfuse" else real(flag, **kw),
+    )
+    monkeypatch.setenv("LANGFUSE_PUBLIC_KEY", "pk-test")
+    assert main(["--root", str(dest), "ingest", "--from-langfuse", "replay"]) == EXIT_OK
+    kind = "agentcore-run-provenance"
+    append_records(dest, kind, load_records_of(replay, kind))
+    return dest
+
+
+def test_retest_over_roots_ingested_from_langfuse_reaches_the_local_decision(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from _helpers import parity_sha256
+
+    h1 = _H1(tmp_path)
+    local_root = _ab_root(tmp_path, monkeypatch, "local-records")
+    assert _retest(local_root, h1.args(), "--verdicts", "human") == EXIT_OK
+
+    before = _through_langfuse(h1.before, tmp_path / "lf-before", monkeypatch)
+    after = _through_langfuse(h1.after, tmp_path / "lf-after", monkeypatch)
+    lf_root = _ab_root(tmp_path, monkeypatch, "langfuse-records")
+    assert _retest(lf_root, _args(before, after, h1), "--verdicts", "human") == EXIT_OK
+
+    def decision(root: Path) -> dict[str, Any]:
+        [improve] = _improves(root)
+        [audit] = _audits(root)
+        return {
+            "verdict": improve.verdict,
+            "paired": improve.paired,
+            "panel": improve.panel,
+            "slice": improve.confirmation_slice_id,
+            "provenance": (audit.before_provenance_sha256, audit.after_provenance_sha256),
+            "digests": audit.confirmation_prompt_digests,
+            "raters": (audit.target_rater, audit.guard_modes, audit.unguarded_modes),
+        }
+
+    assert parity_sha256(decision(lf_root)) == parity_sha256(decision(local_root))
+
+
 def test_an_improve_refusal_leaves_no_audit_record(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:

@@ -17,7 +17,7 @@ import tempfile
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Literal, NoReturn
+from typing import Any, Literal, NoReturn, cast
 
 from calibrated_agent_evaluation._install import install_hint
 from calibrated_agent_evaluation._model import replace
@@ -58,7 +58,8 @@ from calibrated_agent_evaluation.normalize.sources import (
     ParquetDataset,
 )
 from calibrated_agent_evaluation.schema.errors import BackendError, TraceNotFoundError
-from calibrated_agent_evaluation.schema.types import Frame, Ownership, Trace
+from calibrated_agent_evaluation.schema.serde import label_identity
+from calibrated_agent_evaluation.schema.types import Frame, Label, Ownership, Trace
 
 # ingested (persisted a faithful Trace. skipped) unparseable / no adapter.
 # refused; the no-silent-loss gate fired. Only "ingested" is a clean pass.
@@ -87,6 +88,10 @@ class IngestResult:
     # since a trace missing one of its calls is not a record of what the agent did; with
     # `allow_partial_tools` the trace ingests and this count is how the loss stays visible.
     unrecovered_tool_spans: int = 0
+    # Set by an ingest that copies each trace's labels from its source (`ingest_langfuse` with
+    # `copy_labels`): the labels it wrote for this trace, and those the destination already held.
+    labels_copied: int = 0
+    labels_held: int = 0
 
 
 @dataclass(frozen=True)
@@ -97,6 +102,9 @@ class IngestReport:
     dry_run: bool = False
     # Set only by a sampled ingest (`--sample`); the reproducible evidence for the draw.
     sample: SampleRecord | None = None
+    # Whether the ingest copies each ingested trace's labels from its source (a dry run of one
+    # reads and writes none).
+    copy_labels: bool = False
 
     @property
     def exit_code(self) -> int:
@@ -134,6 +142,16 @@ class IngestReport:
         on the per-source lines and in a ``logger.warning`` nobody reading the report sees.
         """
         return sum(1 for r in self.results if r.status == "ingested" and r.ownership == "probed")
+
+    @property
+    def labels_copied(self) -> int:
+        """How many labels the ingest copied from its source beside the traces."""
+        return sum(r.labels_copied for r in self.results)
+
+    @property
+    def labels_held(self) -> int:
+        """How many of the source's labels the destination already held, so were not written."""
+        return sum(r.labels_held for r in self.results)
 
 
 def source_signals(otlp: dict[str, Any]) -> tuple[int, list[str]]:
@@ -1272,6 +1290,7 @@ def ingest_langfuse(
     source_label: str = "langfuse",
     source_kind: str = "langfuse",
     frame: Frame | None = None,
+    copy_labels: bool = False,
 ) -> IngestReport:
     """Pull every trace from a Langfuse source into the destination backend.
 
@@ -1301,6 +1320,12 @@ def ingest_langfuse(
     sample of the agent's traffic); a sample is always ``production-representative``, so ``frame``
     is refused together with ``sample_size``.
 
+    ``copy_labels`` copies each ingested trace's labels too: the source's ``get_scores`` for the
+    trace, every one read before anything is written, then written beside the trace unless the
+    destination already holds a label of the same identity
+    (:func:`~calibrated_agent_evaluation.schema.serde.label_identity`), so a re-run adds none
+    twice. A refused or skipped trace's labels are not copied, and a dry run reads none.
+
     The source's listing raises ``BackendError`` before any trace is yielded when it is
     unreachable, so nothing is reported ingested. Vendor-free here: this speaks the
     backend protocols and plain OTLP-JSON dicts, never a Langfuse type.
@@ -1309,6 +1334,11 @@ def ingest_langfuse(
         raise IngestError(
             "a sampled ingest is always production-representative, so it takes no frame; pass "
             "either the sample size or the frame"
+        )
+    if copy_labels and not isinstance(source, TraceStoreBackend):
+        raise IngestError(
+            f"the {source_kind} source can't read labels, so they can't be copied; ingest "
+            "without copying labels"
         )
     pulled: Iterable[SourceTrace]
     if isinstance(source, TraceSource):
@@ -1341,32 +1371,43 @@ def ingest_langfuse(
         drawn = draw_sample(list(keyed), size=sample_size, seed=sample_seed)
         items = [keyed[key] for key in drawn]
         stamp_frame = "production-representative"
+    labels_of = (
+        _source_labels(cast("TraceStoreBackend", source), items, source_kind)
+        if copy_labels and not dry_run
+        else None
+    )
     claimed: dict[str, str] = {}
     results: list[IngestResult] = []
     with tempfile.TemporaryDirectory(prefix="calibrated-agent-evaluation-langfuse-") as tmp:
         for index, item in enumerate(items):
             label = f"{source_kind}:{item.source_id}"
             try:
-                results.extend(
-                    _ingest_pulled(
-                        item,
-                        label,
-                        Path(tmp) / f"{index}.otlp.json",
-                        backend=backend,
-                        dry_run=dry_run,
-                        require_owned=require_owned,
-                        claimed=claimed,
-                        overwrite=overwrite,
-                        allow_partial_tools=allow_partial_tools,
-                        stamp_frame=stamp_frame,
-                        source_kind=source_kind,
-                    )
+                written = _ingest_pulled(
+                    item,
+                    label,
+                    Path(tmp) / f"{index}.otlp.json",
+                    backend=backend,
+                    dry_run=dry_run,
+                    require_owned=require_owned,
+                    claimed=claimed,
+                    overwrite=overwrite,
+                    allow_partial_tools=allow_partial_tools,
+                    stamp_frame=stamp_frame,
+                    source_kind=source_kind,
                 )
+                # In the results before its labels are written, so a store that fails on a label
+                # is reported with this trace among the ones it already holds.
+                results.extend(written)
+                if labels_of is not None:
+                    labels = labels_of.get(_item_key(item), [])
+                    for at in range(len(results) - len(written), len(results)):
+                        results[at] = _copy_labels(results[at], labels, backend)
             except BackendError as exc:
                 _raise_aborted(label, results, exc)
     return IngestReport(
         results=results,
         dry_run=dry_run,
+        copy_labels=copy_labels,
         sample=_sample_record(
             sample_id,
             source=source_label,
@@ -1390,6 +1431,52 @@ def _item_in_cell(item: SourceTrace, cell: dict[str, str]) -> bool:
     if item.trace is None:
         return False
     return all(item.trace.taxonomy_cell.get(key) == value for key, value in cell.items())
+
+
+def _source_labels(
+    source: TraceStoreBackend, items: list[SourceTrace], source_kind: str
+) -> dict[str, list[Label]]:
+    """Every pulled trace's labels in the source, read before anything is written.
+
+    Raises:
+        BackendError: A trace's labels can't be read; nothing has been written.
+    """
+    labels: dict[str, list[Label]] = {}
+    for item in items:
+        if item.trace is None and item.otlp is None:
+            continue  # skipped: there is no trace to copy labels beside
+        key = _item_key(item)
+        try:
+            labels[key] = source.get_scores(key)
+        except BackendError as exc:
+            raise BackendError(
+                f"reading the labels of {source_kind} trace {key!r} failed, so nothing was "
+                f"ingested: {exc}. Check that the source is reachable and run the ingest again"
+            ) from exc
+    return labels
+
+
+def _copy_labels(
+    result: IngestResult, labels: list[Label], backend: TraceStoreBackend
+) -> IngestResult:
+    """Write an ingested trace's source labels the destination does not already hold."""
+    if result.status != "ingested" or not labels:
+        return result
+    held: dict[str, set[str]] = {}
+    copied = already = 0
+    for label in labels:
+        known = held.get(label.trace_id)
+        if known is None:
+            known = {label_identity(stored) for stored in backend.get_scores(label.trace_id)}
+            held[label.trace_id] = known
+        identity = label_identity(label)
+        if identity in known:
+            already += 1
+            continue
+        backend.put_score(label)
+        known.add(identity)
+        copied += 1
+    return replace(result, labels_copied=copied, labels_held=already)
 
 
 def _ingest_pulled(

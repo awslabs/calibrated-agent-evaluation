@@ -179,6 +179,7 @@ def _ingest_into(
             sample_id=_sample_id(),
             cell=cell,
             source_label=f"langfuse:{project}",
+            copy_labels=True,
         )
     else:
         if cell:
@@ -424,7 +425,7 @@ def report_outcome(
     probed = f" ({report.probed} probed)" if report.probed else ""
     header = (
         f"calibrated-agent-evaluation {stage}: {report.ingested} {verb}{probed}, "
-        f"{report.refused} refused, {report.skipped} skipped"
+        f"{report.refused} refused, {report.skipped} skipped{_labels_note(report)}"
         f"{_sample_note(report)}"
     )
     lines = [_render(result) for result in report.results]
@@ -437,6 +438,16 @@ def report_outcome(
     return StageOutcome(
         stage=stage, exit_code=report.exit_code, summary=f"{header}\n{body}" if body else header
     )
+
+
+def _labels_note(report: IngestReport) -> str:
+    """How many of the ingested traces' labels came with them, for an ingest that copies them."""
+    if not report.copy_labels:
+        return ""
+    if report.dry_run:
+        return "; labels are copied on a real run, not on a dry run"
+    held = f" ({report.labels_held} already in the store)" if report.labels_held else ""
+    return f"; {report.labels_copied} label(s) copied{held}"
 
 
 def _render(r: IngestResult) -> str:

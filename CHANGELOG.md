@@ -115,6 +115,10 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   with `CassetteError` before the call when any cassette stamps it. Before, the value was recorded
   as its text, which for an object holds a memory address, so the recording never replayed in
   another process.
+- `calibrated-agent-evaluation ingest --from-langfuse` copies each ingested trace's labels into the
+  store beside it, skipping any label the store already holds, and its summary counts them. It
+  brought the traces only, so `audit retest` and `improve --evaluate` on roots filled from Langfuse
+  refused for want of verdicts that were in Langfuse. A dry run copies no label.
 
 ## [0.1.0] - 2026-11-24
 
