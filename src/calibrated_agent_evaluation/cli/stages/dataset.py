@@ -257,8 +257,15 @@ def _publish(args: argparse.Namespace) -> StageOutcome:
     ) as clients:
         plan = agentcore.plan_publish(clients, slice_, name)
         recorded = slice_.published
+        found = plan.existing_version
         if plan.creates_dataset:
             what = f"creates a new dataset {name!r}"
+        elif found is not None:
+            what = (
+                f"records version {found.version} of dataset {name!r} ({plan.existing_id}) in the "
+                "slice file: that version already holds this slice's examples, so nothing is "
+                "written to AgentCore"
+            )
         elif plan.refills_draft and recorded is not None:
             what = (
                 f"refills the draft of dataset {name!r} ({plan.existing_id}), which no longer "
@@ -303,9 +310,16 @@ def _publish(args: argparse.Namespace) -> StageOutcome:
             f"({published.dataset_arn}), but could not record it in {slice_path}: {exc}; pull "
             f"that version to recover the slice file"
         ) from exc
+    done = (
+        f"Version {published.version} of dataset {published.dataset_name} "
+        f"({published.dataset_id}) in {published.region} already held {slice_path}'s examples, "
+        "so no new version was created."
+        if found is not None
+        else f"Published {slice_path} as version {published.version} of dataset "
+        f"{published.dataset_name} ({published.dataset_id}) in {published.region}."
+    )
     summary = [
-        f"Published {slice_path} as version {published.version} of dataset "
-        f"{published.dataset_name} ({published.dataset_id}) in {published.region}.",
+        done,
         f"The slice file now records {published.dataset_arn} version {published.version}.",
         "Next: run AgentCore's dataset evaluations on this version, or pull it back with "
         f"`calibrated-agent-evaluation dataset pull --dataset-id {published.dataset_id} --version "

@@ -9,9 +9,10 @@ sent. Dataset writes return before they finish (the dataset goes ``CREATING``/``
 nothing is reported as published until a bounded ``GetDataset`` poll sees ``ACTIVE`` after the last
 write and the draft matches the new version. Republishing replaces the draft wholesale and then
 versions it; published versions are never touched. A slice unchanged since its version, over a
-draft that no longer matches that version, refills the draft and creates no version. Reads use
-``ListDatasetExamples`` (not the presigned download URL), so they stay on the guarded client and
-need no HTTP library.
+draft that no longer matches that version, refills the draft and creates no version. A slice
+that records no version of the same-name dataset, whose newest version holds its examples, records
+that version and writes nothing. Reads use ``ListDatasetExamples`` (not the presigned download
+URL), so they stay on the guarded client and need no HTTP library.
 
 A slice whose examples encode to more than AgentCore's 5 MB inline limit is refused before any
 call. Every write keeps the SDK's retries, so a throttled or unavailable call is sent again; each
@@ -23,6 +24,7 @@ from __future__ import annotations
 import json
 import time
 import uuid
+from collections import Counter
 from collections.abc import Callable, Iterator, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
@@ -130,6 +132,9 @@ class DatasetPlan:
     still matches that version, so the publish writes nothing. ``refills_draft`` means the slice
     is unchanged since its version but the draft no longer matches it (a publish that stopped part
     way can leave it so), so the publish replaces the draft with the slice and creates no version.
+    ``existing_version`` is the dataset's newest version when the slice records no version of the
+    dataset but that version already holds the slice's examples (a publish stopped after AgentCore
+    created the version leaves it so): the publish records it and writes nothing to AgentCore.
     """
 
     name: str
@@ -142,6 +147,7 @@ class DatasetPlan:
     existing_id: str | None
     unchanged: bool
     refills_draft: bool
+    existing_version: PublishedVersion | None
 
     @property
     def creates_dataset(self) -> bool:
@@ -165,6 +171,7 @@ def plan_publish(clients: AwsClients, slice_: DatasetSlice, name: str) -> Datase
     control = clients.client(_SERVICE)
     existing = _find_dataset(control, name)
     existing_id: str | None = None
+    existing_version: PublishedVersion | None = None
     unchanged = refills_draft = False
     if existing is not None:
         existing_id = str(existing["datasetId"])
@@ -180,18 +187,21 @@ def plan_publish(clients: AwsClients, slice_: DatasetSlice, name: str) -> Datase
             if VERSION_PATTERN.fullmatch(str(v.get("datasetVersion", "")))
         }
         pointer = slice_.published
-        # A dataset with no version yet is what a first publish that stopped part way leaves
-        # behind; publishing again picks it up instead of refusing the name.
-        if versions and (pointer is None or pointer.dataset_id != existing_id):
-            raise DatasetNameConflict(
-                f"a dataset named {name!r} already exists ({existing_id}, "
-                f"{existing.get('schemaType')}) and this slice was not published to it; choose "
-                "another --name, or pull that dataset to start from it"
-            )
         # No version number is planned: AgentCore numbers the version when it creates it, and
-        # skips the number of a deleted one, which no read lists. A slice whose recorded version
-        # was deleted is published as a new version.
-        if pointer is not None and pointer.content_digest == digest and pointer.version in versions:
+        # skips the number of a deleted one, which no read lists.
+        if versions and (pointer is None or pointer.dataset_id != existing_id):
+            # A dataset with no version yet is what a first publish that stopped part way leaves
+            # behind; publishing again picks it up instead of refusing the name. One whose newest
+            # version holds the slice is what a publish stopped before the slice file recorded
+            # the version leaves; publishing again records that version.
+            existing_version = _newest_holding(control, existing, versions, slice_, region, digest)
+            if existing_version is None:
+                raise DatasetNameConflict(_conflict(name, existing, versions, pointer))
+        elif (
+            pointer is not None and pointer.content_digest == digest and pointer.version in versions
+        ):
+            # Here the pointer names this dataset. A slice whose recorded version was deleted is
+            # published as a new version.
             unchanged = _draft_matches(existing, versions, pointer.version)
             refills_draft = not unchanged
     return DatasetPlan(
@@ -209,6 +219,79 @@ def plan_publish(clients: AwsClients, slice_: DatasetSlice, name: str) -> Datase
         existing_id=existing_id,
         unchanged=unchanged,
         refills_draft=refills_draft,
+        existing_version=existing_version,
+    )
+
+
+def _newest_holding(
+    control: Any,
+    summary: dict[str, Any],
+    versions: dict[str, dict[str, Any]],
+    slice_: DatasetSlice,
+    region: str,
+    digest: str,
+) -> PublishedVersion | None:
+    """The dataset's newest version when it holds the slice's examples in any order, else ``None``.
+
+    The listed example count is checked first, so a version of another size costs no read. The
+    examples are compared as the codec reads and writes them, so the order AgentCore lists them in
+    and the ids it gives them don't count.
+    """
+    newest = max(versions, key=int)
+    if versions[newest].get("exampleCount") not in (None, len(slice_.scenarios)):
+        return None
+    dataset_id = str(summary["datasetId"])
+    documents = [
+        doc
+        for page in _pages(
+            control,
+            "list_dataset_examples",
+            datasetId=dataset_id,
+            datasetVersion=newest,
+            PaginationConfig={"PageSize": MAX_EXAMPLES_PER_REQUEST},
+        )
+        for doc in page.get("examples", [])
+    ]
+    schema = schema_for_form(slice_.form)
+    try:
+        held = Counter(_canonical(encode_example(decode_example(d, schema))) for d in documents)
+    except DatasetDecodeError:
+        # An example the codec can't read is none of this slice's, which the codec wrote.
+        return None
+    if held != Counter(_canonical(encode_example(s)) for s in slice_.scenarios):
+        return None
+    return PublishedVersion(
+        dataset_arn=str(summary["datasetArn"]),
+        dataset_id=dataset_id,
+        dataset_name=str(summary["datasetName"]),
+        version=newest,
+        region=region,
+        content_digest=digest,
+        published_at=_version_time(versions[newest].get("createdAt")),
+    )
+
+
+def _canonical(example: dict[str, Any]) -> str:
+    return json.dumps(example, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+
+
+def _conflict(
+    name: str,
+    summary: dict[str, Any],
+    versions: dict[str, dict[str, Any]],
+    pointer: PublishedVersion | None,
+) -> str:
+    """The refusal of a name whose dataset's newest version holds other examples than the slice."""
+    records = (
+        "records no version"
+        if pointer is None
+        else f"records version {pointer.version} of {pointer.dataset_name} ({pointer.dataset_id})"
+    )
+    return (
+        f"a dataset named {name!r} already exists ({summary['datasetId']}, "
+        f"{summary.get('schemaType')}), and its newest version {max(versions, key=int)} holds "
+        f"other examples than this slice, which {records}; choose another --name, or pull that "
+        "dataset to start from it"
     )
 
 
@@ -242,6 +325,9 @@ def publish(
     """Create or version the dataset the plan names and return where the slice now lives."""
     if plan.unchanged and slice_.published is not None:
         return slice_.published
+    if plan.existing_version is not None:
+        # The newest version already holds the slice; the caller records it.
+        return plan.existing_version
     source = _inline_source(slice_)
     examples = source["inlineExamples"]["examples"]
     control = clients.client(_SERVICE)

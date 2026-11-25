@@ -432,6 +432,11 @@ Publishing an unchanged slice creates no version. While the dataset's draft stil
 slice's version, it writes nothing. When the draft no longer matches (a publish that stopped part
 way can empty it), the plan says so, and `--yes` refills the draft from the slice.
 
+A publish stopped after AgentCore created the version, before the slice file recorded it, is
+finished by publishing again. When the slice records no version of the dataset its `--name` names,
+`publish` reads that dataset's newest version, and if it holds the slice's examples in any order,
+`--yes` records that version in the slice file and writes nothing to AgentCore.
+
 `calibrated-agent-evaluation dataset pull --dataset-id ID --version N --out FILE` reads a published
 version back into a slice file. It refuses the editable draft, a version that does not exist, a
 schema other than `AGENTCORE_EVALUATION_PREDEFINED_V1` and `AGENTCORE_EVALUATION_SIMULATED_V1`, and
@@ -616,7 +621,7 @@ The messages below are specific to AgentCore. The rest are on
 | `left out ... their raters disagree` or `recorded different expected outputs` | two raters' newest labels on a trace conflict | adjudicate the trace, then build again |
 | `gives different expected tool orders for failure modes that share a trace` | a trace has two failure modes whose answer-key entries name different tool orders | set that trace's `expected_trajectory` under `by_trace` |
 | `Dataset name ... is not allowed` | AgentCore names allow 1 to 48 letters, digits and underscores, starting with a letter | use a name like `orderbot_regressions` (no hyphens) |
-| `A dataset named ... already exists ... and this slice was not published to it` | the name belongs to another dataset | choose another `--name`, or `calibrated-agent-evaluation dataset pull` that dataset to start from it |
+| `A dataset named ... already exists ..., and its newest version ... holds other examples than this slice` | the name belongs to another dataset, and the slice file records no version of it | choose another `--name`, or `calibrated-agent-evaluation dataset pull` that dataset to start from it |
 | `more than the 1000 examples AgentCore accepts in one request` | AgentCore takes at most 1000 inline examples per call | split the slice |
 | `more than the 5 MB ... AgentCore accepts inline in one request` | the slice's examples, encoded as `publish` sends them, are over AgentCore's 5 MB inline limit; `publish` sent nothing | split the slice |
 | `AgentCore refused ... as too large (AuthorizerConfigurationException: Request Too Long)` | AgentCore found the examples too large although they measured under 5 MB, so publishing the same slice again is refused the same way | split the slice |

@@ -26,6 +26,7 @@ from agentcore_dataset_stubs import (
     PREDEFINED,
     Account,
     a_slice,
+    listed,
     pointer,
     scenario,
 )
@@ -359,10 +360,20 @@ def test_invalid_dataset_names_are_refused_before_any_call(name: str) -> None:
         plan_publish(Account().clients, a_slice(), name)
 
 
+def _documents(*scenario_ids: str) -> list[dict[str, Any]]:
+    """Listed example documents, as ``ListDatasetExamples`` returns them, for these scenarios."""
+    return listed([encode_example(scenario(i)) for i in scenario_ids])
+
+
 def test_name_conflicts_are_refused_before_any_write() -> None:
-    # The name exists with a published version, but this slice was never published to it.
-    with pytest.raises(DatasetNameConflict, match=DATASET_ID):
-        plan_publish(Account().existing().versions(1).clients, a_slice(), NAME)
+    # The name exists, and its newest version holds other examples than this slice.
+    taken = Account().existing().versions(1).examples(_documents("CLM-1", "CLM-2"), version="1")
+    with pytest.raises(DatasetNameConflict, match=DATASET_ID) as refused:
+        plan_publish(taken.clients, a_slice(), NAME)
+    assert "its newest version 1 holds other examples than this slice" in str(refused.value)
+    assert "which records no version" in str(refused.value)
+    assert "was not published to it" not in str(refused.value)
+    taken.done()
     # The slice names the dataset, but its schema differs.
     simulated = Account().existing(schema="AGENTCORE_EVALUATION_SIMULATED_V1").versions(1)
     with pytest.raises(DatasetNameConflict, match="SIMULATED_V1"):
@@ -520,6 +531,91 @@ def test_a_first_publish_that_stopped_part_way_is_finished_by_publishing_again()
 
     assert publish(retry.clients, slice_, plan, clock=_Clock(), **_NO_SLEEP).version == "1"
     retry.done()
+
+
+def _interrupted(_seconds: float) -> None:
+    """A poll's wait that Ctrl-C interrupts."""
+    raise KeyboardInterrupt
+
+
+def test_a_publish_interrupted_after_create_dataset_version_is_picked_up_by_the_next_publish() -> (
+    None
+):
+    slice_ = a_slice(3)
+    first = Account().no_datasets().create().get("ACTIVE", count=3).version("1")
+    first.get("ACTIVE", draft="MODIFIED", count=3)
+    plan = plan_publish(first.clients, slice_, NAME)
+    # Ctrl-C while waiting for the new version: AgentCore holds version 1, the slice records none.
+    with pytest.raises(KeyboardInterrupt):
+        publish(first.clients, slice_, plan, clock=_Clock(), sleep=_interrupted)
+    first.done()
+
+    # The version lists the slice's examples in another order, each with a service id. Nothing
+    # else is queued, so any write would fail the stub.
+    held = listed([encode_example(s) for s in reversed(slice_.scenarios)])
+    retry = Account().existing(count=3).versions(1, count=3).examples(held, version="1")
+    plan = plan_publish(retry.clients, slice_, NAME)
+    found = plan.existing_version
+    assert found is not None
+    assert (found.dataset_id, found.dataset_name, found.version) == (DATASET_ID, NAME, "1")
+    assert (found.dataset_arn, found.content_digest) == (ARN, content_digest(slice_))
+    assert found.published_at == "2026-10-27T19:00:00Z"
+
+    assert publish(retry.clients, slice_, plan, **_NO_SLEEP) == found
+    retry.done()
+
+    # Recorded, the slice is unchanged since that version.
+    recorded = slice_.model_copy(update={"published": found})
+    after = Account().existing(count=3).versions(1, count=3)
+    assert plan_publish(after.clients, recorded, NAME).unchanged
+    after.done()
+
+
+def test_a_slice_recording_another_dataset_records_this_ones_matching_version() -> None:
+    slice_ = a_slice(2)
+    # The slice was published, unchanged since, to another dataset under the same version number.
+    elsewhere = pointer("1", digest=content_digest(slice_)).model_copy(
+        update={"dataset_id": "orderbot_old-XyZ9876543", "dataset_name": "orderbot_old"}
+    )
+    moved = a_slice(2, published=elsewhere)
+    held = listed([encode_example(s) for s in reversed(slice_.scenarios)])
+    account = Account().existing().versions(1).examples(held, version="1")
+
+    plan = plan_publish(account.clients, moved, NAME)
+
+    assert (plan.unchanged, plan.refills_draft) == (False, False)
+    assert plan.existing_version is not None
+    assert plan.existing_version.dataset_id == DATASET_ID
+    assert publish(account.clients, moved, plan, **_NO_SLEEP) == plan.existing_version
+    account.done()
+
+
+def test_a_newest_version_holding_other_examples_is_refused_naming_it() -> None:
+    slice_ = a_slice(2)
+    # Another size: refused from the version list alone, with no read of its examples.
+    resized = Account().existing().versions(1, 2, count=3)
+    with pytest.raises(DatasetNameConflict, match="newest version 2 holds other examples"):
+        plan_publish(resized.clients, slice_, NAME)
+    resized.done()
+
+    # One of the slice's examples, and one the codec can't read.
+    unreadable = _documents("ORD-0000", "ORD-0001")
+    unreadable[1]["surprise"] = 1
+    odd = Account().existing().versions(1).examples(unreadable, version="1")
+    with pytest.raises(DatasetNameConflict, match="holds other examples"):
+        plan_publish(odd.clients, slice_, NAME)
+    odd.done()
+
+    # A slice that records another dataset's version is refused naming that dataset.
+    elsewhere = pointer("4").model_copy(
+        update={"dataset_id": "orderbot_old-XyZ9876543", "dataset_name": "orderbot_old"}
+    )
+    moved = a_slice(2, published=elsewhere)
+    other = Account().existing().versions(1).examples(_documents("CLM-1", "CLM-2"), version="1")
+    with pytest.raises(DatasetNameConflict) as refused:
+        plan_publish(other.clients, moved, NAME)
+    assert "which records version 4 of orderbot_old (orderbot_old-XyZ9876543)" in str(refused.value)
+    other.done()
 
 
 def test_a_create_wait_failure_names_the_new_dataset() -> None:

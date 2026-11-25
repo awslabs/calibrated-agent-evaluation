@@ -436,6 +436,39 @@ def test_publish_with_yes_records_the_version_in_the_slice_file(aws, slice_file,
     account.done()
 
 
+def test_publishing_again_records_a_version_that_already_holds_the_slice(aws, slice_file, capsys):
+    from agentcore_dataset_stubs import listed
+    from calibrated_agent_evaluation.agentcore.datasets_codec import encode_example
+
+    # A publish stopped after AgentCore created version 1 and before the slice file recorded it.
+    held = listed([encode_example(s) for s in reversed(read_slice(slice_file).scenarios)])
+    before = slice_file.read_text()
+    argv = ["dataset", "publish", str(slice_file), "--name", "orderbot_regressions"]
+    argv += ["--region", "us-west-2"]
+
+    planned = aws.account()
+    planned.existing().versions(1).examples(held, version="1")
+    assert main(argv) == EXIT_OK
+    out = capsys.readouterr().out
+    assert "records version 1 of dataset 'orderbot_regressions'" in out
+    assert "nothing is written to AgentCore" in out
+    assert "Nothing was written" in out
+    assert slice_file.read_text() == before
+    planned.done()
+
+    # With --yes only the slice file is written: no AgentCore write is queued.
+    recorded = aws.account()
+    recorded.existing().versions(1).examples(held, version="1")
+    assert main([*argv, "--yes"]) == EXIT_OK
+    out = capsys.readouterr().out
+    assert "already held" in out
+    assert "so no new version was created" in out
+    published = read_slice(slice_file).published
+    assert published is not None
+    assert (published.version, published.dataset_name) == ("1", "orderbot_regressions")
+    recorded.done()
+
+
 def test_profile_and_region_flags_choose_the_account(aws, slice_file, capsys):
     aws.account(region="eu-west-1").no_datasets()
 

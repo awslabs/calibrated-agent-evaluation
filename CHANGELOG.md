@@ -47,6 +47,12 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   clearing the draft left it empty, and publishing the unchanged slice again said it was
   unchanged and left the draft empty. A slice whose recorded version was deleted is published
   as a new version.
+- `dataset publish` of a slice that records no version of the dataset its `--name` names reads
+  that dataset's newest version, and when it holds the slice's examples in any order, records it
+  in the slice file and writes nothing to AgentCore (`DatasetPlan.existing_version`). A publish
+  stopped after AgentCore created the version, before the slice file recorded it, was refused on
+  every later publish as a name conflict that said the slice "was not published to it". A
+  newest version holding other examples is still refused, naming that version.
 - The Langfuse store keeps each trace, span and label in metadata as a string that starts with
   `calibrated-agent-evaluation-json:`, so a whole-number float such as `149.0` reads back as
   written. Langfuse parsed the envelopes the library wrote as JSON and returned such numbers as

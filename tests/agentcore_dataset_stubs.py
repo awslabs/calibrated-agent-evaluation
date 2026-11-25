@@ -151,12 +151,13 @@ class Account:
             },
         )
 
-    def versions(self, *numbers: int) -> Account:
+    def versions(self, *numbers: int, count: int = 2) -> Account:
+        """``ListDatasetVersions`` listing ``numbers``, each holding ``count`` examples."""
         return self.respond(
             "list_dataset_versions",
             {
                 "versions": [
-                    {"datasetVersion": str(n), "exampleCount": 2, "createdAt": WHEN}
+                    {"datasetVersion": str(n), "exampleCount": count, "createdAt": WHEN}
                     for n in numbers
                 ]
             },
