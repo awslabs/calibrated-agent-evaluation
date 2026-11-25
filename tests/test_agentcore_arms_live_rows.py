@@ -26,7 +26,7 @@ pytest.importorskip("boto3")
 
 from botocore.stub import Stubber
 
-from _arms_fixture import insights_results
+from _arms_fixture import insights_results, runtime_group
 from _fixture_json import read_json
 from calibrated_agent_evaluation.agentcore import optimization
 from calibrated_agent_evaluation.cli import main
@@ -135,13 +135,16 @@ def _read(
             _omni_round(stub, _load("omni_spans.json.gz"))
             _omni_round(stub, _load("omni_content.json.gz"))
         else:
-            stub.add_response("start_query", {"queryId": "q-spans"})
+            spans = _load("insights_spans.json.gz")
             stub.add_response(
-                "get_query_results", insights_results(_load("insights_spans.json.gz"))
+                "describe_log_groups", {"logGroups": [{"logGroupName": runtime_group(spans)}]}
             )
+            stub.add_response("start_query", {"queryId": "q-spans"})
+            stub.add_response("get_query_results", insights_results(spans))
             stub.add_response("start_query", {"queryId": "q-content"})
             stub.add_response(
-                "get_query_results", insights_results(_load("insights_content.json.gz"))
+                "get_query_results",
+                insights_results(_load("insights_content.json.gz"), stream="otel-rt-logs"),
             )
         return [stub]
 

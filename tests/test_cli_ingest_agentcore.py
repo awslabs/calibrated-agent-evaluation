@@ -197,6 +197,27 @@ def test_a_trace_that_started_before_the_window_is_named_in_the_summary(
     assert "[left out] 6aee1a4550: started before --since" in outcome.summary
 
 
+def test_an_empty_window_names_the_log_groups_it_read(tmp_path: Any, monkeypatch: Any) -> None:
+    import calibrated_agent_evaluation.agentcore as agentcore
+
+    group = "/aws/bedrock-agentcore/runtimes/nl_sql_agent-a1b2c3d4e5-DEFAULT"
+
+    class _Empty(_FakeSource):
+        groups_read = ("aws/spans", group)
+
+        def pull(self) -> Iterator[SourceTrace]:
+            yield from ()
+
+    monkeypatch.setattr(agentcore, "agentcore_source", lambda _clients, _config: _Empty())
+
+    outcome = ingest_handler(_scores_args(tmp_path, with_scores=False))
+
+    assert outcome.exit_code == 0
+    assert "0 ingested" in outcome.summary
+    assert f"read from aws/spans and {group}" in outcome.summary
+    assert "--runtime" in outcome.summary
+
+
 def _scores_args(tmp_path: Any, *, with_scores: bool) -> Any:
     argv = [
         "--source",

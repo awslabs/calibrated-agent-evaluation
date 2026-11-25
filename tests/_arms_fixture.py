@@ -179,8 +179,9 @@ def deliver(specs: Sequence[Spec], *, under: dict[str, str] | None = None) -> li
 
 # --- the same traces as span rows for the AgentCore ingest's two readers -----------------------
 
-RUNTIME = "fixture-runtime"
-CONTENT_GROUP = "/aws/bedrock-agentcore/runtimes/fixture-runtime-DEFAULT"
+RUNTIME = "fixture-runtime.DEFAULT"
+# The runtime's own log group: its content records, and its spans under unified telemetry.
+CONTENT_GROUP = "/aws/bedrock-agentcore/runtimes/fixture-runtime-a1b2c3d4e5-DEFAULT"
 _RESOURCE = {"attributes": {"service.name": RUNTIME, "aws.log.group.names": CONTENT_GROUP}}
 
 
@@ -216,14 +217,21 @@ def content_records(specs: Sequence[Spec]) -> list[dict[str, Any]]:
     ]
 
 
-def insights_results(records: Sequence[dict[str, Any]]) -> dict[str, Any]:
-    """A completed Logs Insights result holding ``records`` as their ``@message``."""
+def insights_results(
+    records: Sequence[dict[str, Any]], *, stream: str | None = None
+) -> dict[str, Any]:
+    """A completed Logs Insights result holding ``records`` as their ``@message``.
+
+    ``stream`` is the ``@logStream`` each row comes from, as a runtime's own group serves them.
+    """
     import json
 
-    rows = [
-        [{"field": "@message", "value": json.dumps(r)}, {"field": "@ptr", "value": f"p{i}"}]
-        for i, r in enumerate(records)
-    ]
+    rows = []
+    for i, r in enumerate(records):
+        row = [{"field": "@message", "value": json.dumps(r)}, {"field": "@ptr", "value": f"p{i}"}]
+        if stream is not None:
+            row.append({"field": "@logStream", "value": stream})
+        rows.append(row)
     return {
         "results": rows,
         "statistics": {"recordsMatched": float(len(rows))},
@@ -253,14 +261,35 @@ def omni_content_rows(records: Sequence[dict[str, Any]]) -> list[dict[str, Any]]
     ]
 
 
+def runtime_group(spans: Sequence[dict[str, Any]]) -> str:
+    """The runtime group the spans name, as a split runtime's spans do, else the fixture's."""
+    for span in spans:
+        names = ((span.get("resource") or {}).get("attributes") or {}).get("aws.log.group.names")
+        if isinstance(names, str):
+            return names
+    return CONTENT_GROUP
+
+
 def stub_insights(
-    stub: Any, spans: Sequence[dict[str, Any]], content: Sequence[dict[str, Any]]
+    stub: Any,
+    spans: Sequence[dict[str, Any]],
+    content: Sequence[dict[str, Any]],
+    *,
+    discover: bool = True,
 ) -> None:
-    """Queue the Logs Insights reader's two queries: ``aws/spans``, then the content group."""
+    """Queue the Logs Insights reader's window read of a split runtime.
+
+    The runtime's own group found by listing (unless the caller names it, ``discover=False``),
+    then ``aws/spans`` holding the spans, then the runtime's group holding the content records.
+    """
+    if discover:
+        stub.add_response(
+            "describe_log_groups", {"logGroups": [{"logGroupName": runtime_group(spans)}]}
+        )
     stub.add_response("start_query", {"queryId": "q-spans"})
     stub.add_response("get_query_results", insights_results(spans))
     stub.add_response("start_query", {"queryId": "q-content"})
-    stub.add_response("get_query_results", insights_results(content))
+    stub.add_response("get_query_results", insights_results(content, stream="otel-rt-logs"))
 
 
 def _omni_round(stub: Any, rows: Sequence[dict[str, Any]]) -> None:

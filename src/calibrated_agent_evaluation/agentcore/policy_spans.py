@@ -41,6 +41,7 @@ from calibrated_agent_evaluation.agentcore.readers import (
 )
 from calibrated_agent_evaluation.agentcore.runtime_errors import AgentReportedError
 from calibrated_agent_evaluation.agentcore.sources import AgentCoreSourceConfig, TimeWindow
+from calibrated_agent_evaluation.agentcore.span_groups import SHARED_SPANS_GROUP
 from calibrated_agent_evaluation.probe.errors import ProbeError
 from calibrated_agent_evaluation.probe.policy import (
     AgentErrorTrial,
@@ -69,7 +70,9 @@ __all__ = [
 ]
 
 _LOGS_SERVICE = "logs"
-_SPANS_LOG_GROUP = "aws/spans"
+# A Gateway writes its own spans, Policy decisions included, to aws/spans under either telemetry
+# layout, so this reader reads that group alone (see span_groups for a runtime's spans).
+_SPANS_LOG_GROUP = SHARED_SPANS_GROUP
 # Covers span timestamps that sit just outside the client's view of the call.
 READ_WINDOW_PADDING_SECONDS = 60
 # The wait for a battery's spans: a base, plus an allowance per trial, since one poll reads every

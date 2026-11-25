@@ -430,7 +430,7 @@ def _send_or_refuse(clients: AwsClients, service: str, operation: str) -> list[s
         ("bedrock-agentcore", "ListABTests"),
         ("bedrock-agentcore-control", "UpdateConfigurationBundle"),
         ("bedrock-agentcore-control", "ListConfigurationBundleVersions"),
-        ("logs", "DescribeLogGroups"),
+        ("logs", "DeleteLogGroup"),
         ("xray", "GetTraceSummaries"),
     ],
 )

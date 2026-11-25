@@ -299,7 +299,7 @@ def _arms(root: Path, *extra: str) -> int:
             "--ab-test-id",
             _TEST_ID,
             "--runtime",
-            "fixture-runtime",
+            "fixture-runtime.DEFAULT",
             *_WINDOW,
             *extra,
         ]

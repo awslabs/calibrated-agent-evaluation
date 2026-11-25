@@ -94,6 +94,21 @@ class AgentCoreSourceConfig(CalibratedAgentEvaluationModel):
     omni: bool = False
     rekey_sessions: bool = False
     with_scores: bool = False
+    # The runtime's own log group (/aws/bedrock-agentcore/runtimes/<runtime id>-<endpoint>), for a
+    # caller that knows the runtime; ``None`` finds it from ``runtime`` (see span_groups).
+    log_group: str | None = None
+
+    @field_validator("log_group")
+    @classmethod
+    def _runtime_group(cls, value: str | None) -> str | None:
+        from calibrated_agent_evaluation.agentcore.span_groups import is_runtime_log_group
+
+        if value is not None and not is_runtime_log_group(value):
+            raise ValueError(
+                f"log group {value!r} is not a runtime's own log group "
+                "(/aws/bedrock-agentcore/runtimes/<runtime id>-<endpoint>)"
+            )
+        return value
 
     @field_validator("runtime")
     @classmethod
@@ -322,6 +337,15 @@ class AgentCoreTraceSource:
         Empty for a reader that does not report them.
         """
         return list(getattr(self._reader, "started_before_window", ()))
+
+    @property
+    def groups_read(self) -> tuple[str, ...]:
+        """The log groups the last trace read read, in order; empty for a reader that reads none.
+
+        A window that holds no trace is reported with these, so "no traffic" and "read the wrong
+        place" can be told apart.
+        """
+        return tuple(getattr(self._reader, "groups_read", ()))
 
     @property
     def skipped_score_groups(self) -> list[tuple[str, str]]:

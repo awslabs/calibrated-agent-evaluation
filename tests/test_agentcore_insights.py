@@ -21,8 +21,14 @@ pytest.importorskip("boto3")
 import boto3
 from botocore.stub import Stubber
 
-from calibrated_agent_evaluation.agentcore.errors import AgentCoreError, AgentCoreTruncatedResult
+from calibrated_agent_evaluation.agentcore.errors import (
+    AgentCoreError,
+    AgentCoreLogGroupUnresolved,
+    AgentCoreSettlingLag,
+    AgentCoreTruncatedResult,
+)
 from calibrated_agent_evaluation.agentcore.readers import (
+    WINDOW_PAD_SECONDS,
     LogsInsightsReader,
     read_trace_events,
     run_logs_insights,
@@ -30,10 +36,17 @@ from calibrated_agent_evaluation.agentcore.readers import (
 from calibrated_agent_evaluation.agentcore.session import AwsClients
 from calibrated_agent_evaluation.agentcore.sources import AgentCoreSourceConfig, TimeWindow
 
+# How far the trace reader reads before and past the window (see the readers' window tests).
+_READ_BACK = WINDOW_PAD_SECONDS
+_PAD = WINDOW_PAD_SECONDS
+
 _WINDOW = TimeWindow(start="2026-10-01T00:00:00+00:00", end="2026-10-01T01:00:00+00:00")
 _RUNTIME = "SupportAgent.DEFAULT"
-_CONTENT_GROUP = "/aws/bedrock-agentcore/runtimes/Tok-abc-DEFAULT"
+# The runtime's own log group: its content in every layout, and its spans under unified telemetry.
+_RUNTIME_GROUP = "/aws/bedrock-agentcore/runtimes/SupportAgent-a1b2c3d4e5-DEFAULT"
 _QUERY = "fields @message, @ptr | filter ispresent(traceId) | limit 10000"
+# The runtime's group is read once, with each record's log stream, and split by stream.
+_GROUP_QUERY = "fields @message, @ptr, @logStream | filter ispresent(traceId) | limit 10000"
 
 
 def _clients() -> AwsClients:
@@ -53,17 +66,14 @@ def _epoch(iso: str) -> int:
     return int(datetime.datetime.fromisoformat(iso).timestamp())
 
 
-# The trace reader reads this far past each end of the window (see the readers' window tests).
-_PAD = 60
-
-
-def _start_params(group: str, *, padded: bool = False) -> dict[str, Any]:
-    pad = _PAD if padded else 0
+def _start_params(group: str, *, padded: bool = False, query: str = _QUERY) -> dict[str, Any]:
+    """The StartQuery parameters for ``group``; ``padded`` is the trace reader's wider read."""
+    before, after = (_READ_BACK, _PAD) if padded else (0, 0)
     return {
         "logGroupName": group,
-        "startTime": _epoch(_WINDOW.start) - pad,
-        "endTime": _epoch(_WINDOW.end) + pad,
-        "queryString": _QUERY,
+        "startTime": _epoch(_WINDOW.start) - before,
+        "endTime": _epoch(_WINDOW.end) + after,
+        "queryString": query,
     }
 
 
@@ -72,7 +82,7 @@ def _span(span_id: str, *, runtime: str = _RUNTIME, trace_id: str = "t-1") -> di
         "traceId": trace_id,
         "spanId": span_id,
         "resource": {
-            "attributes": {"service.name": runtime, "aws.log.group.names": _CONTENT_GROUP}
+            "attributes": {"service.name": runtime, "aws.log.group.names": _RUNTIME_GROUP}
         },
         "attributes": {"gen_ai.operation.name": "invoke_agent", "session.id": "sess-1"},
     }
@@ -87,13 +97,17 @@ def _content(span_id: str, trace_id: str = "t-1") -> dict[str, Any]:
     }
 
 
-def _rows(*docs: dict[str, Any]) -> list[list[dict[str, str]]]:
+def _rows(*docs: dict[str, Any], stream: str | None = None) -> list[list[dict[str, str]]]:
     # @ptr is the record's unique id; using the message as the ptr means the same record dedups
-    # across split windows, which is what the real @ptr guarantees.
+    # across split windows, which is what the real @ptr guarantees. ``stream`` is the @logStream
+    # the runtime's group serves each record from.
     out: list[list[dict[str, str]]] = []
     for doc in docs:
         msg = json.dumps(doc)
-        out.append([{"field": "@message", "value": msg}, {"field": "@ptr", "value": msg}])
+        row = [{"field": "@message", "value": msg}, {"field": "@ptr", "value": msg + str(stream)}]
+        if stream is not None:
+            row.append({"field": "@logStream", "value": stream})
+        out.append(row)
     return out
 
 
@@ -117,35 +131,89 @@ def _stub_insights(
 
     ``padded`` is the trace reader's read of the window; without it, the window as given.
     """
-    stub.add_response("start_query", {"queryId": "q"}, _start_params(group, padded=padded))
+    query = _GROUP_QUERY if group == _RUNTIME_GROUP and padded else _QUERY
+    stub.add_response(
+        "start_query", {"queryId": "q"}, _start_params(group, padded=padded, query=query)
+    )
     stub.add_response("get_query_results", _results(rows, matched=matched))
 
 
-def test_reads_spans_then_content_and_returns_the_trace_with_both() -> None:
+def _stub_discovery(stub: Stubber, *groups: str) -> None:
+    """Queue the listing that finds the runtime's own group from its service name."""
+    stub.add_response(
+        "describe_log_groups",
+        {"logGroups": [{"logGroupName": g} for g in groups]},
+        {"logGroupNamePrefix": "/aws/bedrock-agentcore/runtimes/SupportAgent-"},
+    )
+
+
+def _stub_window(
+    stub: Stubber,
+    shared: list[list[dict[str, str]]],
+    own: list[list[dict[str, str]]],
+) -> None:
+    """Queue one window read: the runtime's group found, then aws/spans, then that group."""
+    _stub_discovery(stub, _RUNTIME_GROUP)
+    _stub_insights(stub, "aws/spans", shared)
+    _stub_insights(stub, _RUNTIME_GROUP, own)
+
+
+# A split runtime's spans are in aws/spans; a unified one's in its own group's spans stream. Its
+# content is in its own group's otel-rt-logs stream either way.
+_LAYOUTS = {
+    "split": lambda spans, content: (
+        _rows(*spans),
+        _rows(*content, stream="otel-rt-logs"),
+    ),
+    "unified": lambda spans, content: (
+        _rows(),
+        _rows(*spans, stream="spans") + _rows(*content, stream="otel-rt-logs"),
+    ),
+}
+
+
+@pytest.mark.parametrize("layout", sorted(_LAYOUTS))
+def test_reads_spans_then_content_and_returns_the_trace_with_both(layout: str) -> None:
     clients = _clients()
     stub = Stubber(clients.client("logs"))
-    _stub_insights(stub, "aws/spans", _rows(_span("sp-1")))
-    _stub_insights(stub, _CONTENT_GROUP, _rows(_content("sp-1")))
+    _stub_window(stub, *_LAYOUTS[layout]([_span("sp-1")], [_content("sp-1")]))
+    reader = LogsInsightsReader(clients, _config())
     with stub:
-        traces = list(LogsInsightsReader(clients, _config()).read_traces())
+        traces = list(reader.read_traces())
     assert len(traces) == 1
     assert traces[0].trace_id == "t-1"
-    assert traces[0].span_records[0]["spanId"] == "sp-1"
+    assert [s["spanId"] for s in traces[0].span_records] == ["sp-1"]
     assert traces[0].log_records[0]["eventName"] == "gen_ai.user.message"
     assert traces[0].session_ids == ("sess-1",)
+    # Both groups are read in either layout, and the reader says so.
+    assert reader.groups_read == ("aws/spans", _RUNTIME_GROUP)
+    stub.assert_no_pending_responses()
+
+
+def test_a_runtime_group_the_caller_names_is_read_without_listing_groups() -> None:
+    clients = _clients()
+    stub = Stubber(clients.client("logs"))  # no describe_log_groups queued
+    _stub_insights(stub, "aws/spans", _rows())
+    _stub_insights(
+        stub,
+        _RUNTIME_GROUP,
+        _rows(_span("sp-1"), stream="spans") + _rows(_content("sp-1"), stream="otel-rt-logs"),
+    )
+    with stub:
+        traces = list(LogsInsightsReader(clients, _config(log_group=_RUNTIME_GROUP)).read_traces())
+    assert [t.trace_id for t in traces] == ["t-1"]
     stub.assert_no_pending_responses()
 
 
 def test_an_array_form_log_group_names_attribute_is_read_not_crashed() -> None:
     # The OTel convention types aws.log.group.names as a string array; a span that carries the
-    # array form must still resolve its content group (a list element would be unhashable in the
-    # group set and the wrong shape for a scalar logGroupName).
+    # array form must not crash the read (a list element would be unhashable in the group set and
+    # the wrong shape for a scalar logGroupName).
     clients = _clients()
     stub = Stubber(clients.client("logs"))
     span = _span("sp-1")
-    span["resource"]["attributes"]["aws.log.group.names"] = [_CONTENT_GROUP]
-    _stub_insights(stub, "aws/spans", _rows(span))
-    _stub_insights(stub, _CONTENT_GROUP, _rows(_content("sp-1")))
+    span["resource"]["attributes"]["aws.log.group.names"] = [_RUNTIME_GROUP]
+    _stub_window(stub, _rows(span), _rows(_content("sp-1"), stream="otel-rt-logs"))
     with stub:
         traces = list(LogsInsightsReader(clients, _config()).read_traces())
     assert len(traces) == 1
@@ -157,10 +225,11 @@ def test_a_span_from_another_runtime_is_filtered_out() -> None:
     clients = _clients()
     stub = Stubber(clients.client("logs"))
     # Two spans in the shared aws/spans group; only the configured runtime's span is ours.
-    _stub_insights(
-        stub, "aws/spans", _rows(_span("sp-1"), _span("other", runtime="SomeOtherAgent.DEFAULT"))
+    _stub_window(
+        stub,
+        _rows(_span("sp-1"), _span("other", runtime="SomeOtherAgent.DEFAULT")),
+        _rows(_content("sp-1"), stream="otel-rt-logs"),
     )
-    _stub_insights(stub, _CONTENT_GROUP, _rows(_content("sp-1")))
     with stub:
         traces = list(LogsInsightsReader(clients, _config()).read_traces())
     assert len(traces) == 1
@@ -168,15 +237,98 @@ def test_a_span_from_another_runtime_is_filtered_out() -> None:
     stub.assert_no_pending_responses()
 
 
-def test_an_empty_span_read_yields_no_trace_and_runs_no_content_query() -> None:
+def test_spans_found_only_in_the_runtime_groups_spans_stream_yield_the_trace() -> None:
+    # A unified runtime writes nothing to aws/spans: the read used to stop there and report a
+    # window with traffic as empty.
     clients = _clients()
     stub = Stubber(clients.client("logs"))
-    _stub_insights(stub, "aws/spans", _rows())  # no spans in the window
+    _stub_window(
+        stub,
+        _rows(),
+        _rows(_span("sp-1"), stream="spans") + _rows(_content("sp-1"), stream="otel-rt-logs"),
+    )
     with stub:
         traces = list(LogsInsightsReader(clients, _config()).read_traces())
-    assert traces == []
-    # No content query was issued (nothing left pending means only the one round was consumed).
+    assert [t.trace_id for t in traces] == ["t-1"]
+    assert [r["spanId"] for r in traces[0].log_records] == ["sp-1"]
     stub.assert_no_pending_responses()
+
+
+def test_a_unified_multi_agent_trace_is_read_from_the_runtime_group() -> None:
+    supervisor = _span("sup")
+    specialist = {**_span("spec"), "parentSpanId": "sup"}
+    clients = _clients()
+    stub = Stubber(clients.client("logs"))
+    _stub_window(
+        stub,
+        _rows(),
+        _rows(supervisor, specialist, stream="spans")
+        + _rows(_content("sup"), _content("spec"), stream="otel-rt-logs"),
+    )
+    with stub:
+        (trace,) = list(LogsInsightsReader(clients, _config()).read_traces())
+    assert sorted(s["spanId"] for s in trace.span_records) == ["spec", "sup"]
+    assert sorted(r["spanId"] for r in trace.log_records) == ["spec", "sup"]
+
+
+def test_a_window_spanning_a_split_to_unified_switch_returns_both_halves() -> None:
+    # A layout switch moves no span already written: before it, the runtime's spans are in
+    # aws/spans; after it, in its own group. A span in both is kept once.
+    clients = _clients()
+    stub = Stubber(clients.client("logs"))
+    before, after = _span("sp-a", trace_id="t-a"), _span("sp-b", trace_id="t-b")
+    _stub_window(
+        stub,
+        _rows(before, after),
+        _rows(after, stream="spans")
+        + _rows(_content("sp-a", "t-a"), _content("sp-b", "t-b"), stream="otel-rt-logs"),
+    )
+    with stub:
+        traces = list(LogsInsightsReader(clients, _config()).read_traces())
+    assert {t.trace_id: [s["spanId"] for s in t.span_records] for t in traces} == {
+        "t-a": ["sp-a"],
+        "t-b": ["sp-b"],
+    }
+
+
+def test_an_empty_window_reports_the_log_groups_it_read() -> None:
+    clients = _clients()
+    stub = Stubber(clients.client("logs"))
+    _stub_window(stub, _rows(), _rows())
+    # The empty read is confirmed against the log store; a split runtime has no spans stream.
+    stub.add_client_error("filter_log_events", "ResourceNotFoundException", "no such stream")
+    reader = LogsInsightsReader(clients, _config())
+    with stub:
+        traces = list(reader.read_traces())
+    assert traces == []
+    assert reader.groups_read == ("aws/spans", _RUNTIME_GROUP)
+    stub.assert_no_pending_responses()
+
+
+def test_an_empty_span_read_contradicted_by_the_log_store_raises_lag() -> None:
+    clients = _clients()
+    stub = Stubber(clients.client("logs"))
+    _stub_window(stub, _rows(), _rows())
+    stub.add_response(
+        "filter_log_events",
+        {"events": [{"message": json.dumps(_span("sp-1"))}]},
+        {
+            "logGroupName": _RUNTIME_GROUP,
+            "startTime": (_epoch(_WINDOW.start) - _READ_BACK) * 1000,
+            "endTime": (_epoch(_WINDOW.end) + _PAD) * 1000,
+            "logStreamNames": ["spans"],
+        },
+    )
+    with stub, pytest.raises(AgentCoreSettlingLag, match="lagging"):
+        list(LogsInsightsReader(clients, _config()).read_traces())
+
+
+def test_a_runtime_with_no_log_group_is_refused_rather_than_read_as_empty() -> None:
+    clients = _clients()
+    stub = Stubber(clients.client("logs"))
+    _stub_discovery(stub)
+    with stub, pytest.raises(AgentCoreLogGroupUnresolved, match="--runtime"):
+        list(LogsInsightsReader(clients, _config()).read_traces())
 
 
 def _stub_any(stub: Stubber, rows: list[list[dict[str, str]]], matched: int) -> None:
@@ -259,7 +411,7 @@ def test_an_empty_read_that_filter_log_events_contradicts_is_a_lag_error() -> No
     with stub, pytest.raises(AgentCoreError, match="lagging"):
         run_logs_insights(
             clients.client("logs"),
-            _CONTENT_GROUP,
+            _RUNTIME_GROUP,
             _config(),
             cross_check=True,
             stream="otel-rt-logs",
@@ -273,7 +425,7 @@ def test_a_genuinely_empty_window_cross_checks_clean_and_returns_empty() -> None
     stub.add_response("filter_log_events", {"events": []})  # ...and FilterLogEvents agrees
     with stub:
         records = run_logs_insights(
-            clients.client("logs"), _CONTENT_GROUP, _config(), cross_check=True
+            clients.client("logs"), _RUNTIME_GROUP, _config(), cross_check=True
         )
     assert records == []
     stub.assert_no_pending_responses()
@@ -289,7 +441,7 @@ def test_a_filter_log_events_failure_fails_closed_not_open() -> None:
     with stub, pytest.raises(AgentCoreError, match="cross-check"):
         run_logs_insights(
             clients.client("logs"),
-            _CONTENT_GROUP,
+            _RUNTIME_GROUP,
             _config(),
             cross_check=True,
             stream="otel-rt-logs",
@@ -308,7 +460,7 @@ def test_the_cross_check_pages_past_an_empty_first_page_before_trusting_absence(
     with stub, pytest.raises(AgentCoreError, match="lagging"):
         run_logs_insights(
             clients.client("logs"),
-            _CONTENT_GROUP,
+            _RUNTIME_GROUP,
             _config(),
             cross_check=True,
             stream="otel-rt-logs",
@@ -330,6 +482,7 @@ def test_a_single_second_window_that_still_overflows_is_refused() -> None:
 def test_a_non_complete_query_status_is_a_typed_error() -> None:
     clients = _clients()
     stub = Stubber(clients.client("logs"))
+    _stub_discovery(stub, _RUNTIME_GROUP)
     stub.add_response("start_query", {"queryId": "q"}, _start_params("aws/spans", padded=True))
     stub.add_response("get_query_results", {"results": [], "status": "Failed"})
     with stub, pytest.raises(AgentCoreError, match="not Complete"):
@@ -342,6 +495,7 @@ def test_an_unparseable_message_is_a_typed_refusal_not_a_dropped_record() -> Non
     clients = _clients()
     stub = Stubber(clients.client("logs"))
     bad = [[{"field": "@message", "value": "{not json"}, {"field": "@ptr", "value": "p1"}]]
+    _stub_discovery(stub, _RUNTIME_GROUP)
     stub.add_response("start_query", {"queryId": "q"}, _start_params("aws/spans", padded=True))
     stub.add_response("get_query_results", _results(bad))
     with stub, pytest.raises(AgentCoreError, match="unparseable"):
@@ -351,8 +505,7 @@ def test_an_unparseable_message_is_a_typed_refusal_not_a_dropped_record() -> Non
 def test_the_omni_client_is_never_built_on_the_fallback_path() -> None:
     clients = _clients()
     stub = Stubber(clients.client("logs"))
-    _stub_insights(stub, "aws/spans", _rows(_span("sp-1")))
-    _stub_insights(stub, _CONTENT_GROUP, _rows(_content("sp-1")))
+    _stub_window(stub, _rows(_span("sp-1")), _rows(_content("sp-1"), stream="otel-rt-logs"))
     with stub:
         list(LogsInsightsReader(clients, _config()).read_traces())
     # The fallback path touches CloudWatch Logs only; the Omni client is never constructed.

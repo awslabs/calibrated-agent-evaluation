@@ -99,6 +99,12 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   cost, and says nothing from the run was stored, so running it again bills them again. It says
   the call failed before any verdict was produced only when no call was billed; before, it said so
   whatever had been billed.
+- `ingest --source agentcore` without `--omni`, and `audit arms`, read a runtime's spans from the
+  `spans` stream of its own log group as well as from `aws/spans`, and merge them. On unified
+  telemetry, the default for agents created since July 2026, the spans are only in the runtime's
+  own group, and the ingest reported `0 ingested` with exit 0 over windows with traffic. The
+  runtime's group is found from `--runtime` with `logs:DescribeLogGroups`; no match, or two, is
+  refused (`AgentCoreLogGroupUnresolved`). A window that holds no trace names the groups it read.
 - The Langfuse store keeps each trace, span and label in metadata as a string that starts with
   `calibrated-agent-evaluation-json:`, so a whole-number float such as `149.0` reads back as
   written. Langfuse parsed the envelopes the library wrote as JSON and returned such numbers as

@@ -190,6 +190,10 @@ def test_factory_builds_the_logs_insights_reader_without_omni() -> None:
 _PAD = timedelta(seconds=60)
 _EPOCH = datetime(1970, 1, 1, tzinfo=UTC)
 _WINDOW_QUERY = "fields @message, @ptr | filter ispresent(traceId) | limit 10000"
+# The runtime's own group is read once, with each record's log stream.
+_GROUP_QUERY = "fields @message, @ptr, @logStream | filter ispresent(traceId) | limit 10000"
+_TIMED_RUNTIME = "nl_sql_agent.DEFAULT"
+_TIMED_GROUP = "/aws/bedrock-agentcore/runtimes/nl_sql_agent-a1b2c3d4e5-DEFAULT"
 
 
 def _timed_span(trace_id: str, span_id: str, start: datetime, end: datetime) -> dict[str, Any]:
@@ -198,7 +202,7 @@ def _timed_span(trace_id: str, span_id: str, start: datetime, end: datetime) -> 
         "spanId": span_id,
         "startTimeUnixNano": (start - _EPOCH) // timedelta(microseconds=1) * 1000,
         "endTimeUnixNano": (end - _EPOCH) // timedelta(microseconds=1) * 1000,
-        "resource": {"attributes": {"service.name": "nl_sql_agent"}},
+        "resource": {"attributes": {"service.name": _TIMED_RUNTIME}},
         "attributes": {"gen_ai.operation.name": "invoke_agent"},
     }
 
@@ -220,11 +224,13 @@ def _content_rows(records: list[dict[str, Any]]) -> list[dict[str, Any]]:
     ]
 
 
-def _insights_results(docs: list[dict[str, Any]]) -> dict[str, Any]:
-    rows = [
-        [{"field": "@message", "value": json.dumps(d)}, {"field": "@ptr", "value": f"p{i}"}]
-        for i, d in enumerate(docs)
-    ]
+def _insights_results(docs: list[dict[str, Any]], stream: str | None = None) -> dict[str, Any]:
+    rows = []
+    for i, doc in enumerate(docs):
+        row = [{"field": "@message", "value": json.dumps(doc)}, {"field": "@ptr", "value": f"p{i}"}]
+        if stream is not None:
+            row.append({"field": "@logStream", "value": stream})
+        rows.append(row)
     return {
         "results": rows,
         "statistics": {"recordsMatched": float(len(rows))},
@@ -267,19 +273,24 @@ def _read_window(
         reader = OmniReader(clients, config.model_copy(update={"omni": True}))
     else:
         stub = Stubber(clients.client("logs"))
-        reads = [("aws/spans", spans)] + ([(content_group, logs)] if content_group else [])
-        for group, docs in reads:
+        group = content_group or _TIMED_GROUP
+        stub.add_response("describe_log_groups", {"logGroups": [{"logGroupName": group}]})
+        bounds = {
+            "startTime": math.floor(datetime.fromisoformat(padded.start).timestamp()),
+            "endTime": math.ceil(datetime.fromisoformat(padded.end).timestamp()),
+        }
+        for name, query, result in (
+            ("aws/spans", _WINDOW_QUERY, _insights_results(spans)),
+            (group, _GROUP_QUERY, _insights_results(logs, stream="otel-rt-logs")),
+        ):
             stub.add_response(
                 "start_query",
                 {"queryId": "q"},
-                {
-                    "logGroupName": group,
-                    "startTime": math.floor(datetime.fromisoformat(padded.start).timestamp()),
-                    "endTime": math.ceil(datetime.fromisoformat(padded.end).timestamp()),
-                    "queryString": _WINDOW_QUERY,
-                },
+                {"logGroupName": name, **bounds, "queryString": query},
             )
-            stub.add_response("get_query_results", _insights_results(docs))
+            stub.add_response("get_query_results", result)
+        if spans and not logs:  # spans without content are checked against the log store
+            stub.add_response("filter_log_events", {"events": []})
         reader = LogsInsightsReader(clients, config.model_copy(update={"omni": False}))
     with stub:
         traces = list(reader.read_traces())
@@ -329,7 +340,7 @@ def test_both_readers_bound_until_the_same_way(kind: str) -> None:
         _timed_span("d" * 32, "s-d", since - timedelta(seconds=50), since - timedelta(seconds=40)),
     ]
     config = AgentCoreSourceConfig(
-        runtime="nl_sql_agent", window=TimeWindow(start=since.isoformat(), end=until.isoformat())
+        runtime=_TIMED_RUNTIME, window=TimeWindow(start=since.isoformat(), end=until.isoformat())
     )
 
     traces, reader = _read_window(kind, config, spans, [])
@@ -361,12 +372,15 @@ def _stub_reads(kind: str, clients: AwsClients, reads: list[tuple[list[Any], lis
                 _stub_query(stub, rows)
         return stub
     stub = Stubber(clients.client("logs"))
+    group = reads[-1][0][0]["resource"]["attributes"]["aws.log.group.names"]
+    stub.add_response("describe_log_groups", {"logGroups": [{"logGroupName": group}]})
     for spans, logs in reads:
         stub.add_response("start_query", {"queryId": "q"})
         stub.add_response("get_query_results", _insights_results(spans))
-        if spans:  # an empty span read sends no content query
-            stub.add_response("start_query", {"queryId": "q"})
-            stub.add_response("get_query_results", _insights_results(logs))
+        stub.add_response("start_query", {"queryId": "q"})
+        stub.add_response("get_query_results", _insights_results(logs, stream="otel-rt-logs"))
+        if not spans and not logs:  # an empty read is checked against the runtime's spans stream
+            stub.add_response("filter_log_events", {"events": []})
     return stub
 
 

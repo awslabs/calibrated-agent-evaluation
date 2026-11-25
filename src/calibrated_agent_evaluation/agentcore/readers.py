@@ -12,9 +12,10 @@ verified against a live CloudWatch Omni dataset. The faithful raw record is the 
 Omni's ``@record`` projection nulls structured assistant/choice/tool content, so it is never used
 for content.
 
-Both read paths ship here: the Omni SQL reader (preferred, when an Omni domain is set) and the
-Logs Insights reader (the fallback over CloudWatch's ``aws/spans`` group plus the per-runtime
-``otel-rt-logs`` content group, which is what Transaction Search writes).
+Both read paths ship here: the Omni SQL reader (``--omni``) and the Logs Insights reader (the
+default), which reads the shared ``aws/spans`` group and the runtime's own log group through
+:mod:`~calibrated_agent_evaluation.agentcore.span_groups`, since a runtime's spans are in one, the
+other or both, depending on its telemetry layout.
 """
 
 from __future__ import annotations
@@ -38,6 +39,11 @@ from calibrated_agent_evaluation.agentcore.sources import (
     build_omni_sql,
     refuse_partial_result,
     refuse_truncated_result,
+)
+from calibrated_agent_evaluation.agentcore.span_groups import (
+    LOG_STREAM_KEY,
+    discover_runtime_log_group,
+    read_span_groups,
 )
 
 if TYPE_CHECKING:
@@ -408,8 +414,6 @@ def eval_record_to_result(record: dict[str, Any]) -> dict[str, Any] | None:
 
 
 _LOGS_SERVICE = "logs"
-# CloudWatch's Transaction Search writes every runtime's spans into this one shared group.
-_SPANS_LOG_GROUP = "aws/spans"
 # AgentCore writes evaluation results to dedicated log groups under this prefix (batch:
 # .../batch-evaluations/results/*, online: .../results/<config-id>), not the runtime trace group.
 _EVALUATIONS_LOG_GROUP_PREFIX = "/aws/bedrock-agentcore/evaluations/"
@@ -417,9 +421,9 @@ _EVALUATIONS_LOG_GROUP_PREFIX = "/aws/bedrock-agentcore/evaluations/"
 # named after the batchEvaluationId (the job id). Online result groups are named by config id, not
 # a job id, so only the batch groups carry a job id into the label's provenance (per AWS docs).
 _BATCH_EVALUATIONS_PREFIX = "/aws/bedrock-agentcore/evaluations/batch"
-# The key the Logs Insights reader stashes a record's source log stream under, so the score reader
-# can read it without a wider return type. Private: stripped before the record is mapped to a label.
-_LOG_STREAM_KEY = "__agentcore_log_stream__"
+# The key a read stashes a record's source log stream under, so the score reader and the span-group
+# split can read it without a wider return type. Stripped before the record is used.
+_LOG_STREAM_KEY = LOG_STREAM_KEY
 # How long to wait for one Logs Insights query to reach a terminal status before giving up.
 _INSIGHTS_POLL_SECONDS = 2
 _INSIGHTS_MAX_POLLS = 150
@@ -585,7 +589,7 @@ def run_logs_insights(
                     # on the record so the score reader can stamp it into the label's provenance.
                     record[_LOG_STREAM_KEY] = log_stream
             records.append(record)
-    if cross_check and not records and _group_has_events(client, log_group, config, stream):
+    if cross_check and not records and group_has_events(client, log_group, config, stream):
         raise AgentCoreError(
             f"Logs Insights returned no records for {log_group!r} in the window, but the log group "
             "already holds events there — the Insights index is lagging, not empty. Retry shortly."
@@ -593,8 +597,13 @@ def run_logs_insights(
     return records
 
 
-def _group_has_events(
-    client: Any, log_group: str, config: AgentCoreSourceConfig, stream: str | None
+def group_has_events(
+    client: Any,
+    log_group: str,
+    config: AgentCoreSourceConfig,
+    stream: str | None,
+    *,
+    missing_ok: bool = False,
 ) -> bool:
     """Whether ``log_group`` (optionally one ``stream``) has any event in the window.
 
@@ -604,6 +613,8 @@ def _group_has_events(
     page that holds events, so a single empty first page does not mean "no events". A failure to
     run the check **raises** rather than returning ``False``: this check exists to catch an empty
     Insights read that is actually index lag, so failing it open would defeat its whole purpose.
+    With ``missing_ok``, a group or stream that does not exist (``ResourceNotFoundException``)
+    holds no events: a split runtime's group has no ``spans`` stream.
     """
     params: dict[str, Any] = {
         "logGroupName": log_group,
@@ -619,6 +630,8 @@ def _group_has_events(
         try:
             resp = client.filter_log_events(**params)
         except Exception as exc:
+            if missing_ok and _error_code(exc) == "ResourceNotFoundException":
+                return False
             raise AgentCoreError(
                 f"could not cross-check {log_group!r} with FilterLogEvents: {exc}"
             ) from exc
@@ -633,8 +646,21 @@ def _group_has_events(
     )
 
 
+def _error_code(exc: BaseException) -> str | None:
+    """The AWS error code a botocore ``ClientError`` carries, else ``None``."""
+    response = getattr(exc, "response", None)
+    error = response.get("Error") if isinstance(response, dict) else None
+    code = error.get("Code") if isinstance(error, dict) else None
+    return code if isinstance(code, str) else None
+
+
 def read_trace_events(
-    client: Any, log_group: str, config: AgentCoreSourceConfig, trace_id: str
+    client: Any,
+    log_group: str,
+    config: AgentCoreSourceConfig,
+    trace_id: str,
+    *,
+    carry_stream: bool = False,
 ) -> list[dict[str, Any]]:
     """Every record of one trace that ``log_group`` holds in the window, read from the log store.
 
@@ -643,6 +669,8 @@ def read_trace_events(
     batches minutes apart, so the store is the reference for whether an index read is whole. Pages
     to exhaustion (an empty page can carry a ``nextToken``) and dedups by event id. A call that
     fails, or a record that is not a JSON object, raises rather than reading as fewer records.
+    ``carry_stream`` carries each record's log stream on it, for
+    :func:`~calibrated_agent_evaluation.agentcore.span_groups.split_by_stream`.
     """
     trace_filter = require_otel_trace_id(trace_id)
     params: dict[str, Any] = {
@@ -676,6 +704,8 @@ def read_trace_events(
                     f"a FilterLogEvents message on {log_group!r} was not a JSON object; the read "
                     "is refused rather than guessed at"
                 )
+            if carry_stream and isinstance(event.get("logStreamName"), str):
+                record[_LOG_STREAM_KEY] = event["logStreamName"]
             records[str(event.get("eventId") or f"{len(records)}-{index}")] = record
         token = resp.get("nextToken")
         if not token:
@@ -745,22 +775,6 @@ def _read_window(
     return left + right
 
 
-def _service_name(span: dict[str, Any]) -> str | None:
-    return ((span.get("resource") or {}).get("attributes") or {}).get("service.name")
-
-
-def _content_log_groups(span: dict[str, Any]) -> list[str]:
-    # The OTel `aws.log.group.names` convention is a string array, but AgentCore has been observed
-    # to emit a single scalar string; accept both so an array-form attribute cannot crash the read
-    # (a list is unhashable and is the wrong shape for a scalar logGroupName).
-    names = ((span.get("resource") or {}).get("attributes") or {}).get("aws.log.group.names")
-    if isinstance(names, str):
-        return [names]
-    if isinstance(names, list):
-        return [n for n in names if isinstance(n, str) and n]
-    return []
-
-
 def _session_id(span: dict[str, Any]) -> str | None:
     return (span.get("attributes") or {}).get("session.id")
 
@@ -768,10 +782,12 @@ def _session_id(span: dict[str, Any]) -> str | None:
 class LogsInsightsReader:
     """Reads a runtime's traces (and scores) from CloudWatch Logs Insights — the non-Omni path.
 
-    Spans come from the shared ``aws/spans`` group (what Transaction Search writes), filtered to
-    the configured runtime's ``service.name``; content comes from that runtime's own
-    ``otel-rt-logs`` group, discovered from the spans' ``aws.log.group.names`` resource attribute.
-    The converter re-homes the content onto the spans downstream.
+    Spans come from the shared ``aws/spans`` group, filtered to the configured runtime's
+    ``service.name``, and from the ``spans`` stream of the runtime's own log group, merged (see
+    :func:`~calibrated_agent_evaluation.agentcore.span_groups.read_span_groups`); content comes
+    from the runtime's own group's ``otel-rt-logs`` stream. The runtime's group is the config's
+    ``log_group`` when the caller knows it, else it is found from the runtime's service name with
+    ``DescribeLogGroups``. The converter re-homes the content onto the spans downstream.
     """
 
     def __init__(self, clients: AwsClients, config: AgentCoreSourceConfig) -> None:
@@ -781,9 +797,18 @@ class LogsInsightsReader:
         self.started_before_window: list[str] = []
         # The evaluation result groups the last score read skipped, with when each was created.
         self.skipped_score_groups: list[tuple[str, str]] = []
+        # The log groups the last trace read read, in order.
+        self.groups_read: tuple[str, ...] = ()
+        self._runtime_group = config.log_group
 
     def _client(self) -> Any:
         return self._clients.client(_LOGS_SERVICE)
+
+    def runtime_log_group(self) -> str:
+        """The runtime's own log group: the config's, else found once from its service name."""
+        if self._runtime_group is None:
+            self._runtime_group = discover_runtime_log_group(self._client(), self._config.runtime)
+        return self._runtime_group
 
     def read_traces(self) -> Iterator[RawTrace]:
         """Yield each of the runtime's traces that started in the window, with spans and content.
@@ -795,25 +820,22 @@ class LogsInsightsReader:
         self.started_before_window = []
         client = self._client()
         padded = _padded(self._config)
-        spans = [
-            span
-            for span in run_logs_insights(client, _SPANS_LOG_GROUP, padded)
-            if _service_name(span) == self._config.runtime
-        ]
-        if not spans:
-            return
-        content_groups = {g for span in spans for g in _content_log_groups(span)}
+        # Spans are in aws/spans (split telemetry), in the runtime's own group (unified), or in
+        # both (a layout switch, or a Gateway run); content is in the runtime's own group.
+        read = read_span_groups(
+            client,
+            self.runtime_log_group(),
+            padded,
+            service_name=self._config.runtime,
+            cross_check=True,
+        )
+        self.groups_read = read.groups
         logs_by_trace: dict[str, list[dict[str, Any]]] = {}
-        for group in sorted(content_groups):
-            # Per-runtime content group: cross-check an empty read against the otel-rt-logs stream,
-            # since spans without their content would otherwise persist as empty steps.
-            content = run_logs_insights(
-                client, group, padded, cross_check=True, stream="otel-rt-logs"
-            )
-            for record in content:
-                trace_id = record.get("traceId")
-                if isinstance(trace_id, str):
-                    logs_by_trace.setdefault(trace_id, []).append(record)
+        for record in read.content:
+            trace_id = record.get("traceId")
+            if isinstance(trace_id, str):
+                logs_by_trace.setdefault(trace_id, []).append(record)
+        spans = read.spans
         yield from traces_in_window(
             self._group_traces(spans, logs_by_trace),
             self._config.window,

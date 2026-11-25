@@ -95,6 +95,15 @@ before `--since` and ran into the window belongs to the earlier window: it is na
 `[left out]` line and not stored, since this window would hold it without its first tool calls.
 Ingest a window that starts before it to store it whole.
 
+The Logs Insights reader reads the runtime's spans from two places, since AgentCore writes them to
+one or the other by the runtime's telemetry layout: the shared `aws/spans` group, and the `spans`
+stream of the runtime's own group, `/aws/bedrock-agentcore/runtimes/<runtime id>-<endpoint>`, the
+default for agents created since July 2026. It merges the two, so a runtime that switched layouts
+inside the window, or a run whose Gateway spans stay in `aws/spans`, reads as one set of traces.
+It finds the runtime's group from `--runtime` with `logs:DescribeLogGroups`, and stops if no group
+or more than one group matches. A window that held no trace says so on a `[read]` line naming
+the groups it read.
+
 The ingest reads the window once its telemetry has settled:
 `CALIBRATED_AGENT_EVALUATION_AGENTCORE_SETTLE_SECONDS` after `--until`, 300 by default. It waits
 for a window that ended less than that long ago, and refuses at once a window that cannot settle

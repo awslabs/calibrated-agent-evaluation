@@ -385,6 +385,8 @@ def _ingest_agentcore(
         "result for this window"
         for group, created in getattr(source, "skipped_score_groups", ())
     )
+    if not report.results:
+        lines.append(_empty_window_line(config, getattr(source, "groups_read", ())))
     if lines:
         outcome = dataclasses.replace(outcome, summary=outcome.summary + "\n" + "\n".join(lines))
     window = (str(config.window.start), str(config.window.end))
@@ -433,6 +435,24 @@ def _record_left_out(
         "refuses this root as a development root until a later ingest stores them"
     )
     return dataclasses.replace(outcome, summary=f"{outcome.summary}\n{line}")
+
+
+def _empty_window_line(config: object, groups: tuple[str, ...]) -> str:
+    """The line for a window that held no trace, naming where it was read.
+
+    So "no traffic" and "read the wrong place" can be told apart.
+    """
+    runtime = getattr(config, "runtime", "?")
+    if groups:
+        where = "read from " + " and ".join(groups)
+    elif getattr(config, "omni", False):
+        where = "read through CloudWatch Omni"
+    else:
+        where = "read"
+    return (
+        f"  [read] no trace of runtime {runtime} in the window; {where}. Check that --runtime is "
+        "the runtime's service.name and that the agent ran in the window"
+    )
 
 
 def _require_project(source: object, project: str) -> None:

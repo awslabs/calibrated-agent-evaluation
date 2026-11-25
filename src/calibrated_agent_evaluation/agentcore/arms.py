@@ -33,6 +33,7 @@ from calibrated_agent_evaluation.agentcore.errors import (
     AgentCoreArmsReadChanged,
     AgentCoreMixedArm,
 )
+from calibrated_agent_evaluation.agentcore.span_groups import SHARED_SPANS_GROUP
 from calibrated_agent_evaluation.normalize.otlp_json import attributes, iter_spans
 
 if TYPE_CHECKING:
@@ -61,7 +62,6 @@ ARM_VARIANT_ATTRIBUTE = "aws.agentcore.gateway.routing_experiment_variant_name"
 _ARMS: frozenset[str] = frozenset({"C", "T1"})
 _SERVER_KINDS: frozenset[object] = frozenset({"SERVER", "SPAN_KIND_SERVER", 2})
 _INVOCATIONS_ROUTE = "/invocations"
-_SPANS_LOG_GROUP = "aws/spans"
 _GATEWAY_CAUSE = (
     "Only agents built on BedrockAgentCoreApp and invoked through a Gateway that routes the A/B "
     "test carry them"
@@ -809,5 +809,11 @@ class RawTraceLog:
         }
 
     def groups_read(self) -> tuple[str, ...]:
-        """``aws/spans`` and the log groups the spans read so far name, sorted."""
-        return tuple(sorted({_SPANS_LOG_GROUP, *(g for k in self.kept for g in k.log_groups)}))
+        """The log groups the read reached, sorted.
+
+        The groups the wrapped reader read (``aws/spans`` and the runtime's own group, see
+        :mod:`~calibrated_agent_evaluation.agentcore.span_groups`), with any other group the spans
+        read so far name. A reader that reports none (the Omni reader) counts as ``aws/spans``.
+        """
+        read = tuple(getattr(self._reader, "groups_read", ())) or (SHARED_SPANS_GROUP,)
+        return tuple(sorted({*read, *(g for k in self.kept for g in k.log_groups)}))

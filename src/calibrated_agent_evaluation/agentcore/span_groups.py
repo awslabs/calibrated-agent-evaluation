@@ -1,0 +1,390 @@
+# Copyright Amazon.com, Inc. or its affiliates. All Rights Reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+"""Where an AgentCore runtime's spans are written, and one read over every group that holds them.
+
+AgentCore writes a runtime's spans to one of two places, depending on the runtime's telemetry
+layout:
+
+- **split**: the shared ``aws/spans`` log group, where CloudWatch Transaction Search writes every
+  service's spans;
+- **unified** (the default for agents created since July 2026): the ``spans`` log stream of the
+  runtime's own log group, ``/aws/bedrock-agentcore/runtimes/<runtime id>-<endpoint>``.
+
+The runtime's message content (its ``otel-rt-logs`` stream) is in its own group in both layouts.
+A runtime that switched layouts has spans in both groups, since a switch moves no span already
+written, and a run that calls tools through an AgentCore Gateway has the Gateway's and the Policy
+engine's spans in ``aws/spans`` while the agent's own spans are in its group. So a reader that
+wants a runtime's spans reads both groups and merges them.
+
+The API, for every reader of a runtime's spans:
+
+- :func:`runtime_log_group` / :func:`runtime_log_group_for_arn` name the runtime's own group when
+  the caller knows the runtime (its id or ARN, and the endpoint);
+- :func:`discover_runtime_log_group` finds it from the ``service.name`` a window read is given
+  (``<agent name>.<endpoint>``), and refuses when no group or more than one group matches;
+- :func:`read_span_groups` reads both groups through Logs Insights (a window read, or one trace
+  by id) and :func:`read_span_groups_from_store` reads one trace from both groups' log store with
+  ``FilterLogEvents``; each returns a :class:`SpanGroupRead`: the spans merged and deduplicated by
+  ``(traceId, spanId)``, the content records, and the groups read, in order;
+- :func:`split_by_stream` and :func:`merge_spans` are the two steps those reads share, for a
+  caller that reads the groups itself.
+
+``aws/spans`` stays the only group for the spans a Gateway writes about itself (its Policy
+decisions), since those never go to a runtime's group.
+"""
+
+from __future__ import annotations
+
+import re
+from collections.abc import Iterable
+from dataclasses import dataclass, field
+from typing import TYPE_CHECKING, Any
+
+from calibrated_agent_evaluation.agentcore.errors import (
+    AgentCoreError,
+    AgentCoreLogGroupUnresolved,
+    AgentCoreSettlingLag,
+)
+
+if TYPE_CHECKING:
+    from calibrated_agent_evaluation.agentcore.sources import AgentCoreSourceConfig
+
+__all__ = [
+    "CONTENT_STREAM",
+    "LOG_STREAM_KEY",
+    "RUNTIME_LOG_GROUP_PREFIX",
+    "SHARED_SPANS_GROUP",
+    "SPANS_STREAM",
+    "SpanGroupRead",
+    "discover_runtime_log_group",
+    "is_runtime_log_group",
+    "merge_spans",
+    "read_span_groups",
+    "read_span_groups_from_store",
+    "runtime_log_group",
+    "runtime_log_group_for_arn",
+    "split_by_stream",
+]
+
+#: The shared group CloudWatch Transaction Search writes every service's spans to.
+SHARED_SPANS_GROUP = "aws/spans"
+#: Every runtime's own log group is under this prefix, named ``<runtime id>-<endpoint>``.
+RUNTIME_LOG_GROUP_PREFIX = "/aws/bedrock-agentcore/runtimes/"
+#: The stream of a runtime's own group that holds its spans under unified telemetry.
+SPANS_STREAM = "spans"
+#: The stream of a runtime's own group that holds its message content records.
+CONTENT_STREAM = "otel-rt-logs"
+
+# The runtime id and endpoint-name shapes of ``runtime.AGENT_RUNTIME_ARN`` and
+# ``runtime.ENDPOINT_NAME`` (a test keeps them in step); kept here so the name checks import on a
+# bare install.
+_RUNTIME_ID = "[a-zA-Z][a-zA-Z0-9_]{0,47}-[a-zA-Z0-9]{10}"
+_ENDPOINT = "[a-zA-Z][a-zA-Z0-9_]{0,47}"
+_RUNTIME_GROUP = re.compile(re.escape(RUNTIME_LOG_GROUP_PREFIX) + f"({_RUNTIME_ID})-({_ENDPOINT})")
+#: The key a read carries each record's log stream under, for :func:`split_by_stream` (and the
+#: score reader's job id). The split removes it; nothing else should rely on it.
+LOG_STREAM_KEY = "__agentcore_log_stream__"
+_DISCOVERY_MAX_PAGES = 100
+
+
+@dataclass(frozen=True)
+class SpanGroupRead:
+    """What one read of a runtime's span groups found.
+
+    Attributes:
+        spans: The span records, from ``aws/spans`` first and then the runtime's own ``spans``
+            stream, each ``(traceId, spanId)`` once.
+        content: The runtime's ``otel-rt-logs`` content records, from its own group and from any
+            other content group the spans name.
+        groups: The log groups read, in the order they were read.
+    """
+
+    spans: list[dict[str, Any]] = field(default_factory=list)
+    content: list[dict[str, Any]] = field(default_factory=list)
+    groups: tuple[str, ...] = ()
+
+
+def runtime_log_group(runtime_id: str, endpoint: str) -> str:
+    """The runtime's own log group, ``/aws/bedrock-agentcore/runtimes/<runtime id>-<endpoint>``.
+
+    Raises:
+        AgentCoreError: The runtime id or the endpoint name is not one AgentCore accepts, so the
+            name would point at no group or at the wrong one.
+    """
+    name = f"{RUNTIME_LOG_GROUP_PREFIX}{runtime_id}-{endpoint}"
+    if not is_runtime_log_group(name):
+        raise AgentCoreError(
+            f"runtime id {runtime_id!r} and endpoint {endpoint!r} do not name a runtime log group: "
+            "the id is <agent name>-<10 letters or digits> and the endpoint a letter followed by "
+            "letters, digits or underscores, as GetAgentRuntime and the runtime's ARN give them"
+        )
+    return name
+
+
+def runtime_log_group_for_arn(runtime_arn: str, qualifier: str) -> str:
+    """The log group of the runtime ``runtime_arn`` names, on endpoint ``qualifier``.
+
+    Raises:
+        AgentCoreError: ``runtime_arn`` is not an AgentCore runtime ARN, or ``qualifier`` is not
+            an endpoint name.
+    """
+    from calibrated_agent_evaluation.agentcore.runtime import AGENT_RUNTIME_ARN
+
+    if not re.fullmatch(AGENT_RUNTIME_ARN, runtime_arn):
+        raise AgentCoreError(
+            f"{runtime_arn!r} is not an AgentCore runtime ARN "
+            "(arn:aws:bedrock-agentcore:<region>:<account>:runtime/<runtime id>), so the runtime's "
+            "log group can't be named from it; pass the ARN the runtime was invoked with"
+        )
+    return runtime_log_group(runtime_arn.rsplit("/", 1)[-1], qualifier)
+
+
+def is_runtime_log_group(name: str) -> bool:
+    """Whether ``name`` has the shape of a runtime's own log group."""
+    return _RUNTIME_GROUP.fullmatch(name) is not None
+
+
+def discover_runtime_log_group(client: Any, service_name: str) -> str:
+    """Find the log group of the runtime whose spans carry ``service_name``.
+
+    A runtime's spans carry ``service.name`` ``<agent name>.<endpoint>``, and its group is
+    ``/aws/bedrock-agentcore/runtimes/<agent name>-<10 characters>-<endpoint>``. The groups under
+    that prefix are listed with ``DescribeLogGroups`` (``client`` is a CloudWatch Logs client),
+    and exactly one must match.
+
+    Raises:
+        AgentCoreLogGroupUnresolved: ``service_name`` is not ``<agent name>.<endpoint>``, no group
+            matches it, or more than one does (a runtime deleted and created again under the same
+            name leaves its old group behind), since reading the wrong group, or none, would
+            report a window with traffic as empty.
+    """
+    agent, _, endpoint = service_name.rpartition(".")
+    if not re.fullmatch(r"[^\s/*]+", agent) or not re.fullmatch(_ENDPOINT, endpoint):
+        raise AgentCoreLogGroupUnresolved(
+            f"--runtime {service_name!r} is not the runtime's service.name, "
+            "<agent name>.<endpoint> (for example orderbot.DEFAULT), so its log group can't be "
+            "found"
+        )
+    prefix = f"{RUNTIME_LOG_GROUP_PREFIX}{agent}-"
+    shape = re.compile(re.escape(prefix) + "[a-zA-Z0-9]{10}-" + re.escape(endpoint))
+    matches: list[str] = []
+    token: str | None = None
+    for _ in range(_DISCOVERY_MAX_PAGES):
+        params: dict[str, Any] = {"logGroupNamePrefix": prefix}
+        if token:
+            params["nextToken"] = token
+        try:
+            response = client.describe_log_groups(**params)
+        except Exception as exc:
+            raise AgentCoreError(
+                f"could not list the log groups under {prefix}* to find the runtime's own group: "
+                f"{exc}"
+            ) from exc
+        matches.extend(
+            name
+            for group in response.get("logGroups", [])
+            if isinstance(name := group.get("logGroupName"), str) and shape.fullmatch(name)
+        )
+        token = response.get("nextToken")
+        if not token:
+            break
+    else:
+        raise AgentCoreError(
+            f"DescribeLogGroups paged past {_DISCOVERY_MAX_PAGES} pages under {prefix}*; refusing "
+            "rather than looping"
+        )
+    if not matches:
+        raise AgentCoreLogGroupUnresolved(
+            f"no log group under {prefix}* is for endpoint {endpoint!r}, so runtime "
+            f"{service_name!r} has written no telemetry this account can read. Check that "
+            "--runtime is the runtime's service.name (<agent name>.<endpoint>) and that --region "
+            "is the runtime's region"
+        )
+    if len(matches) > 1:
+        raise AgentCoreLogGroupUnresolved(
+            f"{len(matches)} log groups match runtime {service_name!r} "
+            f"({', '.join(sorted(matches))}): a runtime created again under the same name leaves "
+            "its old group behind, and reading the wrong one would miss the runtime's spans. Read "
+            "the window through --omni, or remove the old runtime's group if it is no longer "
+            "needed"
+        )
+    return matches[0]
+
+
+def split_by_stream(records: Iterable[Any]) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """Split one runtime group's records into ``(spans, content)`` by the stream each came from.
+
+    Each record carries its log stream (the read adds it); the ``spans`` stream's records are
+    spans and the ``otel-rt-logs`` stream's are content. A record from any other stream (the
+    runtime's application logs) is neither. Both kinds carry ``traceId`` and ``spanId``, so a
+    record is never told apart by its fields.
+
+    Raises:
+        AgentCoreError: A record is not a JSON object, or does not say which stream it came from.
+    """
+    spans: list[dict[str, Any]] = []
+    content: list[dict[str, Any]] = []
+    for record in records:
+        if not isinstance(record, dict):
+            raise AgentCoreError(
+                "a record in a runtime's log group is not a JSON object; the read is refused "
+                "rather than guessed at"
+            )
+        record = dict(record)
+        stream = record.pop(LOG_STREAM_KEY, None)
+        if not isinstance(stream, str):
+            raise AgentCoreError(
+                "a record in a runtime's log group came back without its log stream, so it can't "
+                "be told to be a span or a content record; the read is refused"
+            )
+        if stream == SPANS_STREAM:
+            spans.append(record)
+        elif stream == CONTENT_STREAM:
+            content.append(record)
+    return spans, content
+
+
+def merge_spans(*reads: Iterable[Any]) -> list[dict[str, Any]]:
+    """The spans of every read, in order, each ``(traceId, spanId)`` once.
+
+    A span written to both groups (a window that crosses a layout switch can hold one twice) is
+    kept as first read. A span without both ids is kept as it is.
+
+    Raises:
+        AgentCoreError: A record is not a JSON object.
+    """
+    seen: set[tuple[str, str]] = set()
+    merged: list[dict[str, Any]] = []
+    for read in reads:
+        for span in read:
+            if not isinstance(span, dict):
+                raise AgentCoreError(
+                    "a span record is not a JSON object; the read is refused rather than guessed at"
+                )
+            key = (span.get("traceId"), span.get("spanId"))
+            if isinstance(key[0], str) and isinstance(key[1], str):
+                if key in seen:
+                    continue
+                seen.add((key[0], key[1]))
+            merged.append(span)
+    return merged
+
+
+def _named_content_groups(spans: list[dict[str, Any]], runtime_group: str) -> list[str]:
+    """The other content groups the spans name in ``aws.log.group.names``, sorted."""
+    named: set[str] = set()
+    for span in spans:
+        names = ((span.get("resource") or {}).get("attributes") or {}).get("aws.log.group.names")
+        if isinstance(names, str):
+            named.add(names)
+        elif isinstance(names, list):
+            named.update(n for n in names if isinstance(n, str) and n)
+    named.discard(runtime_group)
+    return sorted(named)
+
+
+def _service_name(span: dict[str, Any]) -> str | None:
+    return ((span.get("resource") or {}).get("attributes") or {}).get("service.name")
+
+
+def read_span_groups(
+    client: Any,
+    runtime_group: str,
+    config: AgentCoreSourceConfig,
+    *,
+    service_name: str | None = None,
+    trace_id: str | None = None,
+    cross_check: bool = False,
+) -> SpanGroupRead:
+    """Read a runtime's spans and content over ``config.window`` from both groups, Logs Insights.
+
+    Reads ``aws/spans`` (keeping only the spans whose ``service.name`` is ``service_name``, when
+    given, since that group holds every service's), then the runtime's own group once, splitting
+    its records by stream (:func:`split_by_stream`), then any other content group the spans name.
+    With ``trace_id`` every query filters to that one trace.
+
+    With ``cross_check`` (a window read), an empty read is checked against the log store, because
+    the Logs Insights index lags it: a read that found no record at all while the runtime's
+    ``spans`` stream holds events, or found spans and no content while its ``otel-rt-logs``
+    stream holds events, raises :class:`AgentCoreSettlingLag` to retry, rather than reading as no
+    traffic or as spans without their content. A stream that does not exist (a split runtime has
+    no ``spans`` stream) holds no events.
+
+    Raises:
+        AgentCoreError: A query failed, a record could not be read, or (as
+            :class:`AgentCoreSettlingLag`) the index has not caught up with the log store.
+    """
+    from calibrated_agent_evaluation.agentcore.readers import run_logs_insights
+
+    shared = run_logs_insights(client, SHARED_SPANS_GROUP, config, trace_id=trace_id)
+    if service_name is not None:
+        shared = [s for s in shared if isinstance(s, dict) and _service_name(s) == service_name]
+    own = run_logs_insights(client, runtime_group, config, trace_id=trace_id, carry_stream=True)
+    own_spans, content = split_by_stream(own)
+    spans = merge_spans(shared, own_spans)
+    groups = [SHARED_SPANS_GROUP, runtime_group]
+    for group in _named_content_groups(spans, runtime_group):
+        content.extend(
+            run_logs_insights(
+                client,
+                group,
+                config,
+                trace_id=trace_id,
+                cross_check=cross_check,
+                stream=CONTENT_STREAM,
+            )
+        )
+        groups.append(group)
+    if cross_check:
+        _refuse_if_index_behind(client, runtime_group, config, spans=spans, content=content)
+    return SpanGroupRead(spans=spans, content=content, groups=tuple(groups))
+
+
+def _refuse_if_index_behind(
+    client: Any,
+    runtime_group: str,
+    config: AgentCoreSourceConfig,
+    *,
+    spans: list[dict[str, Any]],
+    content: list[dict[str, Any]],
+) -> None:
+    from calibrated_agent_evaluation.agentcore.readers import group_has_events
+
+    if not spans and not content:
+        stream = SPANS_STREAM
+    elif spans and not content:
+        stream = CONTENT_STREAM
+    else:
+        return
+    if group_has_events(client, runtime_group, config, stream, missing_ok=True):
+        raise AgentCoreSettlingLag(
+            f"Logs Insights returned no record from the {stream!r} stream of {runtime_group!r} in "
+            "the window, but the log store already holds events there: the Insights index is "
+            "lagging, not empty. Retry shortly"
+        )
+
+
+def read_span_groups_from_store(
+    client: Any, runtime_group: str, config: AgentCoreSourceConfig, trace_id: str
+) -> SpanGroupRead:
+    """Read one trace's spans and content from both groups' log store, with ``FilterLogEvents``.
+
+    The store is the reference for whether a Logs Insights read of the trace is whole: the index
+    serves a run's records in batches minutes apart. Same groups, merge and split as
+    :func:`read_span_groups`.
+
+    Raises:
+        AgentCoreError: A call failed, or a record could not be read.
+    """
+    from calibrated_agent_evaluation.agentcore.readers import read_trace_events
+
+    shared = read_trace_events(client, SHARED_SPANS_GROUP, config, trace_id)
+    own = read_trace_events(client, runtime_group, config, trace_id, carry_stream=True)
+    own_spans, content = split_by_stream(own)
+    spans = merge_spans(shared, own_spans)
+    groups = [SHARED_SPANS_GROUP, runtime_group]
+    for group in _named_content_groups(spans, runtime_group):
+        content.extend(read_trace_events(client, group, config, trace_id))
+        groups.append(group)
+    return SpanGroupRead(spans=spans, content=content, groups=tuple(groups))

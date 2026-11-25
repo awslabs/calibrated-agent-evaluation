@@ -208,6 +208,14 @@ class AgentCoreSettlingLag(AgentCoreError):
     """
 
 
+class AgentCoreLogGroupUnresolved(AgentCoreError):
+    """A runtime's own log group could not be found, or more than one group matched it.
+
+    Under unified telemetry a runtime's spans are only in its own group, so reading no group, or
+    the wrong one, would report a window with traffic as empty. Refused, naming what was listed.
+    """
+
+
 class AgentCoreMixedSession(AgentCoreError):
     """A single trace carries more than one ``session.id``.
 

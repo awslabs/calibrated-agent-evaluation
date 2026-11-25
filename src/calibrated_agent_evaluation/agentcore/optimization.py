@@ -65,9 +65,11 @@ AUDIT_READ_OPERATIONS: frozenset[Operation] = frozenset(
 # The trace reads the AgentCore ingest's readers make on the paths the audit uses. The ingest
 # exports no such list and builds no guard of its own, so the audit holds it. The Omni session
 # stop is easy to miss: the ingest calls it in a ``finally`` that swallows errors, so a list
-# without it fails no read and leaves the session open.
+# without it fails no read and leaves the session open. DescribeLogGroups finds the runtime's own
+# log group (span_groups.discover_runtime_log_group).
 INGEST_READ_OPERATIONS: frozenset[Operation] = frozenset(
     {
+        ("logs", "DescribeLogGroups"),
         ("logs", "StartQuery"),
         ("logs", "GetQueryResults"),
         ("logs", "FilterLogEvents"),
