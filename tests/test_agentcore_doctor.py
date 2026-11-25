@@ -628,14 +628,30 @@ def test_a_missing_span_log_group_fails_with_a_next_step() -> None:
     assert result.next_step
 
 
-def test_an_inactive_or_missing_omni_domain_fails() -> None:
-    def omni(items: list[dict[str, Any]]) -> CheckResult:
-        account = Account().respond("cloudwatchomni", "list_domains", {"items": items})
-        (result,) = account.run(_target(), checks=(OmniDomainCheck(),)).results
-        return result
+def _omni(items: list[dict[str, Any]], **target: Any) -> CheckResult:
+    account = Account().respond("cloudwatchomni", "list_domains", {"items": items})
+    (result,) = account.run(_target(**target), checks=(OmniDomainCheck(),)).results
+    account.stub("cloudwatchomni").assert_no_pending_responses()
+    return result
 
-    assert omni([_domain()]).status == "pass"
-    assert omni([_domain("other")]).status == "fail"
+
+def test_an_inactive_or_missing_omni_domain_fails() -> None:
+    assert _omni([_domain()]).status == "pass"
+    assert _omni([_domain("other")]).status == "fail"
+    assert _omni([_domain(status="CREATING")]).status == "fail"
+
+
+@pytest.mark.parametrize("named", ["nl-sql-agent", None])
+def test_an_empty_omni_domain_listing_is_unknown_not_a_failure(named: str | None) -> None:
+    # Seen live: ListDomains answered an empty list (HTTP 200) in an account where Omni reads
+    # worked, since they read the default telemetry and name no domain. Telling the two apart
+    # would take a billed query, which the doctor never makes.
+    result = _omni([], omni_domain=named)
+
+    assert result.status == "unknown"
+    assert result.observed == f"no Omni domain listed in {_REGION}; Omni reads may still work"
+    assert result.next_step is not None
+    assert "no Omni domain listed; Omni reads may still work" in result.next_step
 
 
 def test_a_non_pass_result_without_a_next_step_is_rejected() -> None:

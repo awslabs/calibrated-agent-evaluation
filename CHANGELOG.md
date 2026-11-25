@@ -251,6 +251,9 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   where the endpoint's spans land, read with `logs:DescribeLogStreams` on that group (now granted
   by `infra/agentcore-live-test-role.yaml`): the group's `spans` stream (unified telemetry) or
   `aws/spans` (split). It passed when any group existed under the runtime's id, for any endpoint.
+- `calibrated-agent-evaluation doctor --agentcore` reports an empty CloudWatch Omni domain listing
+  as unknown ("no Omni domain listed; Omni reads may still work"). It failed the check, though Omni
+  reads name no domain and worked in an account that listed none.
 
 ## [0.1.0] - 2026-11-24
 

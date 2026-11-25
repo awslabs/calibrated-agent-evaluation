@@ -168,7 +168,10 @@ spans. For the endpoint, `--endpoint` (`DEFAULT` unless you name another), it pa
 endpoint's own log group, `/aws/bedrock-agentcore/runtimes/<runtime id>-<endpoint>`, exists and is
 the one group the ingest finds from the runtime's service name, and it says where the endpoint's
 spans land: in the `spans` stream of that group (unified telemetry), or in `aws/spans` when the
-group has no `spans` stream (split). The ingest reads both. Each check prints pass, fail or unknown
+group has no `spans` stream (split). The ingest reads both. An Omni read queries the account's
+default telemetry and names no domain, so when `ListDomains` lists no domain at all the Omni check
+is unknown ("no Omni domain listed; Omni reads may still work"), not failed; telling the two apart
+would take a billed query. Each check prints pass, fail or unknown
 with the next step; `--explain` adds what it observed. Every call is
 read-only: the command makes no other call and changes no setting, including the ones it reports. It exits 0 only when every check passes. `--runtime` takes the runtime's name or
 its id. `--runtime` and `--omni-domain` are

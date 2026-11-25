@@ -454,7 +454,12 @@ def _raise_aws_cause(exc: AgentCoreError) -> None:
 
 
 class OmniDomainCheck:
-    """A CloudWatch Omni domain is active."""
+    """A CloudWatch Omni domain is active.
+
+    The Omni reads query the account's default telemetry and name no domain, and an account they
+    work in can list none, so an empty listing is unknown, not a failure. Telling it apart would
+    take a billed query, which the doctor never sends.
+    """
 
     name: ClassVar[str] = "omni_domain"
     operations: ClassVar[frozenset[Operation]] = frozenset({("cloudwatchomni", "ListDomains")})
@@ -462,6 +467,17 @@ class OmniDomainCheck:
     def run(self, clients: AwsClients, target: DoctorTarget) -> CheckResult:
         """Find the named domain (or any domain) across all pages."""
         domains = list(_pages(clients.client("cloudwatchomni"), "list_domains", "items"))
+        if not domains:
+            return CheckResult(
+                name=self.name,
+                status="unknown",
+                observed=f"no Omni domain listed in {target.region}; Omni reads may still work",
+                next_step=(
+                    "no Omni domain listed; Omni reads may still work, since they read the "
+                    "account's default telemetry and name no domain: try a read with --omni (each "
+                    "query is billed)"
+                ),
+            )
         wanted = [d for d in domains if target.omni_domain in (None, d.get("name"))]
         active = [d for d in wanted if d.get("status") == "ACTIVE"]
         if active:
