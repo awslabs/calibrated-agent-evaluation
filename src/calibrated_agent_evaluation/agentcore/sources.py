@@ -23,6 +23,7 @@ from calibrated_agent_evaluation._model import CalibratedAgentEvaluationModel
 from calibrated_agent_evaluation.agentcore.adot import adot_to_otlp, agent_spans_missing
 from calibrated_agent_evaluation.agentcore.errors import (
     AgentCoreContentMissing,
+    AgentCoreCountShortfall,
     AgentCoreError,
     AgentCoreIndexingTooLow,
     AgentCoreMixedSession,
@@ -367,6 +368,14 @@ class AgentCoreReader(Protocol):
         ...
 
 
+@dataclass(frozen=True)
+class _WindowRead:
+    """One read of a window: its traces, and the ids the Omni read was short of, if any."""
+
+    raws: list[RawTrace]
+    missing: tuple[str, ...] = ()
+
+
 class AgentCoreTraceSource:
     """A read-only :class:`~calibrated_agent_evaluation.backends.base.TraceSource` for AgentCore.
 
@@ -401,8 +410,9 @@ class AgentCoreTraceSource:
         settle policy takes as final (the lag was lowered) is read again until two reads agree and
         every trace is whole (see :meth:`SettlePolicy.read_until_settled`). When the re-reads stop
         first, the last read is final: each whole trace is yielded, each trace still incomplete is
-        yielded as an error naming why, and ``young_note`` says the window was young and when to
-        read it again, so an empty young window reads as one, not as a window with no traffic.
+        yielded as an error naming why, as is each trace an Omni read was still short of, and
+        ``young_note`` says the window was young and when to read it again, so an empty young
+        window reads as one, not as a window with no traffic.
         """
         # Wait for the window's writes to settle (bounded); a window too recent to settle in time
         # raises before any trace is yielded, so a partial trace is never ingested.
@@ -411,11 +421,9 @@ class AgentCoreTraceSource:
         self._settle.wait_for_window(window)
         # The reader raises before its first yield when the account is unreachable or the read is
         # incomplete (partial/truncated/indexing), so those propagate out of pull untouched.
-        read = self._settle.read_until_settled(
-            window, lambda: list(self._reader.read_traces()), self._check_read
-        )
+        read = self._settle.read_until_settled(window, self._read_window, self._check_read)
         if read.settled:
-            for raw in read.value:
+            for raw in read.value.raws:
                 yield self._to_source_trace(raw)
             return
         rerun = self._settle.rerun_advice(window)
@@ -424,7 +432,7 @@ class AgentCoreTraceSource:
             "than one read of it is final, and it had not settled when its re-reads stopped "
             f"({read.reads} reads over {read.rereads_seconds:g}s): {read.reason}; {rerun}"
         )
-        for raw in read.value:
+        for raw in read.value.raws:
             pending = self._pending(raw)
             if pending is None:
                 yield self._to_source_trace(raw)
@@ -436,18 +444,52 @@ class AgentCoreTraceSource:
                         f"stored; {rerun}"
                     ),
                 )
+        for trace_id in read.value.missing:
+            yield SourceTrace(
+                source_id=trace_id,
+                error=(
+                    f"trace {trace_id!r} is in Logs Insights' count of the window and was not yet "
+                    "in the Omni read when the young window's re-reads stopped, so it was not "
+                    f"stored; {rerun}"
+                ),
+            )
 
-    def _check_read(self, raws: list[RawTrace]) -> tuple[tuple[Any, ...], str | None]:
+    def _read_window(self) -> _WindowRead:
+        """One read of the window, with any trace the Omni read was short of Logs Insights' count.
+
+        Omni's copy of a young window can trail the log groups by minutes, so while the window is
+        young a shortfall is a read that has not settled, read again, and a read the settle policy
+        takes as final is refused for it (:class:`AgentCoreCountShortfall`).
+        """
+        try:
+            return _WindowRead(list(self._reader.read_traces()))
+        except AgentCoreCountShortfall as exc:
+            if not self._settle.is_young(self._config.window):
+                raise
+            return _WindowRead(list(exc.traces), exc.missing)
+
+    def _check_read(self, read: _WindowRead) -> tuple[tuple[Any, ...], str | None]:
         """A read's signature, and why it is not yet whole (``None`` when it is).
 
         The signature is each trace's id with its span and content-record counts, so a trace still
-        arriving changes it. A read is not whole while it holds no trace (a window read this soon
-        cannot tell no traffic from telemetry that has not landed), or while one of its traces is
-        not (:meth:`_pending`).
+        arriving changes it, with the traces the Omni read was short of. A read is not whole while
+        the Omni read is short of Logs Insights' count, while it holds no trace (a window read this
+        soon cannot tell no traffic from telemetry that has not landed), or while one of its traces
+        is not (:meth:`_pending`).
         """
-        signature = tuple(
-            sorted((raw.trace_id, len(raw.span_records), len(raw.log_records)) for raw in raws)
+        raws = read.raws
+        signature = (
+            tuple(
+                sorted((raw.trace_id, len(raw.span_records), len(raw.log_records)) for raw in raws)
+            ),
+            read.missing,
         )
+        if read.missing:
+            shown = ", ".join(read.missing[:5]) + (", ..." if len(read.missing) > 5 else "")
+            return signature, (
+                f"the Omni read was {len(read.missing)} trace(s) short of the ones Logs Insights "
+                f"holds for the window ({shown})"
+            )
         if not raws:
             return signature, (
                 f"no trace of runtime {self._config.runtime!r} had been read; check that "
@@ -466,7 +508,7 @@ class AgentCoreTraceSource:
         by its own reason.
         """
         if raw.awaiting_root:
-            return f"trace {raw.trace_id!r}'s root span had not been read"
+            return f"the root span of trace {raw.trace_id!r} had not been read"
         if raw.incomplete is not None:
             return None
         if agent_spans_missing(raw.span_records):

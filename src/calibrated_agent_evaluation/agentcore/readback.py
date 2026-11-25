@@ -23,6 +23,7 @@ from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING, Any
 
 from calibrated_agent_evaluation.agentcore.errors import (
+    AgentCoreCountShortfall,
     AgentCoreError,
     AgentCoreNoPassDirection,
     AgentCoreScoreIncomplete,
@@ -175,15 +176,26 @@ class _SessionRecorder:
         self.ended = {}
         self.held_back = 0
         self.read_ids = set()
-        for raw in self._reader.read_traces():
-            self.read_ids.add(raw.trace_id)
-            sessions = {s for s in raw.session_ids if s.strip()}
-            if sessions & self._excluded:
-                self.held_back += 1
-                continue
-            self.sessions[raw.trace_id] = sessions
-            self.ended[raw.trace_id] = _last_end(raw.span_records)
-            yield raw
+        try:
+            for raw in self._reader.read_traces():
+                if self._note(raw):
+                    yield raw
+        except AgentCoreCountShortfall as exc:
+            # A young window's source takes the traces an Omni read short of Logs Insights' count
+            # did return: they are noted and held back as any read's are.
+            kept = [raw for raw in exc.traces if self._note(raw)]
+            raise AgentCoreCountShortfall(str(exc), traces=kept, missing=exc.missing) from exc
+
+    def _note(self, raw: RawTrace) -> bool:
+        """Note ``raw``, and whether it is the agent's traffic rather than one of the library's."""
+        self.read_ids.add(raw.trace_id)
+        sessions = {s for s in raw.session_ids if s.strip()}
+        if sessions & self._excluded:
+            self.held_back += 1
+            return False
+        self.sessions[raw.trace_id] = sessions
+        self.ended[raw.trace_id] = _last_end(raw.span_records)
+        return True
 
     def read_scores(self) -> Iterator[dict[str, Any]]:
         return iter(())

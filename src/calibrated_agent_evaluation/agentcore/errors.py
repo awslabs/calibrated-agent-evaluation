@@ -5,6 +5,9 @@
 
 from __future__ import annotations
 
+from collections.abc import Sequence
+from typing import Any
+
 from calibrated_agent_evaluation._errors import (
     CalibratedAgentEvaluationDataError,
     MissingExtraError,
@@ -23,6 +26,7 @@ __all__ = [
     "AgentCoreBlankAssertion",
     "AgentCoreContentMissing",
     "AgentCoreContentUnserializable",
+    "AgentCoreCountShortfall",
     "AgentCoreDevelopmentInputMissing",
     "AgentCoreDevelopmentSourceChanged",
     "AgentCoreDevelopmentSourceUnread",
@@ -182,6 +186,20 @@ class AgentCorePartialResult(AgentCoreError):
     The rows are an unknown subset of the match, so returning them would under-count silently.
     Refused rather than returned.
     """
+
+
+class AgentCoreCountShortfall(AgentCorePartialResult):
+    """An Omni window read returned fewer traces than Logs Insights holds for the same window.
+
+    ``traces`` are the traces the Omni read did return and ``missing`` the ids of the ones it did
+    not, so a source re-reading a young window, whose copy in Omni can still be catching up, can
+    take the shortfall as not settled yet rather than as the final answer.
+    """
+
+    def __init__(self, message: str, *, traces: Sequence[Any] = (), missing: Sequence[str] = ()):
+        super().__init__(message)
+        self.traces = tuple(traces)
+        self.missing = tuple(missing)
 
 
 class AgentCoreTruncatedResult(AgentCoreError):

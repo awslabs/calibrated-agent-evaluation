@@ -36,6 +36,7 @@ from calibrated_agent_evaluation.agentcore.sources import (
     MAX_RUN_ENV_VAR,
     AgentCoreSourceConfig,
     AgentCoreTraceSource,
+    RawTrace,
     TimeWindow,
     build_omni_sql,
     max_run_seconds,
@@ -533,6 +534,109 @@ def test_a_young_window_whose_first_read_is_empty_is_read_again(kind: str, tmp_p
     assert report.ingested == 1
     assert report.exit_code == 0
     assert backend.get_trace(run["trace_id"]).spans
+
+
+def _young(window: TimeWindow, **policy: Any) -> tuple[Any, Any]:
+    """A settle policy whose lag is lowered to 30 s, read 30 s after ``window`` ended."""
+    from calibrated_agent_evaluation.agentcore.settle import SettlePolicy
+
+    clock = _Clock(datetime.fromisoformat(window.end) + timedelta(seconds=30))
+    return SettlePolicy(lag_seconds=30, now=clock.now, sleep=clock.sleep, **policy), clock
+
+
+def test_a_young_omni_read_short_of_the_logs_insights_count_is_read_again_not_refused(
+    tmp_path: Any,
+) -> None:
+    from calibrated_agent_evaluation.agentcore.ingest import ingest_agentcore
+    from calibrated_agent_evaluation.backends.local import LocalBackend
+
+    run = captured_run()
+    spans, logs = run["span_records"], run["log_records"]
+    started = min(int(s["startTimeUnixNano"]) for s in spans) // 10**9
+    ended = max(int(s["endTimeUnixNano"]) for s in spans) // 10**9 + 1
+    window = TimeWindow(
+        start=datetime.fromtimestamp(started - 10, tz=UTC).isoformat(),
+        end=datetime.fromtimestamp(ended + 10, tz=UTC).isoformat(),
+    )
+    config = AgentCoreSourceConfig(
+        runtime=spans[0]["resource"]["attributes"]["service.name"], window=window, omni=True
+    )
+    settle, _clock = _young(window)
+    clients = _clients()
+    # Omni's copy trails the log groups: its first read has none of the run that Logs Insights
+    # already counts, and the next two have it whole.
+    group = spans[0]["resource"]["attributes"]["aws.log.group.names"]
+    omni = Stubber(clients.client("cloudwatchomni"))
+    for read_spans, read_logs in (([], []), (spans, logs), (spans, logs)):
+        _stub_query(omni, _omni_rows(read_spans))
+        _stub_query(omni, _content_rows(read_logs))
+    counts = Stubber(clients.client("logs"))
+    _stub_counts(counts, [spans, spans, spans], group)
+    backend = LocalBackend(":memory:")
+
+    with omni, counts:
+        report = ingest_agentcore(
+            AgentCoreTraceSource(OmniReader(clients, config), config, settle=settle),
+            backend=backend,
+        )
+
+    omni.assert_no_pending_responses()
+    counts.assert_no_pending_responses()
+    assert report.ingested == 1
+    assert report.exit_code == 0
+
+
+class _ShortReader:
+    """An Omni reader whose every read is short of Logs Insights' count by one trace."""
+
+    groups_read = ("aws/spans",)
+
+    def read_traces(self) -> Any:
+        from calibrated_agent_evaluation.agentcore.errors import AgentCoreCountShortfall
+
+        raise AgentCoreCountShortfall("1 of the traces is missing", missing=["f" * 32])
+        yield  # pragma: no cover
+
+    def read_scores(self) -> Any:
+        return iter(())
+
+
+def test_a_young_omni_read_still_short_when_its_rereads_stop_names_the_trace_not_stored() -> None:
+    window = TimeWindow(start="2026-10-01T00:00:00+00:00", end="2026-10-01T00:05:00+00:00")
+    config = AgentCoreSourceConfig(runtime="nl_sql_agent.DEFAULT", window=window, omni=True)
+    # The re-reads stop a minute in, while the window is still young.
+    settle, _clock = _young(window, reread_seconds=60)
+    source = AgentCoreTraceSource(_ShortReader(), config, settle=settle)
+
+    pulled = list(source.pull())
+
+    (missing,) = pulled
+    assert missing.source_id == "f" * 32
+    assert missing.error is not None
+    assert "in Logs Insights' count of the window and was not yet in the Omni read" in missing.error
+    assert source.young_note is not None
+    assert "short of the ones Logs Insights holds" in source.young_note
+
+
+def test_a_final_omni_read_short_of_the_logs_insights_count_is_refused() -> None:
+    from calibrated_agent_evaluation.agentcore.errors import AgentCoreCountShortfall
+    from calibrated_agent_evaluation.agentcore.settle import SettlePolicy
+
+    window = TimeWindow(start="2026-10-01T00:00:00+00:00", end="2026-10-01T00:05:00+00:00")
+    config = AgentCoreSourceConfig(runtime="nl_sql_agent.DEFAULT", window=window, omni=True)
+    late = datetime.fromisoformat(window.end) + timedelta(hours=1)
+    settle = SettlePolicy(lag_seconds=0, now=lambda: late, sleep=lambda _s: None)
+
+    with pytest.raises(AgentCoreCountShortfall):
+        list(AgentCoreTraceSource(_ShortReader(), config, settle=settle).pull())
+
+
+def test_a_young_trace_awaiting_its_root_is_named_without_a_doubled_quote() -> None:
+    raw = RawTrace(trace_id="ab" * 16, span_records=[], log_records=[], awaiting_root=True)
+
+    reason = AgentCoreTraceSource._pending(raw)
+
+    assert reason == f"the root span of trace {'ab' * 16!r} had not been read"
 
 
 def test_an_omni_read_that_returns_fewer_traces_than_logs_insights_holds_is_refused() -> None:

@@ -32,8 +32,8 @@ from typing import TYPE_CHECKING, Any
 
 from calibrated_agent_evaluation.agentcore.errors import (
     AgentCoreArmSessionAmbiguous,
+    AgentCoreCountShortfall,
     AgentCoreError,
-    AgentCorePartialResult,
     AgentCoreTruncatedResult,
 )
 from calibrated_agent_evaluation.agentcore.sources import (
@@ -344,7 +344,8 @@ class OmniReader:
 
         Reads back before the window by the longest run and :data:`WINDOW_PAD_SECONDS` past it,
         and keeps the traces whose root span ended in the window (see :func:`traces_in_window`).
-        Refuses (:class:`AgentCorePartialResult`) before yielding anything when Logs Insights
+        Refuses (:class:`AgentCoreCountShortfall`, a partial result carrying the traces read and
+        the ids missing) before yielding anything when Logs Insights
         holds a trace of the window that Omni's copy does not.
         """
         client = self._client()
@@ -372,14 +373,16 @@ class OmniReader:
         missing = sorted(held - {raw.trace_id for raw in traces})
         if missing:
             shown = ", ".join(missing[:5]) + (", ..." if len(missing) > 5 else "")
-            raise AgentCorePartialResult(
+            raise AgentCoreCountShortfall(
                 f"the Omni read of runtime {self._config.runtime!r} returned "
                 f"{len(held) - len(missing)} of the {len(held)} traces Logs Insights holds for the "
                 f"window in {', '.join(read.groups)} ({len(missing)} missing: {shown}), so Omni's "
                 "copy of the telemetry has a "
                 "gap there (its integration started after the traces, or was recreated, or a "
                 "window read this soon has not been copied yet); refused rather than returned "
-                "short. Read the window without --omni, or again later"
+                "short. Read the window without --omni, or again later",
+                traces=traces,
+                missing=missing,
             )
 
     def read_scores(self) -> Iterator[dict[str, Any]]:

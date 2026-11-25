@@ -751,31 +751,42 @@ class RawTraceLog:
         """Yield the wrapped reader's traces unchanged, keeping what the arm read needs.
 
         A window read soon after it ends is read more than once, so each read starts afresh and
-        what is kept is the last read's.
+        what is kept is the last read's. An Omni read short of Logs Insights' count raises with
+        the traces it did read, which are kept too, since a young window's source takes them.
         """
-        from calibrated_agent_evaluation.agentcore.adot import adot_to_otlp
-        from calibrated_agent_evaluation.agentcore.errors import AgentCoreContentMissing
+        from calibrated_agent_evaluation.agentcore.errors import AgentCoreCountShortfall
 
         self.kept = []
         self._stripped = {}
-        for raw in self._reader.read_traces():
-            kept = self._keep(raw)
-            try:
-                adot_to_otlp(raw.span_records, raw.log_records)
-            except AgentCoreContentMissing:
-                # The ingest's source refuses this trace for its content; its spans still carry
-                # the arm stamps, so they are kept, without content, for the arm read.
-                kept = replace(kept, content_missing=True)
-                self._stripped[raw.trace_id] = {
-                    "resourceSpans": [
-                        {
-                            "resource": {"attributes": {}},
-                            "scopeSpans": [{"spans": [dict(s) for s in raw.span_records]}],
-                        }
-                    ]
-                }
-            self.kept.append(kept)
-            yield raw
+        try:
+            for raw in self._reader.read_traces():
+                self._note(raw)
+                yield raw
+        except AgentCoreCountShortfall as exc:
+            for raw in exc.traces:
+                self._note(raw)
+            raise
+
+    def _note(self, raw: RawTrace) -> None:
+        from calibrated_agent_evaluation.agentcore.adot import adot_to_otlp
+        from calibrated_agent_evaluation.agentcore.errors import AgentCoreContentMissing
+
+        kept = self._keep(raw)
+        try:
+            adot_to_otlp(raw.span_records, raw.log_records)
+        except AgentCoreContentMissing:
+            # The ingest's source refuses this trace for its content; its spans still carry the
+            # arm stamps, so they are kept, without content, for the arm read.
+            kept = replace(kept, content_missing=True)
+            self._stripped[raw.trace_id] = {
+                "resourceSpans": [
+                    {
+                        "resource": {"attributes": {}},
+                        "scopeSpans": [{"spans": [dict(s) for s in raw.span_records]}],
+                    }
+                ]
+            }
+        self.kept.append(kept)
 
     def read_scores(self) -> Iterator[dict[str, Any]]:
         """The wrapped reader's evaluator results, unchanged."""

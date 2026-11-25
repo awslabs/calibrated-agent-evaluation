@@ -118,9 +118,12 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   `ingest --with-scores` reads through Logs Insights; the read was denied. Its descriptions no
   longer say `aws/spans` holds every runtime's spans, which is false under unified telemetry.
 - An AgentCore window read through `--omni` checks its traces against the ones Logs Insights
-  holds for the same runtime and window, and is refused (`AgentCorePartialResult`) naming the
-  missing traces when Omni returned fewer. Over a period Omni's copy of the account's telemetry
-  did not cover, `--omni` returned 13 of 18 traces with no warning.
+  holds for the same runtime and window, and is refused (`AgentCoreCountShortfall`, an
+  `AgentCorePartialResult`) naming the missing traces when Omni returned fewer. Over a period
+  Omni's copy of the account's telemetry did not cover, `--omni` returned 13 of 18 traces with no
+  warning. A young window, read again until it settles, takes a short read as not settled yet,
+  since Omni's copy can trail the log groups: only a final read is refused, and a trace still
+  missing when the re-reads stop is named as not stored.
 - `--rekey-sessions` (on `ingest --source agentcore` and `audit arms`) keys a mixed-session trace
   to the runtime session its `/invocations` server span names, on both readers. The Omni reader
   took the session id that sorted first and the Logs Insights reader the first it saw, so a trace
