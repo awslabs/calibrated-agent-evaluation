@@ -470,7 +470,8 @@ def test_an_agentcore_probe_on_a_terminal_never_asks_for_its_options(
 
     err = capsys.readouterr().err
     assert rc == EXIT_USAGE
-    assert "UsageError" in err
+    # The usage refusal is printed as its sentence, never as its class.
+    assert "UsageError" not in err
     assert "--runtime-arn" in err
     assert "--payload-format" in err
     assert aws.opened == []

@@ -603,7 +603,9 @@ Create the evaluator with a numerical scale instead.
 `read` reads the config's results from its own log group and stores each as the judge's verdict.
 It reads the agent's traces for the window as `ingest --source agentcore` does, from `aws/spans`
 and from the runtime's own log group, which `attach` records with the config (a config attached
-before the group was recorded has it found by listing, with `logs:DescribeLogGroups`). It leaves
+before the group was recorded has it found by listing, with `logs:DescribeLogGroups`). A recorded
+group that no longer exists, because the runtime or its endpoint was deleted, or the read runs in
+another region or account, is refused naming the group and what to check. It leaves
 out the sessions the judge's own calibration and bias runs sent, stores nothing for a result
 AgentCore could not score (it counts them by error type), and says how many sessions went idle
 long enough ago to have a result and have none. A result whose trace the read did not store is

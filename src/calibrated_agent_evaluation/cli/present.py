@@ -85,8 +85,14 @@ class Presenter:
         typed = f"{type(exc).__name__}: {exc}"
         explainer = self._explainer_for(exc)
         if explainer is None:
-            shown = typed if self.explain else str(exc)
+            # The CLI's own refusal is the user-facing sentence, and its class says nothing a
+            # bug report needs; what it wraps does, so --explain names that instead.
+            cli_refusal = _is_cli_refusal(exc)
+            shown = typed if self.explain and not cli_refusal else str(exc)
             print(f"calibrated-agent-evaluation {command}: {shown}", file=self.err)
+            cause = exc.__cause__
+            if self.explain and cli_refusal and cause is not None:
+                print(f"(from {type(cause).__name__})", file=self.err)
             return
         plain = explainer(exc)
         print(f"calibrated-agent-evaluation {command}: {plain.headline}", file=self.err)
@@ -119,3 +125,10 @@ class Presenter:
             if found is not None:
                 return found
         return None
+
+
+def _is_cli_refusal(exc: BaseException) -> bool:
+    """Whether ``exc`` is the CLI's own refusal (a ``CliError``), its text the whole message."""
+    from calibrated_agent_evaluation.cli.errors import CliError
+
+    return isinstance(exc, CliError)

@@ -42,12 +42,13 @@ decisions), since those never go to a runtime's group.
 from __future__ import annotations
 
 import re
-from collections.abc import Iterable, Sequence
+from collections.abc import Callable, Iterable, Sequence
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
 
 from calibrated_agent_evaluation.agentcore.errors import (
     AgentCoreError,
+    AgentCoreLogGroupMissing,
     AgentCoreLogGroupUnresolved,
     AgentCoreSettlingLag,
 )
@@ -345,6 +346,23 @@ def _named_content_groups(spans: list[dict[str, Any]], runtime_groups: Sequence[
     return sorted(named)
 
 
+def _of_runtime_group(group: str, read: Callable[[], list[dict[str, Any]]]) -> list[dict[str, Any]]:
+    """``read()`` of one runtime group, refused by type when the group does not exist.
+
+    A group the caller named (an online record's, a run's qualifier's) can be gone, or never
+    created; that is :class:`AgentCoreLogGroupMissing`, which the caller can explain, rather than
+    the raw ``ResourceNotFoundException`` of the call.
+    """
+    try:
+        return read()
+    except AgentCoreError as exc:
+        error = getattr(exc.__cause__, "response", None)
+        code = (error.get("Error") or {}).get("Code") if isinstance(error, dict) else None
+        if code == "ResourceNotFoundException":
+            raise AgentCoreLogGroupMissing(group) from exc
+        raise
+
+
 def _as_groups(runtime_groups: str | Sequence[str]) -> tuple[str, ...]:
     """One runtime group, or several (each incarnation of a runtime), as a tuple."""
     return (runtime_groups,) if isinstance(runtime_groups, str) else tuple(runtime_groups)
@@ -393,7 +411,12 @@ def read_span_groups(
     reads: list[list[dict[str, Any]]] = [shared]
     content: list[dict[str, Any]] = []
     for group in runtime:
-        own = run_logs_insights(client, group, config, trace_id=trace_id, carry_stream=True)
+        own = _of_runtime_group(
+            group,
+            lambda g=group: run_logs_insights(
+                client, g, config, trace_id=trace_id, carry_stream=True
+            ),
+        )
         own_spans, own_content = split_by_stream(own)
         reads.append(own_spans)
         content.extend(own_content)
@@ -462,7 +485,10 @@ def read_span_groups_from_store(
     content: list[dict[str, Any]] = []
     for group in runtime:
         own_spans, own_content = split_by_stream(
-            read_trace_events(client, group, config, trace_id, carry_stream=True)
+            _of_runtime_group(
+                group,
+                lambda g=group: read_trace_events(client, g, config, trace_id, carry_stream=True),
+            )
         )
         reads.append(own_spans)
         content.extend(own_content)

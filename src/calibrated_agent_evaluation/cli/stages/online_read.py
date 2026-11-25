@@ -73,7 +73,10 @@ _COST_OPERATIONS = frozenset(
 def online_read(args: argparse.Namespace) -> StageOutcome:
     """``calibrated-agent-evaluation online read``."""
     from calibrated_agent_evaluation import agentcore
-    from calibrated_agent_evaluation.agentcore.errors import AgentCoreError
+    from calibrated_agent_evaluation.agentcore.errors import (
+        AgentCoreError,
+        AgentCoreLogGroupMissing,
+    )
     from calibrated_agent_evaluation.agentcore.online_record import OnlineReadRecord, new_read_id
     from calibrated_agent_evaluation.agentcore.readback import read_back
     from calibrated_agent_evaluation.cli.backends import local_root, open_backend
@@ -127,6 +130,8 @@ def online_read(args: argparse.Namespace) -> StageOutcome:
                 omni=bool(args.omni),
                 unscored_after_minutes=wait,
             )
+        except AgentCoreLogGroupMissing:
+            raise  # typed, with its own next step, which the plain explainer prints
         except AgentCoreError as exc:
             raise CliError(str(exc)) from exc
         gold_lines = _gold_lines(record, calibs, root, lambda: backend)

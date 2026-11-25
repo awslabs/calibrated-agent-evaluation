@@ -25,6 +25,7 @@ from typing import TYPE_CHECKING, Any
 from calibrated_agent_evaluation.agentcore.errors import (
     AgentCoreCountShortfall,
     AgentCoreError,
+    AgentCoreLogGroupMissing,
     AgentCoreNoPassDirection,
     AgentCoreScoreIncomplete,
     AgentCoreScoreOffScale,
@@ -278,11 +279,28 @@ def read_back(
     excluded = set(record.excluded_session_ids)
     recorder = _SessionRecorder(reader, excluded)
     written = _WrittenTraces(backend)
-    ingest = ingest_agentcore(
-        AgentCoreTraceSource(recorder, config, settle=settle),
-        backend=written,
-        frame=None if record.filtered else "production-representative",
-    )
+    try:
+        ingest = ingest_agentcore(
+            AgentCoreTraceSource(recorder, config, settle=settle),
+            backend=written,
+            frame=None if record.filtered else "production-representative",
+        )
+    except AgentCoreLogGroupMissing as exc:
+        if exc.group != record.log_group:
+            raise
+        raise AgentCoreLogGroupMissing(
+            exc.group,
+            reason=(
+                f"the runtime log group {exc.group} that online config {record.config_id} was "
+                "attached to does not exist here, so the agent's traces could not be read"
+            ),
+            next_step=(
+                "check that --region and --profile name the account and region the config was "
+                f"attached in; if {record.runtime_service_name}'s runtime or endpoint was deleted "
+                "since, attach the judge again to the runtime's current endpoint with "
+                "`calibrated-agent-evaluation online attach`"
+            ),
+        ) from exc
     pulled = {r.trace_id for r in ingest.results if r.status == "ingested" and r.trace_id}
     # The traces as written, not read back: an eventually consistent store (Langfuse) cannot
     # return a trace for a few seconds after confirming its write.

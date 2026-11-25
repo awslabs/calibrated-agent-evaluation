@@ -445,8 +445,8 @@ def _said(next_step: str) -> ErrorExplainer:
     return explain
 
 
-def _aws_credentials(exc: BaseException) -> PlainError:
-    """The error's own reason, which names the profile or the call, and its own next step."""
+def _reason_and_next_step(exc: BaseException) -> PlainError:
+    """The error's own reason and next step: a profile or call it names, or a log group."""
     reason = str(getattr(exc, "reason", None) or exc)
     next_step = getattr(exc, "next_step", None)
     headline = reason[:1].upper() + reason[1:]
@@ -470,7 +470,8 @@ def default_error_explainers() -> dict[str, ErrorExplainer]:
     """Plain phrasings for the refusals an engineer is most likely to hit."""
     return {
         "MissingExtraError": _missing_extra,
-        "AwsCredentialsMissing": _aws_credentials,
+        "AwsCredentialsMissing": _reason_and_next_step,
+        "AgentCoreLogGroupMissing": _reason_and_next_step,
         "DatasetInputError": _dataset_input,
         "DatasetVersionNotFound": _said(
             "list the dataset's versions (`aws bedrock-agentcore-control list-dataset-versions "

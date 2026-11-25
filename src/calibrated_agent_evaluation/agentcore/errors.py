@@ -235,6 +235,26 @@ class AgentCoreLogGroupUnresolved(AgentCoreError):
     """
 
 
+class AgentCoreLogGroupMissing(AgentCoreError):
+    """A runtime log group a read was told to read does not exist.
+
+    ``group`` is the group; ``reason`` says what was being read from it and ``next_step`` what to
+    check, so a caller that knows where the group came from (an online record, a run's
+    qualifier) can say so. The message is both, joined by ``"; "``.
+    """
+
+    def __init__(self, group: str, *, reason: str | None = None, next_step: str | None = None):
+        reason = reason or f"log group {group} does not exist, so nothing could be read from it"
+        next_step = next_step or (
+            "check that --region and --profile name the account and region the runtime is in, "
+            "and that its endpoint has run"
+        )
+        super().__init__(f"{reason}; {next_step}")
+        self.group = group
+        self.reason = reason
+        self.next_step = next_step
+
+
 class AgentCoreMixedSession(AgentCoreError):
     """A single trace carries more than one ``session.id``.
 

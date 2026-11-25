@@ -256,7 +256,12 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   records the runtime's own log group on the online record, and `online read` reads the agent's
   spans from it (a record written before finds it with `logs:DescribeLogGroups`). `online publish`
   refuses, naming each read, when the reads recorded name no verdict; it gave the reason for
-  verdicts that overlap the calibration.
+  verdicts that overlap the calibration. A recorded group that does not exist is refused
+  (`AgentCoreLogGroupMissing`) naming the group, with what to check and `online attach` as the way
+  out, rather than with the raw `ResourceNotFoundException`.
+- A refusal of the CLI's own (`CliError`) no longer prints its class name under `--explain` or
+  `CALIBRATED_AGENT_EVALUATION_EXPLAIN=1`: the message is printed as it is, followed by the type of
+  the error it wraps, `(from AgentCoreError)`. It read `CliError: ...`.
 - `calibrated-agent-evaluation doctor --agentcore --runtime` takes the runtime's id as well as its
   name; given the id, it reported that no runtime had that name.
 - `calibrated-agent-evaluation doctor --agentcore` takes `--endpoint` (default `DEFAULT`) and

@@ -266,6 +266,23 @@ def test_with_no_runtime_group_only_aws_spans_is_read() -> None:
     stub.assert_no_pending_responses()
 
 
+def test_a_runtime_group_that_does_not_exist_is_refused_by_type_naming_it() -> None:
+    from calibrated_agent_evaluation.agentcore.errors import AgentCoreLogGroupMissing
+
+    clients = _clients()
+    stub = Stubber(clients.client("logs"))
+    stub.add_response("start_query", {"queryId": "q"}, _any_query("aws/spans"))
+    stub.add_response("get_query_results", _results())
+    stub.add_client_error(
+        "start_query", service_error_code="ResourceNotFoundException", http_status_code=400
+    )
+    with stub, pytest.raises(AgentCoreLogGroupMissing) as refused:
+        span_groups.read_span_groups(clients.client("logs"), _GROUP, _config(), trace_id=_TRACE)
+
+    assert refused.value.group == _GROUP
+    assert _GROUP in str(refused.value)
+
+
 def _any_query(group: str) -> dict[str, Any]:
     from botocore.stub import ANY
 

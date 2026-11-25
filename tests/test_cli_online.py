@@ -1684,6 +1684,41 @@ def test_a_confirmed_empty_window_with_no_results_still_exits_0(reading, capsys)
     assert "Next: publish" not in out
 
 
+@pytest.mark.parametrize("explain", [False, True])
+def test_a_recorded_group_that_does_not_exist_is_refused_with_a_next_step(
+    reading, capsys, monkeypatch: pytest.MonkeyPatch, explain: bool
+) -> None:
+    from test_agentcore_readback import _query
+
+    if not explain:
+        monkeypatch.delenv("CALIBRATED_AGENT_EVALUATION_EXPLAIN", raising=False)
+    _record_the_group(reading)
+
+    def gone(logs: Stubber) -> None:
+        _query(logs, "aws/spans", [], "q-shared")
+        logs.add_client_error(
+            "start_query",
+            service_error_code="ResourceNotFoundException",
+            service_message="The specified log group does not exist.",
+            http_status_code=400,
+        )
+
+    reading["span_reads"] = [gone]
+    reading["control"] = [_evaluator_doc_queue()]
+
+    code = main(_online_argv(reading, "read", *_WINDOW))
+
+    err = capsys.readouterr().err
+    assert code == EXIT_DOMAIN_ERROR
+    assert (
+        f"The runtime log group {_RUNTIME_GROUP} that online config "
+        f"{reading['record'].config_id} was attached to does not exist here"
+    ) in err
+    assert "Next: check that --region and --profile name the account and region" in err
+    assert "online attach" in err
+    assert "CliError" not in err
+
+
 def test_publish_over_reads_that_stored_no_verdict_is_refused_naming_the_empty_read(
     reading, capsys
 ) -> None:
