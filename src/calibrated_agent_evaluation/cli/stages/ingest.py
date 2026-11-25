@@ -19,10 +19,15 @@ import argparse
 from collections.abc import Iterator
 from contextlib import contextmanager
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 from calibrated_agent_evaluation.backends.base import TraceStoreBackend
 from calibrated_agent_evaluation.cli.dispatch import StageOutcome
 from calibrated_agent_evaluation.ingest import IngestReport, IngestResult
+
+if TYPE_CHECKING:
+    from calibrated_agent_evaluation.agentcore.ingest import ScoreCounts
+    from calibrated_agent_evaluation.agentcore.sources import AgentCoreSourceConfig
 
 # Globs a directory arg expands to: single-trace sources (OTLP-JSON, binary OTLP, Inspect) and the
 # dataset formats.
@@ -374,10 +379,13 @@ def _ingest_agentcore(
         for old, new in source.rekeyed
     ]
     lines.extend(
-        f"  [scores] skipped {group}: created {created}, after --until, so it holds no evaluator "
-        "result for this window"
+        f"  [scores] skipped {group}: created {created}, after this window's evaluator results "
+        "were written, so it holds none of them"
         for group, created in getattr(source, "skipped_score_groups", ())
     )
+    counts = getattr(report, "scores", None)
+    if counts is not None:
+        lines.append(_scores_line(counts, config))
     if not report.results:
         lines.append(_empty_window_line(config, getattr(source, "groups_read", ())))
     young_note = getattr(source, "young_note", None)
@@ -431,6 +439,28 @@ def _record_left_out(
         "refuses this root as a development root until a later ingest stores them"
     )
     return dataclasses.replace(outcome, summary=f"{outcome.summary}\n{line}")
+
+
+def _scores_line(counts: ScoreCounts, config: AgentCoreSourceConfig) -> str:
+    """The line saying what the score ingest did with each evaluator result it read."""
+    window = config.scores_window()
+    line = (
+        f"  [scores] {counts.stored} evaluator label(s) stored, {counts.already_stored} already "
+        f"stored, {counts.dropped} dropped (for a trace not ingested here), {counts.failed} "
+        f"failed (no verdict, or no pass direction)"
+    )
+    if counts.categorical:
+        line += (
+            f", {counts.categorical} unreadable (a label with no value, from a categorical scale, "
+            "so nothing says which label is a pass)"
+        )
+    line += f"; results read up to {window.window.end}"
+    if window.still_landing_until is not None:
+        line += (
+            f". Results for this window can still land until {window.still_landing_until}; "
+            "ingest it again after then to store them"
+        )
+    return line
 
 
 def _empty_window_line(config: object, groups: tuple[str, ...]) -> str:

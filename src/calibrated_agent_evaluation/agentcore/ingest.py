@@ -14,6 +14,7 @@ from __future__ import annotations
 import dataclasses
 import logging
 from collections.abc import Iterator
+from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Protocol, runtime_checkable
 
 from calibrated_agent_evaluation.agentcore.errors import (
@@ -49,6 +50,35 @@ class AgentCoreReadSource(TraceSource, Protocol):
         ...
 
 
+@dataclass(frozen=True)
+class ScoreCounts:
+    """What a score ingest did with the evaluator results it read.
+
+    Attributes:
+        stored: Labels stored.
+        already_stored: Results whose label the store already held, so nothing was added.
+        dropped: Results for a trace this pull did not ingest (another runtime's, or a refused
+            trace).
+        failed: Results that could not be mapped to a label: no verdict, or an evaluator with no
+            pass direction.
+        categorical: Results with a label and no value, as a categorical rating scale gives:
+            nothing says which label is a pass, so none was stored.
+    """
+
+    stored: int = 0
+    already_stored: int = 0
+    dropped: int = 0
+    failed: int = 0
+    categorical: int = 0
+
+
+@dataclass(frozen=True)
+class AgentCoreIngestReport(IngestReport):
+    """An :class:`IngestReport` with what the score ingest did, when scores were read."""
+
+    scores: ScoreCounts | None = None
+
+
 def ingest_agentcore(
     source: AgentCoreReadSource,
     *,
@@ -57,7 +87,7 @@ def ingest_agentcore(
     require_owned: bool = False,
     with_scores: bool = False,
     frame: Frame | None = None,
-) -> IngestReport:
+) -> AgentCoreIngestReport:
     """Pull AgentCore traces into ``backend``; optionally read evaluator scores as advisory labels.
 
     The traces go through the same gate and report as any pulled source. A mixed-session trace the
@@ -68,7 +98,8 @@ def ingest_agentcore(
 
     Everything is read before anything is written: the traces (after the window settles), then
     the scores, then the writes. A score read that fails raises with the store untouched, rather
-    than after the traces and some labels were written.
+    than after the traces and some labels were written. With scores, the report's ``scores``
+    counts what was stored, already stored, dropped and failed; none of them fails the ingest.
     """
     pulled = list(source.pull())
     scores = list(source.read_scores()) if with_scores and not dry_run else []
@@ -82,12 +113,15 @@ def ingest_agentcore(
     )
     rekeyed = dict(source.rekeyed)  # original trace id -> runtime session id it was stored under
     report = _note_rekeys(report, rekeyed)
+    counts: ScoreCounts | None = None
     if with_scores and not dry_run:
         ingested_ids = {
             r.trace_id for r in report.results if r.status == "ingested" and r.trace_id is not None
         }
-        _ingest_scores(scores, backend=backend, ingested_ids=ingested_ids, rekeyed=rekeyed)
-    return report
+        counts = _ingest_scores(scores, backend=backend, ingested_ids=ingested_ids, rekeyed=rekeyed)
+    return AgentCoreIngestReport(
+        results=report.results, dry_run=report.dry_run, sample=report.sample, scores=counts
+    )
 
 
 class _Pulled:
@@ -121,7 +155,7 @@ def _ingest_scores(
     backend: TraceStoreBackend,
     ingested_ids: set[str],
     rekeyed: dict[str, str],
-) -> int:
+) -> ScoreCounts:
     """Persist advisory labels for the evaluator results that belong to this pull's traces.
 
     A result is stored only when it addresses a trace that actually ingested in THIS pull: a
@@ -132,7 +166,7 @@ def _ingest_scores(
     abort the pass after partial writes; an already-stored identity is skipped so a re-read adds no
     duplicate.
     """
-    stored = dropped = failed = categorical = 0
+    stored = already = dropped = failed = categorical = 0
     seen: dict[str, set[str]] = {}
     for result in results:
         context = result.setdefault("context", {})
@@ -158,6 +192,7 @@ def _ingest_scores(
             seen[label.trace_id] = known
         identity = label_identity(label)
         if identity in known:
+            already += 1
             continue
         backend.put_score(label)
         known.add(identity)
@@ -175,4 +210,10 @@ def _ingest_scores(
             "scale gives: nothing says which label is a pass, so none was stored as PASS or FAIL",
             categorical,
         )
-    return stored
+    return ScoreCounts(
+        stored=stored,
+        already_stored=already,
+        dropped=dropped,
+        failed=failed,
+        categorical=categorical,
+    )

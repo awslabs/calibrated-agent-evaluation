@@ -319,15 +319,17 @@ class OmniReader:
         yield from traces_in_window(_group_traces(span_rows, logs_by_trace), self._config)
 
     def read_scores(self) -> Iterator[dict[str, Any]]:
-        """Yield each successful evaluator-result record in the window (empty when none).
+        """Yield each successful evaluator-result record for the window (empty when none).
 
         Reads the ``gen_ai.evaluation.result`` records (whichever log groups the Omni dataset
-        forwards them from) and maps each to an Evaluate-result dict; error-event records (a failed
-        evaluation, no score) are skipped, not yielded.
+        forwards them from) over the score window, which runs past ``--until`` by how long results
+        can trail their traces (:meth:`AgentCoreSourceConfig.scores_window`), and maps each to an
+        Evaluate-result dict; error-event records (a failed evaluation, no score) are skipped.
         """
         if not self._config.with_scores:
             return
-        rows, _ = run_omni_query(self._client(), _scores_sql(self._config))
+        scores = self._config.model_copy(update={"window": self._config.scores_window().window})
+        rows, _ = run_omni_query(self._client(), _scores_sql(scores))
         for row in rows:
             result = eval_record_to_result(decode_content_row(row))
             if result is not None:
@@ -904,9 +906,11 @@ class LogsInsightsReader:
         AgentCore writes evaluation results to DEDICATED log groups under
         ``/aws/bedrock-agentcore/evaluations/`` (batch and online), NOT the runtime's trace group,
         as ``gen_ai.evaluation.result`` records (verified live). This discovers those groups and
-        maps each successful record to an Evaluate-result dict; error events are skipped.
+        maps each successful record to an Evaluate-result dict; error events are skipped. The
+        groups are read over the score window, which runs past ``--until`` by how long results can
+        trail their traces (:meth:`AgentCoreSourceConfig.scores_window`).
 
-        A group created after the window ends (each online config writes to its own group,
+        A group created after the score window ends (each online config writes to its own group,
         created with the config) can hold no result for the window, and Logs Insights refuses a
         query that starts before a group existed; it is skipped and named in
         ``skipped_score_groups``. Every other group is read before anything is yielded: a group
@@ -917,7 +921,8 @@ class LogsInsightsReader:
             return
         self.skipped_score_groups = []
         client = self._client()
-        window_end = _unix_nanos(self._config.window.end) // 1_000_000
+        scores = self._config.model_copy(update={"window": self._config.scores_window().window})
+        window_end = _unix_nanos(scores.window.end) // 1_000_000
         results: list[dict[str, Any]] = []
         failed: list[tuple[str, AgentCoreError]] = []
         # The groups a read was sent for; a skipped group is not one of them.
@@ -934,7 +939,7 @@ class LogsInsightsReader:
             is_batch = group.startswith(_BATCH_EVALUATIONS_PREFIX)
             try:
                 records = run_logs_insights(
-                    client, group, self._config, cross_check=True, carry_stream=is_batch
+                    client, group, scores, cross_check=True, carry_stream=is_batch
                 )
             except AgentCoreError as exc:
                 failed.append((group, exc))

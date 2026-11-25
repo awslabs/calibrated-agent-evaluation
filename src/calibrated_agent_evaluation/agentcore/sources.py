@@ -14,7 +14,7 @@ from __future__ import annotations
 import logging
 from collections.abc import Iterator
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING, Any, ClassVar, Protocol, runtime_checkable
 
 from pydantic import ConfigDict, field_validator, model_validator
@@ -112,6 +112,22 @@ class AgentCoreSourceConfig(CalibratedAgentEvaluationModel):
         """How far before the window's start a read reaches: ``max_run_seconds``, or the env's."""
         return self.max_run_seconds if self.max_run_seconds is not None else max_run_seconds()
 
+    def scores_window(self, now: datetime | None = None) -> ScoresWindow:
+        """The window evaluator results for this window's traces are read over.
+
+        From ``--since`` to ``--until`` plus how long results can trail their traces
+        (:func:`score_wait_seconds`: an online evaluation scores a session once it has been idle
+        for its session timeout, and its result takes a settle lag to land), never past ``now``.
+        """
+        current = now or datetime.now(tz=UTC)
+        until = datetime.fromisoformat(self.window.end)
+        lands_by = until + timedelta(seconds=score_wait_seconds())
+        end = max(min(lands_by, current), until)
+        return ScoresWindow(
+            window=TimeWindow(start=self.window.start, end=end.isoformat()),
+            still_landing_until=lands_by.isoformat() if lands_by > end else None,
+        )
+
     @field_validator("log_group")
     @classmethod
     def _runtime_group(cls, value: str | None) -> str | None:
@@ -144,6 +160,50 @@ class AgentCoreSourceConfig(CalibratedAgentEvaluationModel):
 
 
 # --- read-path helpers: pure, response-shaped, directly testable ---------------------------
+
+
+@dataclass(frozen=True)
+class ScoresWindow:
+    """The window a score read covers, and until when results for its traces can still land.
+
+    ``still_landing_until`` is ``None`` once the whole wait has passed; otherwise a read now misses
+    the results that land later, and reading again after that time adds them.
+    """
+
+    window: TimeWindow
+    still_landing_until: str | None = None
+
+
+SCORE_WAIT_ENV_VAR = "CALIBRATED_AGENT_EVALUATION_AGENTCORE_SCORE_WAIT_SECONDS"
+#: How long after ``--until`` an evaluator result can still land, by default: the 15-minute
+#: session timeout an online evaluation config scores a session after, plus the 300 s settle lag.
+DEFAULT_SCORE_WAIT_SECONDS = 15 * 60 + 300.0
+
+
+def score_wait_seconds(environ: dict[str, str] | None = None) -> float:
+    """How long results can trail their traces, from ``SCORE_WAIT_SECONDS`` or the default.
+
+    Raises:
+        AgentCoreError: The variable is set to something that is not a number of seconds >= 0.
+    """
+    import os
+
+    env = environ if environ is not None else dict(os.environ)
+    raw = env.get(SCORE_WAIT_ENV_VAR, "").strip()
+    if not raw:
+        return DEFAULT_SCORE_WAIT_SECONDS
+    try:
+        value = float(raw)
+    except ValueError:
+        value = float("nan")
+    if not 0 <= value < float("inf"):
+        raise AgentCoreError(
+            f"{SCORE_WAIT_ENV_VAR}={raw!r} is not a number of seconds; set it to the online "
+            "evaluation config's session timeout plus the settle lag, or unset it for "
+            f"{DEFAULT_SCORE_WAIT_SECONDS:g}"
+        )
+    return value
+
 
 _MAX_OMNI_WINDOW_DAYS = 365
 MAX_RUN_ENV_VAR = "CALIBRATED_AGENT_EVALUATION_AGENTCORE_MAX_RUN_SECONDS"

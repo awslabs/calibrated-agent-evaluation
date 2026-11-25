@@ -267,6 +267,32 @@ def test_an_evaluation_group_skipped_for_its_creation_time_is_named_in_the_summa
     assert f"[scores] skipped {group}: created 2026-10-02T00:00:00+00:00" in outcome.summary
 
 
+def test_the_ingest_summary_reports_stored_dropped_and_failed_labels(
+    tmp_path: Any, monkeypatch: Any
+) -> None:
+    import calibrated_agent_evaluation.agentcore as agentcore
+
+    other_trace = {**_SCORE_RESULT, "context": {"spanContext": {"traceId": "not-ingested"}}}
+    no_verdict = {**_SCORE_RESULT, "value": None, "label": ""}
+    results = [_SCORE_RESULT, other_trace, no_verdict]
+    monkeypatch.setattr(
+        agentcore, "agentcore_source", lambda _clients, _config: _FakeSource(list(results))
+    )
+
+    first = ingest_handler(_scores_args(tmp_path, with_scores=True))
+    again = ingest_handler(_scores_args(tmp_path, with_scores=True))
+
+    # None of them fails the ingest; each is counted, and the second read stores nothing new.
+    assert first.exit_code == 0
+    assert (
+        "[scores] 1 evaluator label(s) stored, 0 already stored, 1 dropped (for a trace not "
+        "ingested here), 1 failed" in first.summary
+    )
+    assert "[scores] 0 evaluator label(s) stored, 1 already stored" in again.summary
+    # The window ended long ago, so every result has had time to land.
+    assert "can still land" not in first.summary
+
+
 def test_without_the_scores_flag_no_label_is_stored(tmp_path: Any, monkeypatch: Any) -> None:
     import calibrated_agent_evaluation.agentcore as agentcore
 

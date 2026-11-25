@@ -15,7 +15,7 @@ envelope, so the map-to-``Label`` path is exercised without a live green evaluat
 from __future__ import annotations
 
 import json
-from datetime import datetime
+from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any
 
@@ -30,7 +30,12 @@ from calibrated_agent_evaluation.agentcore.errors import AgentCoreError
 from calibrated_agent_evaluation.agentcore.readers import LogsInsightsReader, eval_record_to_result
 from calibrated_agent_evaluation.agentcore.scores import read_scores as map_results_to_labels
 from calibrated_agent_evaluation.agentcore.session import AwsClients
-from calibrated_agent_evaluation.agentcore.sources import AgentCoreSourceConfig, TimeWindow
+from calibrated_agent_evaluation.agentcore.sources import (
+    DEFAULT_SCORE_WAIT_SECONDS,
+    SCORE_WAIT_ENV_VAR,
+    AgentCoreSourceConfig,
+    TimeWindow,
+)
 
 _REAL = (
     Path(__file__).resolve().parent.parent
@@ -228,6 +233,70 @@ def _ms(iso: str) -> int:
     return int(datetime.fromisoformat(iso).timestamp() * 1000)
 
 
+# A group created this long after --until is past even the time results can trail their traces.
+_AFTER_RESULTS_LAND = int(DEFAULT_SCORE_WAIT_SECONDS * 1000) + 60_000
+
+
+def test_a_result_written_after_until_for_an_ingested_trace_is_read() -> None:
+    # An online config scores a session once it has been idle for its timeout, so a result for a
+    # trace in the window lands after --until. The score read reaches past --until to read it.
+    clients = _clients()
+    stub = Stubber(clients.client("logs"))
+    stub.add_response(
+        "describe_log_groups",
+        {"logGroups": [{"logGroupName": _EVAL_GROUP}]},
+        {"logGroupNamePrefix": "/aws/bedrock-agentcore/evaluations/"},
+    )
+    start = int(datetime.fromisoformat(_WINDOW.start).timestamp())
+    end = int(datetime.fromisoformat(_WINDOW.end).timestamp() + DEFAULT_SCORE_WAIT_SECONDS)
+    stub.add_response(
+        "start_query",
+        {"queryId": "q"},
+        {
+            "logGroupName": _EVAL_GROUP,
+            "startTime": start,
+            "endTime": end,
+            "queryString": "fields @message, @ptr, @logStream | filter ispresent(traceId) "
+            "| limit 10000",
+        },
+    )
+    stub.add_response(
+        "get_query_results",
+        {
+            "results": _msg_rows(_success_record()),
+            "statistics": {"recordsMatched": 1.0},
+            "status": "Complete",
+        },
+    )
+    with stub:
+        results = list(LogsInsightsReader(clients, _scores_config()).read_scores())
+    assert len(results) == 1
+    stub.assert_no_pending_responses()
+
+
+def test_the_score_window_stops_at_now_and_says_until_when_results_can_land() -> None:
+    config = _scores_config()
+    until = datetime.fromisoformat(_WINDOW.end)
+    soon = until + timedelta(minutes=5)
+
+    early = config.scores_window(now=soon)
+    late = config.scores_window(now=until + timedelta(days=1))
+
+    assert early.window.end == soon.isoformat()
+    assert (
+        early.still_landing_until
+        == (until + timedelta(seconds=DEFAULT_SCORE_WAIT_SECONDS)).isoformat()
+    )
+    assert late.window.end == (until + timedelta(seconds=DEFAULT_SCORE_WAIT_SECONDS)).isoformat()
+    assert late.still_landing_until is None
+
+
+def test_a_bad_score_wait_is_refused(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv(SCORE_WAIT_ENV_VAR, "a while")
+    with pytest.raises(AgentCoreError, match=SCORE_WAIT_ENV_VAR):
+        _scores_config().scores_window()
+
+
 def _scores_config() -> AgentCoreSourceConfig:
     return AgentCoreSourceConfig(
         runtime="SupportAgent.DEFAULT", window=_WINDOW, omni=False, with_scores=True
@@ -258,7 +327,7 @@ def test_an_evaluation_group_created_after_the_window_is_skipped_and_reported() 
         {
             "logGroups": [
                 {"logGroupName": _EVAL_GROUP, "creationTime": _ms(_WINDOW.start) - 86_400_000},
-                {"logGroupName": newer, "creationTime": _ms(_WINDOW.end) + 60_000},
+                {"logGroupName": newer, "creationTime": _ms(_WINDOW.end) + _AFTER_RESULTS_LAND},
             ]
         },
         {"logGroupNamePrefix": "/aws/bedrock-agentcore/evaluations/"},
@@ -321,7 +390,7 @@ def test_a_failed_score_read_counts_only_the_groups_it_read_not_the_one_it_skipp
         {
             "logGroups": [
                 {"logGroupName": _EVAL_GROUP, "creationTime": before},
-                {"logGroupName": newer, "creationTime": _ms(_WINDOW.end) + 60_000},
+                {"logGroupName": newer, "creationTime": _ms(_WINDOW.end) + _AFTER_RESULTS_LAND},
                 {"logGroupName": denied, "creationTime": before},
             ]
         },

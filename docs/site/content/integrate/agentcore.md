@@ -126,13 +126,19 @@ line says the window was read young and when to read it again. A young window th
 reports `0 ingested` with that line. With `--omni`, each read is two billed queries.
 
 `--with-scores` also stores AgentCore's evaluator results for the window's traces as advisory
-labels. A result with a label and no value, which is what a categorical rating scale gives, is not
-stored: with no judge's scale to read it against, nothing says whether its label is a pass, so the
-ingest logs how many it skipped. The ingest reads the traces and every result before it writes
-anything. Through Logs Insights it reads each log group under
-`/aws/bedrock-agentcore/evaluations/`, and skips, on a
-`[scores] skipped` line, a group created after `--until`, since that group holds no result for the
-window. If a group can't be read, the ingest stops with nothing stored and names each such group
+labels. The ingest reads the traces and every result before it writes anything. An online
+evaluation scores a session once it has been idle for its session timeout, so a result lands after
+its trace: the ingest reads results up to `--until` plus
+`CALIBRATED_AGENT_EVALUATION_AGENTCORE_SCORE_WAIT_SECONDS` (1,200 by default, a 15-minute session
+timeout and the 300-second settle lag), never past now. A `[scores]` line counts the labels
+stored, already stored, dropped (for a trace not ingested here) and failed (no verdict), and, when
+the read came before every result could land, says until when; ingest the window again after then
+to add the late ones. A result with a label and no value, which is what a categorical rating scale
+gives, is not stored: with no judge's scale to read it against, nothing says whether its label is
+a pass, so the `[scores]` line counts it as unreadable. Through Logs Insights the ingest reads each
+log group under `/aws/bedrock-agentcore/evaluations/`, and skips, on a `[scores] skipped` line, a
+group created after that read's end, since that group holds no result for the window. If a group
+can't be read, the ingest stops with nothing stored and names each such group
 and the reason; grant the role `logs:StartQuery`, `logs:GetQueryResults` and `logs:FilterLogEvents`
 on it, read the scores with `--omni`, or drop `--with-scores` to store the traces alone.
 

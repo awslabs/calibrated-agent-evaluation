@@ -105,6 +105,10 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   own group, and the ingest reported `0 ingested` with exit 0 over windows with traffic. The
   runtime's group is found from `--runtime` with `logs:DescribeLogGroups`; no match, or two, is
   refused (`AgentCoreLogGroupUnresolved`). A window that holds no trace names the groups it read.
+- `ingest --source agentcore --with-scores` reads evaluator results up to `--until` plus
+  `CALIBRATED_AGENT_EVALUATION_AGENTCORE_SCORE_WAIT_SECONDS` (1,200 by default), never past now,
+  and prints how many labels it stored, already held, dropped and failed, and until when late
+  results can still land. Results that landed after `--until` were skipped with nothing reported.
 - A young AgentCore window (read less than 300 s after it ended, with a lowered settle lag) is
   read again with waits that double from 10 s to a minute, and when the re-reads stop the last
   read is final: the whole traces are stored, each incomplete one is named as skipped, and a
