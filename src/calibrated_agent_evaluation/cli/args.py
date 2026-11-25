@@ -1242,7 +1242,8 @@ def _score(sub: argparse.ArgumentParser) -> None:
         default="local",
         help="where --scorer code runs the code: local (default, stdlib subprocess, no extra, no "
         "AWS; best-effort isolation, not a security boundary) or agentcore (the Bedrock "
-        "AgentCore Code Interpreter, needs [agentcore]; use it for untrusted model output)",
+        "AgentCore Code Interpreter, needs [agentcore]; use it for untrusted model output; every "
+        "run calls AWS, with no offline replay)",
     )
     sub.add_argument(
         "--region",

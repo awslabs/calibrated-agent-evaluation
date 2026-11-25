@@ -10,7 +10,9 @@ calibrated-agent-evaluation doctor         # "Local backend: writable at .calibr
 
 The local backend (`--backend local`, the default) keeps traces, labels and records in a SQLite
 file under `--root`. Ingesting files, labeling, clustering, calibrating with `--cassette`, the bias
-check, scoring with `--cassette`, the CI gate and dump/load all run with no network calls.
+check, `judge` with `--cassette`, `score` on the local sandbox, the CI gate and dump/load all run
+with no network calls. `score --scorer code --sandbox agentcore` has no offline replay: every run
+calls the AgentCore Code Interpreter.
 
 ## Which extras reach the network
 

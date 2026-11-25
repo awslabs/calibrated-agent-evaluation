@@ -22,9 +22,10 @@ local stdlib sandbox by default (best-effort isolation, not a security boundary)
 Bedrock AgentCore Code Interpreter with
 ``--sandbox agentcore`` -- which is bounded: a billed-call budget (``--max-billed-calls``, else
 ``CALIBRATED_AGENT_EVALUATION_AGENTCORE_MAX_BILLED_CALLS``, else one call per scored trace) refuses
-the call past the cap before it is sent, and ``--role-arn`` adds an identity gate. ``sql`` always
-runs locally. On the local sandbox, a resource limit the host refused (macOS refuses the memory
-cap) is named in the output.
+the call past the cap before it is sent, and ``--role-arn`` adds an identity gate. It has no
+offline replay: ``score`` takes no ``--cassette``, so every ``--sandbox agentcore`` run calls the
+Code Interpreter. ``sql`` always runs locally. On the local sandbox, a resource limit the host
+refused (macOS refuses the memory cap) is named in the output.
 
 The expected output of a trace comes from its human labels by default: the ``expected`` a human
 recorded on a FAIL for this mode. ``--expected FILE`` reads it from JSONL instead, one
@@ -468,8 +469,9 @@ def _agentcore_sandbox(args: argparse.Namespace, n_traces: int) -> Any:
     """Build the AgentCore Code Interpreter sandbox, bounded by budget and optional identity gate.
 
     The billed-call budget and (if ``--role-arn`` is given) ``require_role`` both refuse before a
-    request is sent. Lazy-imported: the local path never loads boto3, and without the
-    ``[agentcore]`` extra this raises ``AgentCoreExtraMissing``.
+    request is sent. The sandbox is built with no cassette, so every call is live: the CLI has no
+    offline replay of the Code Interpreter. Lazy-imported: the local path never loads boto3, and
+    without the ``[agentcore]`` extra this raises ``AgentCoreExtraMissing``.
     """
     from calibrated_agent_evaluation.agentcore import AwsClients, CodeInterpreterSandbox
     from calibrated_agent_evaluation.agentcore.aws_messages import no_region

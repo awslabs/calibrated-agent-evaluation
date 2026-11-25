@@ -356,6 +356,19 @@ def test_agentcore_sandbox_threads_profile_region_role_and_budget(monkeypatch):
     assert captured["region"] == "us-west-2"
     assert captured["role_arn"] == "arn:aws:iam::1:role/scoped"
     assert captured["budget"].limit == 4
+    # The CLI has no offline replay of the Code Interpreter: every scored trace is a live call.
+    assert captured.get("cassette") is None
+
+
+def test_score_has_no_cassette_flag_for_the_code_interpreter(tmp_path, monkeypatch, capsys):
+    """A --cassette is refused by the parser before any sandbox is built, as the docs say: the
+    Code Interpreter run has no offline replay."""
+    _no_sandbox(monkeypatch)
+    root, spec = _one_code_trace(tmp_path)
+    with pytest.raises(SystemExit) as raised:
+        _score_code(root, spec, "--sandbox", "agentcore", "--cassette", "ci.cassette.json")
+    assert raised.value.code == EXIT_USAGE
+    assert "unrecognized arguments: --cassette" in capsys.readouterr().err
 
 
 def test_agentcore_routes_code_execution_to_the_injected_backend(tmp_path, monkeypatch):
