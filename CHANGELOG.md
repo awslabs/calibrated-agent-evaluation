@@ -105,6 +105,12 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   own group, and the ingest reported `0 ingested` with exit 0 over windows with traffic. The
   runtime's group is found from `--runtime` with `logs:DescribeLogGroups`; no match, or two, is
   refused (`AgentCoreLogGroupUnresolved`). A window that holds no trace names the groups it read.
+- An AgentCore window read places a trace in the window its root span ended in, and reads back
+  before `--since` by `CALIBRATED_AGENT_EVALUATION_AGENTCORE_MAX_RUN_SECONDS` (900 by default), so
+  a run that started before `--since` is stored whole. A run longer than the window's padding
+  that crossed a window boundary used to be lost from both windows, and a trace cut off at
+  `--since` was stored as complete. A trace that started before the read began, or whose root
+  span was not read, is named and not stored; the `[left out]` line is gone.
 - The per-run span reader (`AgentCoreSpanReader`, which `generate --run` and `dataset run` use)
   reads a run's spans and content from `aws/spans` and from the runtime's own log group for the
   endpoint invoked, on both its index read and its log-store check, and merges them. Every run on

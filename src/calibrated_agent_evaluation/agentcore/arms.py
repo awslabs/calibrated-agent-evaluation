@@ -33,7 +33,10 @@ from calibrated_agent_evaluation.agentcore.errors import (
     AgentCoreArmsReadChanged,
     AgentCoreMixedArm,
 )
-from calibrated_agent_evaluation.agentcore.span_groups import SHARED_SPANS_GROUP
+from calibrated_agent_evaluation.agentcore.span_groups import (
+    SHARED_SPANS_GROUP,
+    is_invocation_span,
+)
 from calibrated_agent_evaluation.normalize.otlp_json import attributes, iter_spans
 
 if TYPE_CHECKING:
@@ -60,8 +63,6 @@ ARM_ARN_ATTRIBUTE = "aws.agentcore.gateway.routing_experiment_arn"
 ARM_VARIANT_ATTRIBUTE = "aws.agentcore.gateway.routing_experiment_variant_name"
 
 _ARMS: frozenset[str] = frozenset({"C", "T1"})
-_SERVER_KINDS: frozenset[object] = frozenset({"SERVER", "SPAN_KIND_SERVER", 2})
-_INVOCATIONS_ROUTE = "/invocations"
 _GATEWAY_CAUSE = (
     "Only agents built on BedrockAgentCoreApp and invoked through a Gateway that routes the A/B "
     "test carry them"
@@ -100,9 +101,8 @@ def runtime_session_id(otlp_trace: Mapping[str, Any]) -> str | None:
     """
     found: set[str] = set()
     for span in iter_spans(dict(otlp_trace)):
-        attrs = attributes(span)
-        if span.get("kind") in _SERVER_KINDS and attrs.get("http.route") == _INVOCATIONS_ROUTE:
-            session = _session_id(attrs)
+        if is_invocation_span(span):
+            session = _session_id(attributes(span))
             if session is not None:
                 found.add(session)
     if len(found) > 1:

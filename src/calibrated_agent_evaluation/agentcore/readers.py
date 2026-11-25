@@ -26,12 +26,14 @@ import math
 import time
 import uuid
 from collections.abc import Iterable, Iterator
+from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING, Any
 
 from calibrated_agent_evaluation.agentcore.errors import AgentCoreError, AgentCoreTruncatedResult
 from calibrated_agent_evaluation.agentcore.sources import (
     LOGS_INSIGHTS_RETRIEVAL_CAP,
+    MAX_RUN_ENV_VAR,
     AgentCoreSourceConfig,
     AgentCoreTraceSource,
     RawTrace,
@@ -44,6 +46,7 @@ from calibrated_agent_evaluation.agentcore.span_groups import (
     LOG_STREAM_KEY,
     discover_runtime_log_group,
     read_span_groups,
+    root_span,
 )
 
 if TYPE_CHECKING:
@@ -186,21 +189,26 @@ def decode_content_row(row: dict[str, Any]) -> dict[str, Any]:
     return record
 
 
-#: How far past each end of the window the trace readers read. A span's record is stamped with
-#: the span's end, so a read of exactly ``[since, until]`` misses the spans of a trace that ended
-#: before ``--since`` (and so cannot tell that the trace began before the window), and the spans
-#: of a trace that started before ``--until`` and ended after it.
+#: How far past ``--until`` the trace readers read, for records stamped a little after the root
+#: span that ends the run (clock skew between the runtime and CloudWatch).
 WINDOW_PAD_SECONDS = 60
 
 _EPOCH = datetime(1970, 1, 1, tzinfo=UTC)
 
 
 def _padded(config: AgentCoreSourceConfig) -> AgentCoreSourceConfig:
-    """``config`` with its window widened by :data:`WINDOW_PAD_SECONDS` on each side."""
-    pad = timedelta(seconds=WINDOW_PAD_SECONDS)
+    """``config`` with its window widened to what a trace read reads.
+
+    Back by the config's longest run (:meth:`AgentCoreSourceConfig.run_lookback_seconds`), so a run
+    whose root ended in the window is read with the spans it ended before ``--since``, and forward
+    by :data:`WINDOW_PAD_SECONDS`.
+    """
+    back = timedelta(seconds=config.run_lookback_seconds())
     window = TimeWindow(
-        start=(datetime.fromisoformat(config.window.start) - pad).isoformat(),
-        end=(datetime.fromisoformat(config.window.end) + pad).isoformat(),
+        start=(datetime.fromisoformat(config.window.start) - back).isoformat(),
+        end=(
+            datetime.fromisoformat(config.window.end) + timedelta(seconds=WINDOW_PAD_SECONDS)
+        ).isoformat(),
     )
     return config.model_copy(update={"window": window})
 
@@ -208,6 +216,10 @@ def _padded(config: AgentCoreSourceConfig) -> AgentCoreSourceConfig:
 def _unix_nanos(iso: str) -> int:
     """A tz-aware ISO-8601 bound as integer Unix nanoseconds (exact to the microsecond)."""
     return (datetime.fromisoformat(iso) - _EPOCH) // timedelta(microseconds=1) * 1000
+
+
+def _iso_nanos(nanos: int) -> str:
+    return (_EPOCH + timedelta(microseconds=nanos // 1000)).isoformat()
 
 
 def _span_nanos(spans: list[dict[str, Any]], key: str) -> list[int]:
@@ -224,32 +236,63 @@ def _span_nanos(spans: list[dict[str, Any]], key: str) -> list[int]:
 
 
 def traces_in_window(
-    traces: Iterable[RawTrace], window: TimeWindow, started_before: list[str]
+    traces: Iterable[RawTrace], config: AgentCoreSourceConfig
 ) -> Iterator[RawTrace]:
-    """The traces that started in ``[window.start, window.end)``, from a read past both ends.
+    """The traces of ``config``'s window, from a read that reached back before it.
 
-    A trace starts when its earliest span does. Both readers keep a trace by this one rule, so a
-    trace that starts on ``--until`` belongs to the next window on either reader, and a trace that
-    began before ``--since`` is never kept with its first spans missing. One that began before
-    ``--since`` and ran into the window is appended to ``started_before`` so the caller can name
-    it; one that also ended before ``--since`` was read only through the padding and is dropped.
-    A trace none of whose spans carries a start time cannot be placed, and is kept.
+    A trace belongs to the window its root span ended in, ``[--since, --until)``: CloudWatch stamps
+    each span when it ends, and the root (the runtime's ``/invocations`` span, see
+    :func:`~calibrated_agent_evaluation.agentcore.span_groups.root_span`) ends last. Both readers
+    place a trace by this one rule, so adjacent windows hold each run once, whole: a run that ended
+    in the window is kept with the spans it ended before ``--since``, since the read reached back
+    by the longest run, and one that ended on or after ``--until`` is the next window's.
+
+    A trace the read could not hold whole is yielded with ``incomplete`` set, so it is named and
+    never stored: one whose earliest span started at or before the start of the read, which ran
+    longer than the read reached back and may have ended spans before it; and one with spans ending
+    in the window but no root span, which ran past ``--until`` or never exported its last spans
+    (``awaiting_root``). A trace with no span timing at all cannot be placed, and is kept.
     """
-    since, until = _unix_nanos(window.start), _unix_nanos(window.end)
+    since, until = _unix_nanos(config.window.start), _unix_nanos(config.window.end)
+    back = config.run_lookback_seconds()
+    read_from = since - int(back * 1_000_000_000)
     for raw in traces:
-        starts = _span_nanos(raw.span_records, "startTimeUnixNano")
-        if not starts:
+        ends = _span_nanos(raw.span_records, "endTimeUnixNano")
+        if not ends:
             yield raw
             continue
-        started = min(starts)
-        if since <= started < until:
-            yield raw
-        elif (
-            started < since
-            and max(_span_nanos(raw.span_records, "endTimeUnixNano") or [0]) >= since
-        ):
-            logger.info("left out trace %s: it started before the window", raw.trace_id)
-            started_before.append(raw.trace_id)
+        root = root_span(raw.span_records)
+        root_end = _span_nanos([root], "endTimeUnixNano") if root is not None else []
+        if not root_end:
+            if max(ends) < since or max(ends) >= until:
+                continue  # an earlier or a later window's run, whose root this read did not reach
+            yield replace(
+                raw,
+                awaiting_root=True,
+                incomplete=(
+                    f"trace {raw.trace_id!r} has spans that ended in the window but no root span "
+                    "(the runtime's /invocations span, which ends the run): the run went on past "
+                    "--until, or its last spans were never exported. It belongs to the window its "
+                    "root ends in; ingest a window that ends after the run did to store it whole"
+                ),
+            )
+            continue
+        if not since <= root_end[0] < until:
+            continue  # its root ended in an earlier or a later window
+        earliest = min(_span_nanos(raw.span_records, "startTimeUnixNano") or root_end)
+        if earliest <= read_from:
+            yield replace(
+                raw,
+                incomplete=(
+                    f"trace {raw.trace_id!r} started at {_iso_nanos(earliest)}, at or before "
+                    f"{_iso_nanos(read_from)}, where the read began ({back:g}s before --since), so "
+                    "spans it ended before then were not read. Set "
+                    f"{MAX_RUN_ENV_VAR} (now {back:g}) above how long the run lasted to read it "
+                    "whole"
+                ),
+            )
+            continue
+        yield raw
 
 
 class OmniReader:
@@ -258,30 +301,22 @@ class OmniReader:
     def __init__(self, clients: AwsClients, config: AgentCoreSourceConfig) -> None:
         self._clients = clients
         self._config = config
-        # The traces the last read left out because they started before the window.
-        self.started_before_window: list[str] = []
 
     def _client(self) -> Any:
         return self._clients.client(_OMNI_SERVICE)
 
     def read_traces(self) -> Iterator[RawTrace]:
-        """Yield each trace that started in the window, with its spans and content log records.
+        """Yield each trace of the window, with its spans and content log records.
 
-        Reads :data:`WINDOW_PAD_SECONDS` past each end of the window and keeps the traces whose
-        first span started inside it (see :func:`traces_in_window`); the traces that started
-        before the window and ran into it are named in ``started_before_window``.
+        Reads back before the window by the longest run and :data:`WINDOW_PAD_SECONDS` past it,
+        and keeps the traces whose root span ended in the window (see :func:`traces_in_window`).
         """
-        self.started_before_window = []
         client = self._client()
         padded = _padded(self._config)
         span_rows, _ = run_omni_query(client, build_omni_sql(padded, session_name="spans"))
         content_rows, _ = run_omni_query(client, _content_sql(padded))
         logs_by_trace = _group_content(content_rows)
-        yield from traces_in_window(
-            _group_traces(span_rows, logs_by_trace),
-            self._config.window,
-            self.started_before_window,
-        )
+        yield from traces_in_window(_group_traces(span_rows, logs_by_trace), self._config)
 
     def read_scores(self) -> Iterator[dict[str, Any]]:
         """Yield each successful evaluator-result record in the window (empty when none).
@@ -793,8 +828,6 @@ class LogsInsightsReader:
     def __init__(self, clients: AwsClients, config: AgentCoreSourceConfig) -> None:
         self._clients = clients
         self._config = config
-        # The traces the last read left out because they started before the window.
-        self.started_before_window: list[str] = []
         # The evaluation result groups the last score read skipped, with when each was created.
         self.skipped_score_groups: list[tuple[str, str]] = []
         # The log groups the last trace read read, in order.
@@ -811,13 +844,11 @@ class LogsInsightsReader:
         return self._runtime_group
 
     def read_traces(self) -> Iterator[RawTrace]:
-        """Yield each of the runtime's traces that started in the window, with spans and content.
+        """Yield each of the runtime's traces of the window, with its spans and content.
 
-        Reads :data:`WINDOW_PAD_SECONDS` past each end of the window and keeps the traces whose
-        first span started inside it (see :func:`traces_in_window`); the traces that started
-        before the window and ran into it are named in ``started_before_window``.
+        Reads back before the window by the longest run and :data:`WINDOW_PAD_SECONDS` past it,
+        and keeps the traces whose root span ended in the window (see :func:`traces_in_window`).
         """
-        self.started_before_window = []
         client = self._client()
         padded = _padded(self._config)
         # Spans are in aws/spans (split telemetry), in the runtime's own group (unified), or in
@@ -836,11 +867,7 @@ class LogsInsightsReader:
             if isinstance(trace_id, str):
                 logs_by_trace.setdefault(trace_id, []).append(record)
         spans = read.spans
-        yield from traces_in_window(
-            self._group_traces(spans, logs_by_trace),
-            self._config.window,
-            self.started_before_window,
-        )
+        yield from traces_in_window(self._group_traces(spans, logs_by_trace), self._config)
 
     def _group_traces(
         self, spans: list[dict[str, Any]], logs_by_trace: dict[str, list[dict[str, Any]]]

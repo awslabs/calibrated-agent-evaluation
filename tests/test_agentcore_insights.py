@@ -34,10 +34,14 @@ from calibrated_agent_evaluation.agentcore.readers import (
     run_logs_insights,
 )
 from calibrated_agent_evaluation.agentcore.session import AwsClients
-from calibrated_agent_evaluation.agentcore.sources import AgentCoreSourceConfig, TimeWindow
+from calibrated_agent_evaluation.agentcore.sources import (
+    DEFAULT_MAX_RUN_SECONDS,
+    AgentCoreSourceConfig,
+    TimeWindow,
+)
 
 # How far the trace reader reads before and past the window (see the readers' window tests).
-_READ_BACK = WINDOW_PAD_SECONDS
+_READ_BACK = int(DEFAULT_MAX_RUN_SECONDS)
 _PAD = WINDOW_PAD_SECONDS
 
 _WINDOW = TimeWindow(start="2026-10-01T00:00:00+00:00", end="2026-10-01T01:00:00+00:00")

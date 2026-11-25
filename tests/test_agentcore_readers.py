@@ -32,10 +32,12 @@ from calibrated_agent_evaluation.agentcore.readers import (
 )
 from calibrated_agent_evaluation.agentcore.session import AwsClients
 from calibrated_agent_evaluation.agentcore.sources import (
+    MAX_RUN_ENV_VAR,
     AgentCoreSourceConfig,
     AgentCoreTraceSource,
     TimeWindow,
     build_omni_sql,
+    max_run_seconds,
 )
 
 _WINDOW = TimeWindow(start="2026-10-01T00:00:00+00:00", end="2026-10-01T01:00:00+00:00")
@@ -184,8 +186,9 @@ def test_factory_builds_the_logs_insights_reader_without_omni() -> None:
 
 # --- which traces a window holds ------------------------------------------------------------
 # A span's record is stamped with the span's end, so a read of [since, until] alone keeps a trace
-# that began before --since while losing the tool spans that ended before it. Both readers read
-# a minute past each end of the window and keep the traces that started inside it.
+# that began before --since while losing the tool spans that ended before it. A trace belongs to
+# the window its root span ended in, and both readers read back before --since by the longest a
+# run lasts, so that trace comes with all its spans.
 
 _PAD = timedelta(seconds=60)
 _EPOCH = datetime(1970, 1, 1, tzinfo=UTC)
@@ -196,8 +199,11 @@ _TIMED_RUNTIME = "nl_sql_agent.DEFAULT"
 _TIMED_GROUP = "/aws/bedrock-agentcore/runtimes/nl_sql_agent-a1b2c3d4e5-DEFAULT"
 
 
-def _timed_span(trace_id: str, span_id: str, start: datetime, end: datetime) -> dict[str, Any]:
-    return {
+def _timed_span(
+    trace_id: str, span_id: str, start: datetime, end: datetime, parent: str | None = None
+) -> dict[str, Any]:
+    """One span; with no ``parent`` it is its trace's root."""
+    span: dict[str, Any] = {
         "traceId": trace_id,
         "spanId": span_id,
         "startTimeUnixNano": (start - _EPOCH) // timedelta(microseconds=1) * 1000,
@@ -205,6 +211,9 @@ def _timed_span(trace_id: str, span_id: str, start: datetime, end: datetime) -> 
         "resource": {"attributes": {"service.name": _TIMED_RUNTIME}},
         "attributes": {"gen_ai.operation.name": "invoke_agent"},
     }
+    if parent is not None:
+        span["parentSpanId"] = parent
+    return span
 
 
 def _omni_rows(spans: list[dict[str, Any]]) -> list[dict[str, Any]]:
@@ -238,10 +247,12 @@ def _insights_results(docs: list[dict[str, Any]], stream: str | None = None) -> 
     }
 
 
-def _padded(window: TimeWindow) -> TimeWindow:
+def _padded(config: AgentCoreSourceConfig) -> TimeWindow:
+    """What a trace read reads: back by the longest run, and a minute past the window."""
+    back = timedelta(seconds=config.run_lookback_seconds())
     return TimeWindow(
-        start=(datetime.fromisoformat(window.start) - _PAD).isoformat(),
-        end=(datetime.fromisoformat(window.end) + _PAD).isoformat(),
+        start=(datetime.fromisoformat(config.window.start) - back).isoformat(),
+        end=(datetime.fromisoformat(config.window.end) + _PAD).isoformat(),
     )
 
 
@@ -252,9 +263,10 @@ def _read_window(
     logs: list[dict[str, Any]],
     *,
     content_group: str | None = None,
+    discover: bool = True,
 ) -> tuple[list[Any], Any]:
     """Read one window through ``kind``'s reader, the AWS reads stubbed, checking each bound."""
-    padded = _padded(config.window)
+    padded = _padded(config)
     clients = _clients()
     reader: OmniReader | LogsInsightsReader
     if kind == "omni":
@@ -274,7 +286,8 @@ def _read_window(
     else:
         stub = Stubber(clients.client("logs"))
         group = content_group or _TIMED_GROUP
-        stub.add_response("describe_log_groups", {"logGroups": [{"logGroupName": group}]})
+        if discover:
+            stub.add_response("describe_log_groups", {"logGroups": [{"logGroupName": group}]})
         bounds = {
             "startTime": math.floor(datetime.fromisoformat(padded.start).timestamp()),
             "endTime": math.ceil(datetime.fromisoformat(padded.end).timestamp()),
@@ -299,54 +312,104 @@ def _read_window(
 
 
 @pytest.mark.parametrize("kind", ["omni", "logs-insights"])
-def test_a_trace_whose_tool_spans_ended_before_since_is_not_owned_complete(kind: str) -> None:
+def test_a_trace_whose_tool_spans_ended_before_since_is_read_whole(kind: str) -> None:
+    # Its root span ends inside the window, so the trace is this window's, and the read reaches
+    # back far enough to bring the tool spans it ended before --since.
     run = captured_run()
     spans = run["span_records"]
-    started = min(int(s["startTimeUnixNano"]) for s in spans)
-    # --since falls inside the run, after its first two tool calls ended.
     first_tools_end = max(
         int(s["endTimeUnixNano"])
         for s in spans
         if s["name"] in ("execute_tool lookup_order", "execute_tool check_refund_policy")
     )
     since = datetime.fromtimestamp(first_tools_end // 10**9 + 1, tz=UTC)
-    assert started < (since - _EPOCH) // timedelta(microseconds=1) * 1000
     runtime = spans[0]["resource"]["attributes"]["service.name"]
     group = spans[0]["resource"]["attributes"]["aws.log.group.names"]
     window = TimeWindow(start=since.isoformat(), end=(since + timedelta(minutes=10)).isoformat())
     config = AgentCoreSourceConfig(runtime=runtime, window=window)
 
-    traces, reader = _read_window(kind, config, spans, run["log_records"], content_group=group)
+    traces, _ = _read_window(kind, config, spans, run["log_records"], content_group=group)
 
-    # The read reached the spans that ended before --since, so the run is known to have begun
-    # before the window: it is left out and named, never yielded with its first tools missing.
-    assert traces == []
-    assert reader.started_before_window == [run["trace_id"]]
+    [trace] = traces
+    assert trace.incomplete is None
+    assert len(trace.span_records) == len(spans)
+    tools = [s for s in trace.span_records if s["name"].startswith("execute_tool")]
+    assert len(tools) == 3
 
 
 @pytest.mark.parametrize("kind", ["omni", "logs-insights"])
-def test_both_readers_bound_until_the_same_way(kind: str) -> None:
+def test_a_run_longer_than_the_read_back_is_flagged_not_stored_as_complete(kind: str) -> None:
+    run = captured_run()
+    spans = run["span_records"]
+    root_end = max(int(s["endTimeUnixNano"]) for s in spans)
+    since = datetime.fromtimestamp(root_end // 10**9 - 1, tz=UTC)
+    runtime = spans[0]["resource"]["attributes"]["service.name"]
+    group = spans[0]["resource"]["attributes"]["aws.log.group.names"]
+    window = TimeWindow(start=since.isoformat(), end=(since + timedelta(minutes=10)).isoformat())
+    # The run lasted about two minutes; a read that reaches back one may have missed its start.
+    config = AgentCoreSourceConfig(
+        runtime=runtime, window=window, max_run_seconds=60, log_group=group
+    )
+
+    traces, _ = _read_window(
+        kind, config, spans, run["log_records"], content_group=group, discover=False
+    )
+
+    [trace] = traces
+    assert trace.incomplete is not None
+    assert MAX_RUN_ENV_VAR in trace.incomplete
+    assert "now 60" in trace.incomplete
+
+
+@pytest.mark.parametrize("kind", ["omni", "logs-insights"])
+def test_both_readers_place_a_trace_in_the_window_its_root_span_ended_in(kind: str) -> None:
     since = datetime(2026, 10, 1, 0, 0, tzinfo=UTC)
     until = datetime(2026, 10, 1, 1, 0, tzinfo=UTC)
     ms = timedelta(milliseconds=1)
     spans = [
-        # Starts on --since: in the window.
-        _timed_span("a" * 32, "s-a", since, since + timedelta(seconds=5)),
-        # Starts just before --until and ends after it: in the window, and read whole.
-        _timed_span("b" * 32, "s-b", until - ms, until + timedelta(seconds=30)),
-        # Starts on --until: the next window's.
-        _timed_span("c" * 32, "s-c", until, until + timedelta(seconds=10)),
-        # Ended before --since: read only through the padding, and not this window's.
-        _timed_span("d" * 32, "s-d", since - timedelta(seconds=50), since - timedelta(seconds=40)),
+        # Started before --since, and its root ended in the window: this window's, read whole.
+        _timed_span("a" * 32, "s-a", since - timedelta(minutes=5), since + timedelta(seconds=5)),
+        # Its root ended just before --until: this window's.
+        _timed_span("b" * 32, "s-b", until - timedelta(seconds=30), until - ms),
+        # Its root ended on --until: the next window's.
+        _timed_span("c" * 32, "s-c", until - timedelta(seconds=10), until),
+        # Its root ended before --since: an earlier window's, read only through the read-back.
+        _timed_span("d" * 32, "s-d", since - timedelta(seconds=50), since - timedelta(seconds=1)),
+        # Spans that ended in the window, but no root span: named, not stored.
+        _timed_span(
+            "e" * 32, "s-e", until - timedelta(minutes=2), until - timedelta(minutes=1), "s-root"
+        ),
+        # No root, and a span that ended after --until: the window its root ends in is later.
+        _timed_span(
+            "f" * 32, "s-f", until - timedelta(seconds=5), until + timedelta(seconds=5), "s-root"
+        ),
     ]
     config = AgentCoreSourceConfig(
         runtime=_TIMED_RUNTIME, window=TimeWindow(start=since.isoformat(), end=until.isoformat())
     )
 
-    traces, reader = _read_window(kind, config, spans, [])
+    traces, _ = _read_window(kind, config, spans, [])
 
-    assert sorted(t.trace_id for t in traces) == ["a" * 32, "b" * 32]
-    assert reader.started_before_window == []
+    placed = {t.trace_id: t for t in traces}
+    assert sorted(placed) == ["a" * 32, "b" * 32, "e" * 32]
+    assert placed["a" * 32].incomplete is None
+    assert placed["b" * 32].incomplete is None
+    assert placed["e" * 32].awaiting_root
+    assert "no root span" in (placed["e" * 32].incomplete or "")
+
+
+def test_the_longest_run_comes_from_the_environment_and_a_bad_value_is_refused(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.delenv(MAX_RUN_ENV_VAR, raising=False)
+    assert max_run_seconds() == 900
+    monkeypatch.setenv(MAX_RUN_ENV_VAR, "1800")
+    assert _config().run_lookback_seconds() == 1800
+    assert _config(max_run_seconds=120).run_lookback_seconds() == 120
+    for bad in ("0", "-5", "fifteen minutes", "inf"):
+        monkeypatch.setenv(MAX_RUN_ENV_VAR, bad)
+        with pytest.raises(AgentCoreError, match=MAX_RUN_ENV_VAR):
+            max_run_seconds()
 
 
 # --- a window read soon after it ends, through either reader ----------------------------------

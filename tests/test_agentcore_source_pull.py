@@ -5,6 +5,7 @@
 
 from __future__ import annotations
 
+import dataclasses
 from collections.abc import Iterator
 from datetime import datetime, timedelta
 from typing import Any
@@ -163,6 +164,16 @@ def test_two_mixed_session_traces_rekeying_to_one_id_refuse_rather_than_overwrit
     assert second.error is not None
     assert "overwrite" in second.error
     assert src.rekeyed == [("t-1", "rt-9")]
+
+
+def test_a_trace_the_reader_could_not_read_whole_is_named_and_not_stored() -> None:
+    reason = "trace 't-1' started before the read began"
+    cut = dataclasses.replace(_raw("t-1"), incomplete=reason)
+
+    first, second = list(_source(_FakeReader([cut, _raw("t-2")])).pull())
+
+    assert (first.source_id, first.otlp, first.error) == ("t-1", None, reason)
+    assert second.otlp is not None
 
 
 def test_a_trace_missing_its_content_is_refused_not_emptied() -> None:

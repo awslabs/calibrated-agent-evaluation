@@ -97,6 +97,20 @@ class AgentCoreSourceConfig(CalibratedAgentEvaluationModel):
     # The runtime's own log group (/aws/bedrock-agentcore/runtimes/<runtime id>-<endpoint>), for a
     # caller that knows the runtime; ``None`` finds it from ``runtime`` (see span_groups).
     log_group: str | None = None
+    # How long a run can last: a window read reaches this far back before its start, so a run that
+    # ended in the window is read whole. ``None`` reads it from the environment (max_run_seconds).
+    max_run_seconds: float | None = None
+
+    @field_validator("max_run_seconds")
+    @classmethod
+    def _positive_run(cls, value: float | None) -> float | None:
+        if value is not None and not value > 0:
+            raise ValueError(f"max_run_seconds must be a positive number of seconds, got {value!r}")
+        return value
+
+    def run_lookback_seconds(self) -> float:
+        """How far before the window's start a read reaches: ``max_run_seconds``, or the env's."""
+        return self.max_run_seconds if self.max_run_seconds is not None else max_run_seconds()
 
     @field_validator("log_group")
     @classmethod
@@ -132,6 +146,39 @@ class AgentCoreSourceConfig(CalibratedAgentEvaluationModel):
 # --- read-path helpers: pure, response-shaped, directly testable ---------------------------
 
 _MAX_OMNI_WINDOW_DAYS = 365
+MAX_RUN_ENV_VAR = "CALIBRATED_AGENT_EVALUATION_AGENTCORE_MAX_RUN_SECONDS"
+#: How long a run can last, by default: a window read reaches this far back before ``--since``.
+DEFAULT_MAX_RUN_SECONDS = 900.0
+
+
+def max_run_seconds(environ: dict[str, str] | None = None) -> float:
+    """How long a run can last, from ``CALIBRATED_AGENT_EVALUATION_AGENTCORE_MAX_RUN_SECONDS``.
+
+    A trace belongs to the window its root span ended in, and its spans are stamped as they end, so
+    a window read reaches this far back before ``--since`` to bring the run's earlier spans along.
+    :data:`DEFAULT_MAX_RUN_SECONDS` when unset.
+
+    Raises:
+        AgentCoreError: The variable is set to something that is not a positive number.
+    """
+    import os
+
+    env = environ if environ is not None else dict(os.environ)
+    raw = env.get(MAX_RUN_ENV_VAR, "").strip()
+    if not raw:
+        return DEFAULT_MAX_RUN_SECONDS
+    try:
+        value = float(raw)
+    except ValueError:
+        value = float("nan")
+    if not value > 0 or value == float("inf"):
+        raise AgentCoreError(
+            f"{MAX_RUN_ENV_VAR}={raw!r} is not a positive number of seconds; set it to the longest "
+            f"a run of this agent lasts, or unset it for {DEFAULT_MAX_RUN_SECONDS:g}"
+        )
+    return value
+
+
 # The charset an AgentCore runtime name may use; enforced so it is safe to interpolate into SQL.
 _RUNTIME_NAME_CHARS = frozenset("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789._-")
 # Logs Insights returns at most this many rows per query; a match above it is a truncated read.
@@ -225,6 +272,11 @@ class RawTrace:
     distinct ``session.id`` values the trace carried (more than one is a mixed-session trace);
     ``runtime_session_id`` is the runtime's own session id, used when a mixed-session trace is
     re-keyed.
+
+    ``incomplete`` is why the reader could not read the trace whole (its root span was not read,
+    or it began before the read did), ``None`` for a trace read whole; such a trace is reported by
+    name and never stored. ``awaiting_root`` is set when the reason is a root span not read yet,
+    which a later read of a young window can still find.
     """
 
     trace_id: str
@@ -232,6 +284,8 @@ class RawTrace:
     log_records: list[dict[str, Any]]
     session_ids: tuple[str, ...] = ()
     runtime_session_id: str | None = None
+    incomplete: str | None = None
+    awaiting_root: bool = False
 
 
 @runtime_checkable
@@ -317,6 +371,10 @@ class AgentCoreTraceSource:
                 "in the window"
             )
         for raw in raws:
+            if raw.awaiting_root:
+                return signature, f"trace {raw.trace_id!r}'s root span has not been read yet"
+            if raw.incomplete is not None:
+                continue  # read as whole as it will be; reported by name
             if agent_spans_missing(raw.span_records):
                 return signature, f"trace {raw.trace_id!r} has no agent (invoke_agent) span yet"
             try:
@@ -328,15 +386,6 @@ class AgentCoreTraceSource:
     def read_scores(self) -> Iterator[dict[str, Any]]:
         """The reader's evaluator-result records (mapped to labels by the scores module)."""
         return self._reader.read_scores()
-
-    @property
-    def started_before_window(self) -> list[str]:
-        """The traces the last read left out because they began before the window and ran into it.
-
-        A trace belongs to the window its first span started in, so these are an earlier window's.
-        Empty for a reader that does not report them.
-        """
-        return list(getattr(self._reader, "started_before_window", ()))
 
     @property
     def groups_read(self) -> tuple[str, ...]:
@@ -357,6 +406,9 @@ class AgentCoreTraceSource:
         return list(getattr(self._reader, "skipped_score_groups", ()))
 
     def _to_source_trace(self, raw: RawTrace) -> SourceTrace:
+        if raw.incomplete is not None:
+            # Read without all its spans: named and skipped, never stored as if whole.
+            return SourceTrace(source_id=raw.trace_id, error=raw.incomplete)
         try:
             trace_id, session_id = self._resolve_session(raw)
             otlp = adot_to_otlp(raw.span_records, raw.log_records)

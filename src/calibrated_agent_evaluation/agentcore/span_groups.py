@@ -28,7 +28,9 @@ The API, for every reader of a runtime's spans:
   ``FilterLogEvents``; each returns a :class:`SpanGroupRead`: the spans merged and deduplicated by
   ``(traceId, spanId)``, the content records, and the groups read, in order;
 - :func:`split_by_stream` and :func:`merge_spans` are the two steps those reads share, for a
-  caller that reads the groups itself.
+  caller that reads the groups itself;
+- :func:`is_invocation_span` and :func:`root_span` pick out a run's ``/invocations`` server span,
+  the runtime's own request span, which roots the run and names its runtime session.
 
 ``aws/spans`` stays the only group for the spans a Gateway writes about itself (its Policy
 decisions), since those never go to a runtime's group.
@@ -46,6 +48,7 @@ from calibrated_agent_evaluation.agentcore.errors import (
     AgentCoreLogGroupUnresolved,
     AgentCoreSettlingLag,
 )
+from calibrated_agent_evaluation.normalize.otlp_json import attributes
 
 if TYPE_CHECKING:
     from calibrated_agent_evaluation.agentcore.sources import AgentCoreSourceConfig
@@ -58,10 +61,12 @@ __all__ = [
     "SPANS_STREAM",
     "SpanGroupRead",
     "discover_runtime_log_group",
+    "is_invocation_span",
     "is_runtime_log_group",
     "merge_spans",
     "read_span_groups",
     "read_span_groups_from_store",
+    "root_span",
     "runtime_log_group",
     "runtime_log_group_for_arn",
     "split_by_stream",
@@ -86,6 +91,43 @@ _RUNTIME_GROUP = re.compile(re.escape(RUNTIME_LOG_GROUP_PREFIX) + f"({_RUNTIME_I
 #: score reader's job id). The split removes it; nothing else should rely on it.
 LOG_STREAM_KEY = "__agentcore_log_stream__"
 _DISCOVERY_MAX_PAGES = 100
+# How an OTLP exporter spells a server span's kind (name, proto name, or enum value).
+_SERVER_KINDS: frozenset[object] = frozenset({"SERVER", "SPAN_KIND_SERVER", 2})
+_INVOCATIONS_ROUTE = "/invocations"
+
+
+def is_invocation_span(span: dict[str, Any]) -> bool:
+    """Whether ``span`` is the runtime's own ``/invocations`` server span for a request.
+
+    The runtime opens it around every invocation, so it encloses the run's other spans, and its
+    ``session.id`` is the session the client sent (an agent's own spans can carry another).
+    """
+    return (
+        span.get("kind") in _SERVER_KINDS
+        and attributes(span).get("http.route") == _INVOCATIONS_ROUTE
+    )
+
+
+def root_span(spans: Iterable[dict[str, Any]]) -> dict[str, Any] | None:
+    """The span that roots a run's tree, or ``None`` when none was read.
+
+    A runtime's ``/invocations`` server span roots the run though its parent is the caller's span,
+    which the runtime never records; a span with no parent at all is a root too. Of several, the
+    one that started first. ``None`` when the read holds neither: the root has not been read.
+    """
+    candidates = [s for s in spans if is_invocation_span(s) or not s.get("parentSpanId")]
+    if not candidates:
+        return None
+    return min(candidates, key=lambda s: _nanos(s.get("startTimeUnixNano")) or 0)
+
+
+def _nanos(value: Any) -> int | None:
+    if isinstance(value, bool) or not isinstance(value, int | str):
+        return None
+    try:
+        return int(value)
+    except ValueError:
+        return None
 
 
 @dataclass(frozen=True)

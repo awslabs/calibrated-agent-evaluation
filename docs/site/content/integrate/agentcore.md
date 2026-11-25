@@ -91,12 +91,17 @@ calibrated-agent-evaluation ingest --source agentcore --runtime orderbot.DEFAULT
   --since 2026-11-06T18:00:00+00:00 --until 2026-11-06T19:00:00+00:00
 ```
 
-A window holds the traces that started inside it, from `--since` up to but not including
-`--until`, on both readers (Logs Insights, the default, and `--omni`). A span's record is stamped
-when the span ends, so the ingest reads a minute past each end of the window. A trace that started
-before `--since` and ran into the window belongs to the earlier window: it is named on a
-`[left out]` line and not stored, since this window would hold it without its first tool calls.
-Ingest a window that starts before it to store it whole.
+A window holds the traces whose run ended inside it, from `--since` up to but not including
+`--until`, on both readers (Logs Insights, the default, and `--omni`): a trace belongs to the
+window its root span, the runtime's `/invocations` span, ended in. CloudWatch stamps each span when
+it ends, so the ingest reads back before `--since` by the longest a run lasts,
+`CALIBRATED_AGENT_EVALUATION_AGENTCORE_MAX_RUN_SECONDS` (900 by default), and a run that started
+before `--since` is stored whole, with the tool calls it made before then. A run that ends on or
+after `--until` is the next window's. Two kinds of trace are named and not stored, since this
+window can't hold them whole: one that started at or before the start of the read (raise the
+setting above how long the run lasted), and one with spans that ended in the window but no root
+span, because the run went on past `--until` or its last spans were never exported (ingest a
+window that ends after the run did).
 
 The Logs Insights reader reads the runtime's spans from two places, since AgentCore writes them to
 one or the other by the runtime's telemetry layout: the shared `aws/spans` group, and the `spans`
