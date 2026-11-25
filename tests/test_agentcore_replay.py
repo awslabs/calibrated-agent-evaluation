@@ -280,19 +280,26 @@ def test_an_input_without_one_prompt_text_cannot_be_compared(
 def test_a_reloaded_replay_root_keeps_its_run_provenance(
     h1: dict[str, Path], tmp_path: Path
 ) -> None:
+    from calibrated_agent_evaluation.agentcore.replay import RuntimeRunManifest, replay_provenance
     from calibrated_agent_evaluation.cli import main
     from calibrated_agent_evaluation.cli.dispatch import EXIT_OK
 
-    dumped, reloaded = tmp_path / "dump", tmp_path / "reloaded"
-    assert main(["--root", str(h1["treatment"]), "dump", str(dumped)]) == EXIT_OK
-    assert main(["--root", str(reloaded), "load", str(dumped)]) == EXIT_OK
+    # Each as the executor leaves it (its run manifest only) and as provenance records.
+    executor_root = copy_root(h1["treatment"], tmp_path / "executor-root")
+    as_run_manifest(executor_root)
+    for name, root in (("executor", executor_root), ("records", h1["treatment"])):
+        first = _check(
+            h1["control"], root, h1["development"], after_provenance=replay_provenance(root)
+        )
+        dumped, reloaded = tmp_path / f"{name}-dump", tmp_path / f"{name}-reloaded"
+        assert main(["--root", str(root), "dump", str(dumped)]) == EXIT_OK
+        assert main(["--root", str(reloaded), "load", str(dumped)]) == EXIT_OK
 
-    first = _check(h1["control"], h1["treatment"], h1["development"])
-    again = _check(h1["control"], reloaded, h1["development"])
-    assert again.after_provenance_sha256 == first.after_provenance_sha256
-    assert provenance_digest(ProvenanceStore(reloaded).provenance()) == (
-        first.after_provenance_sha256
-    )
+        source = replay_provenance(reloaded)
+        assert type(source) is (RuntimeRunManifest if name == "executor" else ProvenanceStore)
+        assert provenance_digest(source.provenance()) == first.after_provenance_sha256
+        again = _check(h1["control"], reloaded, h1["development"], after_provenance=source)
+        assert again.after_provenance_sha256 == first.after_provenance_sha256
 
 
 def test_modes_no_slice_guards_are_listed(h1: dict[str, Path], tmp_path: Path) -> None:

@@ -185,8 +185,8 @@ ID. The manifest is a pair of files, `agentcore_run_record.json` (the one the li
 and `agentcore_run_record.csv`, with one record per run. Each file is rewritten atomically while it
 holds a lock on their directory, so two runs writing at once both keep their record. The pair goes
 to `<root>/records/agentcore/` unless you pass `--log-dir`. `calibrated-agent-evaluation dump` and
-`calibrated-agent-evaluation load` do not carry that directory, so copy it yourself to keep the
-provenance.
+`calibrated-agent-evaluation load` carry that directory with the root's other records, so a
+reloaded root keeps its runs' provenance; a manifest under another `--log-dir` you copy yourself.
 
 In a live run, the executor makes a new runtime session ID and W3C trace context for each input, invokes
 the runtime with them, reads the final answer from the response, reads the run's span tree, and

@@ -219,6 +219,42 @@ def test_audit_retest_reads_the_run_manifest_the_executor_leaves_in_a_replay_roo
     )
 
 
+def test_dump_then_load_of_an_executor_replay_root_retests_to_the_same_decision(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from _helpers import parity_sha256
+
+    h1 = _H1(tmp_path)
+    as_run_manifest(h1.before)
+    as_run_manifest(h1.after)
+    here = _ab_root(tmp_path, monkeypatch, "here")
+    assert _retest(here, h1.args(), "--verdicts", "human") == EXIT_OK
+
+    moved: list[Path] = []
+    for side, replay in (("before", h1.before), ("after", h1.after)):
+        dumped, reloaded = tmp_path / f"{side}-dump", tmp_path / f"{side}-reloaded"
+        assert main(["--root", str(replay), "dump", str(dumped)]) == EXIT_OK
+        assert main(["--root", str(reloaded), "load", str(dumped)]) == EXIT_OK
+        assert not (reloaded / "records" / "agentcore-run-provenance").exists()
+        moved.append(reloaded)
+    there = _ab_root(tmp_path, monkeypatch, "there")
+    assert _retest(there, _args(moved[0], moved[1], h1), "--verdicts", "human") == EXIT_OK
+
+    def decision(root: Path) -> list[Any]:
+        [improve] = _improves(root)
+        [audit] = _audits(root)
+        return [
+            improve.verdict,
+            improve.paired,
+            improve.panel,
+            audit.before_provenance_sha256,
+            audit.after_provenance_sha256,
+            audit.confirmation_prompt_digests,
+        ]
+
+    assert parity_sha256(decision(there)) == parity_sha256(decision(here))
+
+
 def test_a_failed_audit_write_names_the_stored_improve_record_and_the_decided_slice(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:

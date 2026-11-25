@@ -15,6 +15,8 @@ from pathlib import Path
 
 import pytest
 
+from _replay_fixture import BUNDLE_ARN, CONTROL
+from _replay_fixture import run_record as agentcore_run_record
 from calibrated_agent_evaluation.cli import main
 from calibrated_agent_evaluation.cli.dispatch import EXIT_DOMAIN_ERROR, EXIT_OK
 from calibrated_agent_evaluation.cli.records import (
@@ -65,6 +67,7 @@ _SAMPLES = {
     "agentcore-online": online_record,
     "agentcore-session": session_log,
     "agentcore-read": read_record,
+    "agentcore": lambda: agentcore_run_record("h1-c00", BUNDLE_ARN, CONTROL),
 }
 
 

@@ -119,6 +119,10 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   store beside it, skipping any label the store already holds, and its summary counts them. It
   brought the traces only, so `audit retest` and `improve --evaluate` on roots filled from Langfuse
   refused for want of verdicts that were in Langfuse. A dry run copies no label.
+- `calibrated-agent-evaluation dump` and `load` carry the AgentCore Runtime executor's run
+  manifest under `<root>/records/agentcore`, so a replay root moved with them keeps the run
+  provenance `audit retest` checks. A reloaded executor replay root had none, and the re-test
+  refused every trace in it.
 
 ## [0.1.0] - 2026-11-24
 

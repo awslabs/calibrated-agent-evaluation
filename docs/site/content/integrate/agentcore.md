@@ -53,8 +53,9 @@ runtime ARN, qualifier and version (and whether the version came from the endpoi
 configuration bundle, the timing, the attempts, the response status and how the session was stopped.
 The manifest is the pair `agentcore_run_record.json`, which is read back, and
 `agentcore_run_record.csv`, one record per run, each file written atomically under a lock on the log
-directory. `calibrated-agent-evaluation dump` and `calibrated-agent-evaluation load` do not carry
-it.
+directory. In the default log directory, `<root>/records/agentcore`, the manifest is one of the
+root's records, so `calibrated-agent-evaluation dump` and `calibrated-agent-evaluation load` carry
+it with the traces; a manifest under another `--log-dir` is not carried.
 
 Each stored trace also carries its run's session ID as `session_id`, the same value as its run
 record. `calibrated-agent-evaluation ingest --source agentcore` fills `session_id` from the

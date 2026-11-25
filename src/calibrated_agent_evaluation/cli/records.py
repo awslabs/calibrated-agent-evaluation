@@ -72,6 +72,10 @@ RECORD_KINDS: tuple[str, ...] = (
     "agentcore-online",
     "agentcore-session",
     "agentcore-read",
+    # The AgentCore Runtime executor's run manifest, which it writes to `<root>/records/agentcore`
+    # unless given another log directory; a replay root's run provenance when it holds no
+    # agentcore-run-provenance records.
+    "agentcore",
 )
 
 # Records are read from the JSON file, the lossless one of the pair every store writes.
@@ -319,7 +323,25 @@ def _import_codec(kind: str) -> _Codec:
             dump=lambda rs, p: dump_read_records(rs, p, fmt=_FMT),
             id_of=lambda r: r.read_id,
         )
+    if kind == "agentcore":
+        from calibrated_agent_evaluation.agentcore.run_manifest import RUN_RECORD_STORE
+
+        return _Codec(
+            load=lambda p: RUN_RECORD_STORE.load(p, _FMT),
+            dump=lambda rs, p: RUN_RECORD_STORE.dump(rs, p, _FMT),
+            # A run manifest is a log: one trace id may be run more than once, so a run is known
+            # by its whole content, and only an identical copy of a run is a repeat.
+            id_of=_run_id,
+        )
     raise CliError(f"unknown record kind {kind!r} (expected one of {list(RECORD_KINDS)})")
+
+
+def _run_id(record: Any) -> str:
+    """A run manifest record's id: its trace id and the digest of its whole content."""
+    import json
+
+    content = json.dumps(record.model_dump(mode="json"), sort_keys=True, separators=(",", ":"))
+    return f"{record.trace_id}|{hashlib.sha256(content.encode('utf-8')).hexdigest()}"
 
 
 def records_dir(root: Path, kind: str) -> Path:

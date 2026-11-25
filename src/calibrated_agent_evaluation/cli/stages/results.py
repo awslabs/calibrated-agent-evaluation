@@ -19,7 +19,7 @@ from pathlib import Path
 from calibrated_agent_evaluation.cli.dispatch import EXIT_OK, StageOutcome
 from calibrated_agent_evaluation.cli.errors import CliError, UsageError
 
-_NO_ESTIMATE = frozenset({"agentcore-online", "agentcore-session", "agentcore-read"})
+_NO_ESTIMATE = frozenset({"agentcore-online", "agentcore-session", "agentcore-read", "agentcore"})
 """Record kinds that report no estimate and are not passed to the results table."""
 
 
