@@ -76,6 +76,11 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   classed calibratable. Read with no judge (`ingest --with-scores`, `read_scores`), a result with
   a label and no value is refused with `AgentCoreScoreCategorical`; the ingest skips and counts
   it rather than storing a FAIL.
+- An AgentCore judge run that an `Evaluate` call fails part way, on a network error, a service
+  error or throttling, now names how many billed calls had returned verdicts before it and their
+  cost, and says nothing from the run was stored, so running it again bills them again. It says
+  the call failed before any verdict was produced only when no call was billed; before, it said so
+  whatever had been billed.
 - The Langfuse store keeps each trace, span and label in metadata as a string that starts with
   `calibrated-agent-evaluation-json:`, so a whole-number float such as `149.0` reads back as
   written. Langfuse parsed the envelopes the library wrote as JSON and returned such numbers as

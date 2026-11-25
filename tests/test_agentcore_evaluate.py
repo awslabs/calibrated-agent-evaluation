@@ -1160,7 +1160,8 @@ def test_a_connection_error_on_evaluate_is_logged_as_a_failed_call(
     clients.client("bedrock-agentcore").meta.events.register("before-send.*.*", cut_off)
     with (
         caplog.at_level("INFO", logger="calibrated_agent_evaluation.agentcore.evaluate"),
-        pytest.raises(AgentCoreError, match="Could not connect"),
+        # No call was billed, so the refusal says no verdict was produced.
+        pytest.raises(AgentCoreError, match="failed before any verdict was produced: Could not"),
     ):
         run_agentcore_judge(_judge(), [_trace("t-1")], clients=clients, confirm=_approve)
     # Worded as a call the service answered with an error is, with no cost figure.
@@ -1170,6 +1171,50 @@ def test_a_connection_error_on_evaluate_is_logged_as_a_failed_call(
     assert not any("billed call" in r.getMessage() for r in caplog.records)
     assert "$" not in caplog.text
     assert budget.used == 1
+
+
+def test_a_connection_error_after_scored_traces_names_how_many_were_billed_and_that_none_was_stored(
+    tmp_path: Any,
+) -> None:
+    from botocore.awsrequest import AWSResponse
+    from botocore.exceptions import EndpointConnectionError
+
+    clients = _budgeted_clients()
+    traces = [_trace(f"t-{i}") for i in range(3)]
+    by_aws_id = {aws_trace_id(t.trace_id): t.trace_id for t in traces}
+
+    def target(params: dict[str, Any], context: dict[str, Any], **_: Any) -> None:
+        context["evaluated"] = by_aws_id[params["evaluationTarget"]["traceIds"][0]]
+
+    def answer(context: dict[str, Any], **_: Any) -> Any:
+        # The first two calls are answered; the network drops on the third.
+        if context["evaluated"] == "t-2":
+            raise EndpointConnectionError(
+                endpoint_url="https://bedrock-agentcore.us-east-1.amazonaws.com"
+            )
+        return AWSResponse("https://stub", 200, {}, None), {
+            "evaluationResults": [_result(context["evaluated"])]
+        }
+
+    events = clients.client("bedrock-agentcore").meta.events
+    events.register("before-parameter-build.bedrock-agentcore.Evaluate", target)
+    events.register("before-call.bedrock-agentcore.Evaluate", answer)
+    backend = LocalBackend(root=str(tmp_path / "store"))
+
+    with pytest.raises(AgentCoreError) as raised:
+        run_agentcore_judge(_judge(), traces, clients=clients, confirm=_approve, store=backend)
+
+    message = str(raised.value)
+    assert message.startswith(
+        "the AgentCore Evaluate call for judge 'correctness' failed after 2 billed call(s) had "
+        "returned verdicts ($0.0030 at the us-east-1 rates): Could not connect"
+    )
+    assert message.endswith(
+        "Nothing from the run was stored: a run stores its verdicts only once every call has "
+        "mapped, so running it again bills those calls again"
+    )
+    assert "before any verdict" not in message
+    assert all(backend.get_scores(t.trace_id) == [] for t in traces)
 
 
 def test_a_call_whose_response_timed_out_is_logged_as_failed_and_maybe_billed(
@@ -1368,12 +1413,20 @@ def test_a_failed_call_stops_new_calls_counts_the_ones_in_flight_and_stores_noth
 
     with (
         caplog.at_level("INFO", logger="calibrated_agent_evaluation.agentcore.evaluate"),
-        pytest.raises(AgentCoreError, match="ValidationException"),
+        pytest.raises(AgentCoreError, match="ValidationException") as raised,
     ):
         run_agentcore_judge(
             _judge(), traces, clients=clients, confirm=_approve, store=backend, max_concurrency=2
         )
 
+    # The call in flight when t-1 failed was answered and billed, so the refusal counts it.
+    message = str(raised.value)
+    assert (
+        "failed after 1 billed call(s) had returned verdicts ($0.0015 at the us-east-1 rates)"
+        in message
+    )
+    assert "Nothing from the run was stored" in message
+    assert "before any verdict" not in message
     # The first two calls were in flight together; nothing started after the failure was seen.
     assert sorted(gate.started) == ["t-0", "t-1"]
     # The one answered is logged with its usage, and the one that failed as failed.
