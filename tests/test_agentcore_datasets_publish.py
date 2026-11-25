@@ -68,7 +68,6 @@ def test_plan_reports_what_a_first_publish_would_create() -> None:
     assert plan.creates_dataset
     assert (plan.region, plan.schema_type) == ("us-west-2", "AGENTCORE_EVALUATION_PREDEFINED_V1")
     assert (plan.n_scenarios, plan.n_with_assertions, plan.n_with_trajectory) == (3, 1, 3)
-    assert plan.next_version == "1"
     account.done()
 
 
@@ -96,7 +95,7 @@ def test_republishing_a_changed_slice_creates_the_next_version() -> None:
     account.delete(2).get("ACTIVE", count=0).add(3).get("ACTIVE", count=3)
     account.version("2").get("ACTIVE").versions(2, 1)
     plan = plan_publish(account.clients, slice_, NAME)
-    assert (plan.creates_dataset, plan.next_version, plan.unchanged) == (False, "2", False)
+    assert (plan.creates_dataset, plan.existing_id, plan.unchanged) == (False, DATASET_ID, False)
 
     published = publish(account.clients, slice_, plan, clock=_Clock(), **_NO_SLEEP)
 
@@ -428,12 +427,14 @@ def test_unlisted_operations_are_refused_before_sending() -> None:
         account.done()
 
 
-def test_plan_for_an_existing_dataset_names_the_next_version_without_writing() -> None:
+def test_plan_for_an_existing_dataset_versions_it_without_writing() -> None:
     account = Account().existing().versions(1)
 
     plan = plan_publish(account.clients, a_slice(published=pointer("1")), NAME)
 
-    assert (plan.creates_dataset, plan.existing_id, plan.next_version) == (False, DATASET_ID, "2")
+    assert (plan.creates_dataset, plan.existing_id, plan.unchanged) == (False, DATASET_ID, False)
+    # AgentCore numbers the version when it creates it, so the plan names no number.
+    assert not hasattr(plan, "next_version")
     account.done()
     # Nothing else was queued, so any write here would have raised.
     with pytest.raises(StubResponseError):
@@ -487,7 +488,7 @@ def test_an_existing_dataset_on_a_later_page_is_found() -> None:
 
     plan = plan_publish(account.clients, a_slice(published=pointer("2")), NAME)
 
-    assert (plan.existing_id, plan.next_version) == (DATASET_ID, "3")
+    assert (plan.creates_dataset, plan.existing_id) == (False, DATASET_ID)
     account.done()
 
 
@@ -515,7 +516,7 @@ def test_a_first_publish_that_stopped_part_way_is_finished_by_publishing_again()
     retry.delete(2).get("ACTIVE", count=0).add(2).get("ACTIVE", count=2)
     retry.version("1").get("ACTIVE").versions(1)
     plan = plan_publish(retry.clients, slice_, NAME)
-    assert (plan.creates_dataset, plan.next_version) == (False, "1")
+    assert (plan.creates_dataset, plan.existing_id) == (False, DATASET_ID)
 
     assert publish(retry.clients, slice_, plan, clock=_Clock(), **_NO_SLEEP).version == "1"
     retry.done()

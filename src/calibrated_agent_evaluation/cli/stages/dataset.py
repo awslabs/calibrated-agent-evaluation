@@ -259,7 +259,7 @@ def _publish(args: argparse.Namespace) -> StageOutcome:
         what = (
             f"creates a new dataset {name!r}"
             if plan.creates_dataset
-            else f"creates version {plan.next_version} of dataset {name!r} ({plan.existing_id})"
+            else f"creates a new version of dataset {name!r} ({plan.existing_id})"
         )
         plan_lines = [
             f"  dataset: {name} in {plan.region}",

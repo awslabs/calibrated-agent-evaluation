@@ -357,6 +357,28 @@ def test_plan_without_yes_writes_nothing(aws, slice_file, capsys):
     account.done()
 
 
+def test_a_plan_after_the_newest_version_was_deleted_names_no_version_aws_would_skip(
+    aws, tmp_path, capsys
+):
+    from agentcore_dataset_stubs import a_slice, pointer
+
+    # Versions 1 and 2 were published and version 2 deleted: AgentCore lists only version 1 and
+    # numbers the next one 3, so highest-plus-one would name a version it never creates.
+    path = tmp_path / "slice.json"
+    write_slice(path, a_slice(3, published=pointer("1")))
+    account = aws.account()
+    account.existing().versions(1)
+
+    argv = ["dataset", "publish", str(path), "--name", "orderbot_regressions"]
+    assert main([*argv, "--region", "us-west-2"]) == EXIT_OK
+
+    out = capsys.readouterr().out
+    assert "creates a new version of dataset 'orderbot_regressions'" in out
+    assert "version 2" not in out
+    assert "Nothing was written" in out
+    account.done()
+
+
 def test_publish_with_yes_records_the_version_in_the_slice_file(aws, slice_file, capsys):
     account = aws.account()
     account.no_datasets().create().get("ACTIVE").version("1").get("ACTIVE").versions(1)

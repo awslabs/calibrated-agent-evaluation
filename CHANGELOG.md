@@ -36,6 +36,10 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   missing ones. On macOS, which refuses the memory cap, results said limits were applied while the
   code ran with no memory limit. `score --scorer code` on the local sandbox now says which limit
   the code ran without.
+- The `dataset publish` plan for an existing dataset says it creates a new version, with no
+  number. It named the highest listed version plus one, which was wrong once the newest version
+  had been deleted, since AgentCore does not reuse a deleted version's number.
+  `DatasetPlan.next_version` is gone.
 - The Langfuse store keeps each trace, span and label in metadata as a string that starts with
   `calibrated-agent-evaluation-json:`, so a whole-number float such as `149.0` reads back as
   written. Langfuse parsed the envelopes the library wrote as JSON and returned such numbers as

@@ -420,13 +420,13 @@ calibrated-agent-evaluation dataset publish slice.json --name orderbot_regressio
 ```
 
 Without `--yes`, `publish` only prints its plan: the dataset, the region, the schema, how many
-scenarios have assertions and a tool order, and whether it creates a dataset or the next version
-of one. With `--yes` it creates the dataset (or replaces the draft of the one the slice was
-published to), waits until AgentCore reports it active, freezes it as a numbered version, and
-writes that version's ARN and number into the slice file. A version never changes after that, so
-a result can always name the exact test cases it used. Rebuilding with `--force` keeps the slice's
-version, so the next publish creates the version after it; publishing an unchanged slice creates
-nothing.
+scenarios have assertions and a tool order, and whether it creates a dataset or a new version of
+one. AgentCore numbers the version when it creates it, so the plan names no number. With `--yes`
+it creates the dataset (or replaces the draft of the one the slice was published to), waits until
+AgentCore reports it active, freezes it as a numbered version, and writes that version's ARN and
+number into the slice file. A version never changes after that, so a result can always name the
+exact test cases it used. Rebuilding with `--force` keeps the slice's version, so the next publish
+creates a new version of the same dataset; publishing an unchanged slice creates nothing.
 
 `calibrated-agent-evaluation dataset pull --dataset-id ID --version N --out FILE` reads a published
 version back into a slice file. It refuses the editable draft, a version that does not exist, a

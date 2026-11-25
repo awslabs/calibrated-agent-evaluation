@@ -132,7 +132,6 @@ class DatasetPlan:
     n_with_trajectory: int
     digest: str
     existing_id: str | None
-    next_version: str
     unchanged: bool
 
     @property
@@ -157,7 +156,7 @@ def plan_publish(clients: AwsClients, slice_: DatasetSlice, name: str) -> Datase
     control = clients.client(_SERVICE)
     existing = _find_dataset(control, name)
     if existing is None:
-        next_version, existing_id, unchanged = "1", None, False
+        existing_id, unchanged = None, False
     else:
         existing_id = str(existing["datasetId"])
         if existing.get("schemaType") != schema:
@@ -180,7 +179,8 @@ def plan_publish(clients: AwsClients, slice_: DatasetSlice, name: str) -> Datase
                 f"{existing.get('schemaType')}) and this slice was not published to it; choose "
                 "another --name, or pull that dataset to start from it"
             )
-        next_version = str(max(versions, default=0) + 1)
+        # No version number is planned: AgentCore numbers the version when it creates it, and
+        # skips the number of a deleted one, which no read lists.
         unchanged = pointer is not None and versions != [] and pointer.content_digest == digest
     return DatasetPlan(
         name=name,
@@ -195,7 +195,6 @@ def plan_publish(clients: AwsClients, slice_: DatasetSlice, name: str) -> Datase
         ),
         digest=digest,
         existing_id=existing_id,
-        next_version=next_version,
         unchanged=unchanged,
     )
 
