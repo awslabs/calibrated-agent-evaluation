@@ -10,7 +10,7 @@ import json
 import logging
 from collections.abc import Iterator
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 
 import pytest
 
@@ -398,22 +398,105 @@ def test_a_blank_span_session_is_stored_with_none_and_the_pull_continues(tmp_pat
     assert backend.get_trace("t-real").session_id == "s-1"
 
 
-def test_a_rekeyed_trace_carries_the_runtime_session_it_was_rekeyed_to(tmp_path: Path) -> None:
-    raw = _with_sessions(_capture(), ("s-1", "s-2"), "s-1")
+def _mixed_capture(trace_id: str = _CAPTURE_ID) -> tuple[list[dict[str, Any]], list[Any], str]:
+    """The capture as a mixed-session trace: its agent's spans carry the trace's own id as their
+    session, as seen on a deployed agent, and only the /invocations span the runtime session.
+
+    Returns the span and content records and the runtime session.
+    """
+    run = captured_run()
+    spans, logs = run["span_records"], run["log_records"]
+    runtime = next(s["attributes"]["session.id"] for s in spans if s["name"] == "POST /invocations")
+    for span in spans:
+        span["traceId"] = trace_id
+        if span["name"] != "POST /invocations":
+            span["attributes"]["session.id"] = trace_id
+    for record in logs:
+        record["traceId"] = trace_id
+    return spans, logs, runtime
+
+
+def _grouped(kind: str, spans: list[dict[str, Any]], logs: list[Any]) -> RawTrace:
+    """The trace as ``kind``'s reader groups it: its own pick of the runtime session."""
+    from calibrated_agent_evaluation.agentcore import readers
+
+    if kind == "omni":
+        rows = [
+            {
+                "traceId": s["traceId"],
+                "spanId": s["spanId"],
+                "session_id": s["attributes"]["session.id"],
+                "@message": json.dumps(s),
+            }
+            for s in spans
+        ]
+        [raw] = list(readers._group_traces(rows, {spans[0]["traceId"]: logs}))
+        return raw
+    # The grouping makes no AWS call, so the reader needs no clients.
+    no_clients = cast("Any", None)
+    reader = readers.LogsInsightsReader(
+        no_clients, AgentCoreSourceConfig(runtime="x.DEFAULT", window=_PAST)
+    )
+    [raw] = list(reader._group_traces(spans, {spans[0]["traceId"]: logs}))
+    return raw
+
+
+@pytest.mark.parametrize("order", ["as-recorded", "reversed"])
+@pytest.mark.parametrize("kind", ["omni", "logs-insights"])
+def test_rekey_never_picks_the_trace_id_as_the_runtime_session(
+    tmp_path: Path, kind: str, order: str
+) -> None:
+    spans, logs, runtime = _mixed_capture()
+    if order == "reversed":
+        spans.reverse()
+    raw = _grouped(kind, spans, logs)
+    assert set(raw.session_ids) == {runtime, _CAPTURE_ID}
 
     report, backend = _pull([raw], tmp_path, rekey_sessions=True)
 
     assert report.ingested == 1
-    assert backend.get_trace("s-1").session_id == "s-1"
+    # Keyed to, and stamped with, the session the runtime's own request span names.
+    assert backend.get_trace(runtime).session_id == runtime
 
 
-def test_a_rekey_with_no_runtime_session_sets_no_session(tmp_path: Path) -> None:
+def test_both_readers_rekey_a_mixed_session_trace_to_the_server_spans_session(
+    tmp_path: Path,
+) -> None:
+    # The agent runs an inner session whose id sorts before the runtime's.
+    spans, logs, runtime = _mixed_capture()
+    for span in spans:
+        if span["name"] != "POST /invocations":
+            span["attributes"]["session.id"] = "0-inner-session"
+    for kind in ("omni", "logs-insights"):
+        assert _grouped(kind, spans, logs).runtime_session_id == runtime
+
+
+def test_rekeying_two_turns_of_one_session_keys_neither_to_its_trace_id(tmp_path: Path) -> None:
+    # Two turns share their runtime session, so both re-key to it: the first is stored under it,
+    # and the second is refused naming the collision rather than overwriting the first or being
+    # stored under its own trace id as if that were a session.
+    first_id, second_id = _CAPTURE_ID, "f" * 32
+    first = _grouped("logs-insights", *_mixed_capture(first_id)[:2])
+    second = _grouped("logs-insights", *_mixed_capture(second_id)[:2])
+
+    report, backend = _pull([first, second], tmp_path, rekey_sessions=True)
+
+    _spans, _logs, runtime = _mixed_capture()
+    assert backend.get_trace(runtime).session_id == runtime
+    [refused] = [r for r in report.results if r.status != "ingested"]
+    assert "already used by" in (refused.reason or "")
+    assert {t.trace_id for t in backend.query()} == {runtime}
+
+
+def test_a_rekey_with_no_invocations_span_is_refused_as_ambiguous(tmp_path: Path) -> None:
     raw = _with_sessions(_capture(), ("s-1", "s-2"), None)
 
-    _, backend = _pull([raw], tmp_path, rekey_sessions=True)
+    report, backend = _pull([raw], tmp_path, rekey_sessions=True)
 
-    # Re-keyed to its own trace id, which is not a session, so no session is stamped.
-    assert backend.get_trace(_CAPTURE_ID).session_id is None
+    [result] = report.results
+    assert result.status == "skipped"
+    assert "ambiguous" in (result.reason or "")
+    assert backend.query() == []
 
 
 def test_a_mixed_session_trace_is_still_refused_without_rekeying(tmp_path: Path) -> None:

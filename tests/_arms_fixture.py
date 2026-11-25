@@ -63,6 +63,9 @@ class Spec:
     node_arms: Sequence[str | None] = ()
     half_node: dict[str, str] = field(default_factory=dict)
     every_span: dict[str, str] | None = None
+    # The session.id the agent's own spans carry: the trace's own id unless an inner session is
+    # named (an agent can run its own session inside the runtime's).
+    inner_session: str | None = None
 
     @property
     def trace_id(self) -> str:
@@ -102,8 +105,9 @@ def build(spec: Spec) -> dict[str, Any]:
         }
     )
     node_arms = list(spec.node_arms) or [None, None]
+    inner = spec.inner_session or tid
     for i, node_arm in enumerate(node_arms):
-        attrs: dict[str, Any] = {"session.id": tid}
+        attrs: dict[str, Any] = {"session.id": inner}
         if node_arm is not None:
             attrs.update(_stamp(spec.arn, node_arm))
         elif not spec.stamp_invocations_only:
@@ -117,7 +121,7 @@ def build(spec: Spec) -> dict[str, Any]:
                 "traceId": tid,
                 "spanId": "c" * 16,
                 "name": "agent.half",
-                "attributes": {"session.id": tid, **spec.half_node},
+                "attributes": {"session.id": inner, **spec.half_node},
             }
         )
     return {"resourceSpans": [{"resource": {"attributes": []}, "scopeSpans": [{"spans": spans}]}]}

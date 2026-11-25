@@ -528,12 +528,22 @@ class AgentCoreTraceSource:
                 f"({', '.join(sorted(distinct))}); AgentCore Evaluate rejects a mixed-session "
                 "trace. Pass --rekey-sessions to collapse them to the runtime session id"
             )
-        # A blank runtime session names no session, so it is neither the key nor the session.
+        # The runtime session is the one the runtime's /invocations span names (the reader finds
+        # it); a blank one names no session. Without it, which of the trace's ids is the runtime's
+        # is a guess, and keying the trace to a guess stores it under the wrong session.
         runtime = raw.runtime_session_id if (raw.runtime_session_id or "").strip() else None
-        new_id = runtime or raw.trace_id
+        if runtime is None:
+            raise AgentCoreMixedSession(
+                f"trace {raw.trace_id!r} carries {len(distinct)} session ids "
+                f"({', '.join(sorted(distinct))}) and no /invocations server span names the "
+                "runtime session it ran in, so which one is the runtime's is ambiguous; refused "
+                "rather than re-keyed to a guess. Read the window again once the runtime's request "
+                "span has landed, or ingest it without --rekey-sessions"
+            )
+        new_id = runtime
         # Two different mixed-session traces that collapse to the same runtime session id would be
         # stored under one id, silently overwriting one. Refuse the collision rather than lose a
-        # trace; the re-keyed id is deterministic (sessions are sorted) so this is reproducible.
+        # trace; the re-keyed id is the runtime session's, so this is reproducible.
         collided_with = next(
             (old for old, new in self.rekeyed if new == new_id and old != raw.trace_id), None
         )
@@ -545,5 +555,4 @@ class AgentCoreTraceSource:
             )
         self.rekeyed.append((raw.trace_id, new_id))
         logger.info("re-keyed mixed-session trace %s to runtime session %s", raw.trace_id, new_id)
-        # The trace id the key falls back to is not a session, so it is never stamped as one.
         return new_id, runtime

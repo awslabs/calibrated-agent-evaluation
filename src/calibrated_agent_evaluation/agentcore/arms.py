@@ -787,6 +787,10 @@ class RawTraceLog:
             if len(kept.session_ids) <= 1 or kept.trace_id in rekeyed_ids:
                 continue
             target = kept.rekey_target
+            if target == kept.trace_id:
+                # No /invocations span names its runtime session: the ingest refused it as
+                # ambiguous, under its own id, not for a collision.
+                continue
             winner = delivered_under.get(target)
             entry = out.setdefault(target, [])
             if winner is not None and winner in by_id and by_id[winner] not in entry:

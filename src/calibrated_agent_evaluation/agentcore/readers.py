@@ -30,7 +30,11 @@ from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING, Any
 
-from calibrated_agent_evaluation.agentcore.errors import AgentCoreError, AgentCoreTruncatedResult
+from calibrated_agent_evaluation.agentcore.errors import (
+    AgentCoreArmSessionAmbiguous,
+    AgentCoreError,
+    AgentCoreTruncatedResult,
+)
 from calibrated_agent_evaluation.agentcore.sources import (
     LOGS_INSIGHTS_RETRIEVAL_CAP,
     MAX_RUN_ENV_VAR,
@@ -399,15 +403,30 @@ def _group_traces(
         ):
             sessions_by_trace[trace_id].append(session_id)
     for trace_id in order:
-        # Sort so the collapsed runtime session id is deterministic (neither query sorts rows).
+        # Sorted so the order the query returned rows in changes nothing.
         sessions = sorted(sessions_by_trace[trace_id])
         yield RawTrace(
             trace_id=trace_id,
             span_records=spans_by_trace[trace_id],
             log_records=logs_by_trace.get(trace_id, []),
             session_ids=tuple(sessions),
-            runtime_session_id=sessions[0] if sessions else None,
+            runtime_session_id=_runtime_session(spans_by_trace[trace_id]),
         )
+
+
+def _runtime_session(spans: list[dict[str, Any]]) -> str | None:
+    """The runtime session a trace ran in: its ``/invocations`` server span's ``session.id``.
+
+    An agent's own spans can carry another session id (the trace's own id, or an inner session),
+    so neither the first id seen nor the first in sort order says which is the runtime's. ``None``
+    when no such span was read, or two of them name different sessions.
+    """
+    from calibrated_agent_evaluation.agentcore.arms import runtime_session_id
+
+    try:
+        return runtime_session_id({"resourceSpans": [{"scopeSpans": [{"spans": spans}]}]})
+    except AgentCoreArmSessionAmbiguous:
+        return None
 
 
 def eval_record_to_result(record: dict[str, Any]) -> dict[str, Any] | None:
@@ -894,10 +913,8 @@ class LogsInsightsReader:
                 trace_id=trace_id,
                 span_records=spans_by_trace[trace_id],
                 log_records=logs_by_trace.get(trace_id, []),
-                session_ids=tuple(sessions_by_trace[trace_id]),
-                runtime_session_id=sessions_by_trace[trace_id][0]
-                if sessions_by_trace[trace_id]
-                else None,
+                session_ids=tuple(sorted(sessions_by_trace[trace_id])),
+                runtime_session_id=_runtime_session(spans_by_trace[trace_id]),
             )
 
     def read_scores(self) -> Iterator[dict[str, Any]]:

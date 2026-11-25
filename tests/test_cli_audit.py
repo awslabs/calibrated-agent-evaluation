@@ -613,6 +613,8 @@ def test_audit_arms_reads_through_the_agentcore_source_over_its_real_readers(
 ) -> None:
     from _arms_fixture import content_records, span_records, stub_insights, stub_omni
 
+    # One trace per runtime session, so re-keying each to its session collides nowhere.
+    one = [s for s in MAIN if s.label in {"c-1", "c-2", "t-1", "t-2", "c-nosession"}]
     assert _run_abtest(tmp_path, monkeypatch) == EXIT_OK
     real = optimization.audit_clients
     stubs: list[Stubber] = []
@@ -620,7 +622,7 @@ def test_audit_arms_reads_through_the_agentcore_source_over_its_real_readers(
     def stubbed(region: str | None = None, profile: str | None = None) -> Any:
         made = real(region, profile)
         stub = Stubber(made.client("cloudwatchomni" if omni else "logs"))
-        (stub_omni if omni else stub_insights)(stub, span_records(MAIN), content_records(MAIN))
+        (stub_omni if omni else stub_insights)(stub, span_records(one), content_records(one))
         stub.activate()
         stubs.append(stub)
         return made
@@ -634,8 +636,8 @@ def test_audit_arms_reads_through_the_agentcore_source_over_its_real_readers(
 
     assert code == EXIT_OK
     stored = {a["trace_id"]: a for a in _assignments(tmp_path)}
-    assert stored[otlp_id("c-1")]["variant"] == "C"
-    assert stored[otlp_id("t-1")]["variant"] == "T1"
-    assert stored[otlp_id("split-c")]["status"] == "refused"
+    # Each trace is keyed to the runtime session its /invocations span names.
+    assert stored["s-c1"]["variant"] == "C"
+    assert stored["s-t1"]["variant"] == "T1"
     assert stored[otlp_id("c-nosession")]["runtime_session_id"] is None
     assert {a["omni"] for a in stored.values()} == {omni}

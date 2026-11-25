@@ -62,10 +62,13 @@ it with the traces; a manifest under another `--log-dir` is not carried.
 Each stored trace also carries its run's session ID as `session_id`, the same value as its run
 record. `calibrated-agent-evaluation ingest --source agentcore` fills `session_id` from the
 `session.id` its spans carry, and a trace whose spans carry none gets none. A mixed-session trace
-re-keyed with `--rekey-sessions` gets the runtime session it was re-keyed to, or none when the
-reader found no runtime session. A trace ingested before the library stored sessions has no
-`session_id`, and pulling the same window again into that store is refused as a different stored
-trace. `--overwrite` is refused with `--source agentcore`, so to pick up the sessions, ingest the
+re-keyed with `--rekey-sessions` is stored under, and carries, the runtime session its
+`/invocations` server span names, on either reader and in whatever order the spans come back;
+the agent's own spans can carry another session id, such as the trace's own id. A mixed-session
+trace with no such span is refused as ambiguous. Two turns of one runtime session re-key to the
+same id, so the second is refused naming the first. A trace ingested before the library stored
+sessions has no `session_id`, and pulling the same window again into that store is refused as a
+different stored trace. `--overwrite` is refused with `--source agentcore`, so to pick up the sessions, ingest the
 window into a fresh store (a new `--root`, or a new Langfuse project).
 
 Live runs read each run's spans with the AgentCore per-run span reader

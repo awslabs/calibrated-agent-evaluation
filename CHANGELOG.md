@@ -105,6 +105,11 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   own group, and the ingest reported `0 ingested` with exit 0 over windows with traffic. The
   runtime's group is found from `--runtime` with `logs:DescribeLogGroups`; no match, or two, is
   refused (`AgentCoreLogGroupUnresolved`). A window that holds no trace names the groups it read.
+- `--rekey-sessions` (on `ingest --source agentcore` and `audit arms`) keys a mixed-session trace
+  to the runtime session its `/invocations` server span names, on both readers. The Omni reader
+  took the session id that sorted first and the Logs Insights reader the first it saw, so a trace
+  could be stored under, and carry, its own trace id as its session. A mixed-session trace with no
+  such span is refused as ambiguous.
 - Labels `ingest --source agentcore --with-scores` stores name the evaluator that gave them as
   their `rater_id` (its ARN), so two evaluators on one trace are two raters. Labels ingested
   before carry no rater, and ingesting their window again into the same store adds a second
