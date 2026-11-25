@@ -28,7 +28,6 @@ from __future__ import annotations
 
 import asyncio
 import contextvars
-import json
 import math
 from collections.abc import (
     AsyncGenerator,
@@ -68,6 +67,7 @@ from calibrated_agent_evaluation.execute.cassette import (
     CassetteError,
     Mode,
     mode_from_env,
+    stamp_config,
 )
 from calibrated_agent_evaluation.execute.strands_cassette_model import CassetteModel, DeferredModel
 
@@ -848,14 +848,18 @@ def _load_cassette(path: Path, mode: Mode) -> Cassette:
 
 
 def _json_safe(config: Mapping[str, Any]) -> dict[str, Any]:
-    # The same encoding the cassette applies to the config it stamps, so the two compare equal.
+    # The encoding the cassette applies to the config it stamps, so a result's recorded config and
+    # its cassette entry's stamp compare equal, and a config the stamp would refuse is refused here,
+    # when the detector or namer is built, rather than at the first call.
     try:
-        return json.loads(json.dumps(dict(config), default=str, sort_keys=True))
-    except (TypeError, ValueError) as exc:
+        return stamp_config(config)
+    except CassetteError as exc:
+        # Named by the encoder's own error, which says what JSON cannot hold, never a value.
+        cause = exc.__cause__ if exc.__cause__ is not None else exc
         raise DetectorConfigError(
-            f"the model's configuration cannot be recorded as JSON ({type(exc).__name__}: {exc}); "
-            "configure the model with plain JSON data under string keys"
-        ) from exc
+            f"the model's configuration cannot be recorded as JSON ({type(cause).__name__}: "
+            f"{cause}); configure the model with plain JSON data under string keys"
+        ) from cause
 
 
 def _reports_overflow(cause: BaseException) -> bool:

@@ -110,6 +110,11 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   refusal says the answer is cached in that cassette, which replays it in auto and replay mode,
   and to ask again in record mode. Before, it advised detecting the trace or naming the clusters
   again, which in auto mode replayed the same answer with no model call.
+- A model config holding a value that is not JSON, such as an object, a NaN or an infinity, is
+  refused with `DetectorConfigError` when the failure detector or the draft namer is built, and
+  with `CassetteError` before the call when any cassette stamps it. Before, the value was recorded
+  as its text, which for an object holds a memory address, so the recording never replayed in
+  another process.
 
 ## [0.1.0] - 2026-11-24
 

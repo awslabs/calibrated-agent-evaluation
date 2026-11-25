@@ -176,16 +176,16 @@ codebook = ratify(draft, ratified_by="you", descriptions=vocabulary.descriptions
 The billed path is opt-in and capped. Each detection and each naming is one model call, billed to
 the account behind the model you pass. `max_live_calls` is 0 unless you raise it, and a live call
 past the cap raises `DetectorCallLimitExceeded` before it is sent. With `cassette_path=` the calls
-are recorded once and then replayed without calling the model, and replays do not count against
-the cap; a replay through `detector_bedrock_model` builds no client and needs no credentials. One
+are recorded once and then replayed without calling the model, and replays do not count against the
+cap; a replay through `detector_bedrock_model` builds no client and needs no credentials. One
 cassette keeps each model's answers apart, so you can record two models on the same traces and
-replay either. An answer the detector or the namer refuses stays in the cassette too, and auto
-and replay mode replay it; the refusal names the cassette, and `cassette_mode="record"` asks the
-model again.
-Replay mode with no `cassette_path` raises `DetectorConfigError` when the detector or namer is
-built, because every call would reach the model. Every `Detection` and every naming result
-records the detector version, the prompt template and its hash, and the model id and the config
-its call was made with.
+replay either. An answer the detector or the namer refuses stays in the cassette too, and auto and
+replay mode replay it; the refusal names the cassette, and `cassette_mode="record"` asks the model
+again. Replay mode with no `cassette_path` raises `DetectorConfigError` when the detector or namer
+is built, because every call would reach the model, and so does a model whose `get_config()` holds a
+value that is not JSON, such as a client object, which a later run could never match to its
+recording. Every `Detection` and every naming result records the detector version, the prompt
+template and its hash, and the model id and the config its call was made with.
 
 Neither step writes a label. A draft name becomes a failure mode only when you ratify it, and
 `descriptions=` attaches each category's definition to the mode that carries its name.

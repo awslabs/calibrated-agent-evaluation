@@ -18,6 +18,7 @@ import pytest
 
 from calibrated_agent_evaluation.execute import (
     Cassette,
+    CassetteError,
     CassetteJudgeModel,
     CassetteModelMismatch,
     Mode,
@@ -145,6 +146,50 @@ def test_a_cassette_written_before_entries_were_keyed_by_model_replays_unchanged
     assert cassette.lookup("fp1", model=model_stamp("m")) == {"x": 1}
     assert cassette.lookup("fp2", model=model_stamp("any/model")) == {"x": 2}
     assert path.read_bytes() == before
+
+
+@pytest.mark.parametrize(
+    ("config", "problem"),
+    [
+        ({"client": object()}, "TypeError: Object of type object is not JSON serializable"),
+        ({"temperature": float("nan")}, "ValueError"),
+        ({"stop": {("a", "b"): 1}}, "TypeError: keys must be"),
+    ],
+    ids=["an-object", "nan", "a-tuple-key"],
+)
+def test_a_model_stamp_refuses_a_config_that_is_not_json(
+    config: dict[str, Any], problem: str
+) -> None:
+    # Recorded as text, an object would carry a memory address that no later process matches.
+    with pytest.raises(CassetteError) as refused:
+        model_stamp("m", config)
+
+    message = str(refused.value)
+    assert f"a cassette entry cannot record the model's config ({problem}" in message
+    assert "configure the model with plain JSON data under string keys" in message
+
+
+def test_the_strands_cassette_refuses_a_config_that_is_not_json_before_the_call(
+    tmp_path: Path,
+) -> None:
+    pytest.importorskip("strands")
+    import asyncio
+
+    from _detector_fakes import ScriptedModel
+    from calibrated_agent_evaluation.execute.strands_cassette_model import CassetteModel
+
+    path = tmp_path / "strands.json"
+    inner = ScriptedModel(["never sent"], config={"model_id": "a", "client": object()})
+    prompt = [{"role": "user", "content": [{"text": "name the failure"}]}]
+
+    async def drain() -> list[Any]:
+        stream = CassetteModel(inner, Cassette(path, mode=Mode.AUTO)).stream(prompt, None, None)
+        return [event async for event in stream]
+
+    with pytest.raises(CassetteError, match="cannot record the model's config"):
+        asyncio.run(drain())
+    assert inner.calls == []
+    assert not path.exists()
 
 
 def test_the_judge_cassette_refuses_a_verdict_recorded_by_another_model(tmp_path: Path) -> None:

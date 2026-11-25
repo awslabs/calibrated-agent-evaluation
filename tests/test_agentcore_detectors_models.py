@@ -385,6 +385,15 @@ def _config_with_a_key_json_cannot_hold(tmp_path: Path, monkeypatch: pytest.Monk
     models.prepare_model(_ConfiguredAs({"model_id": "m-1", "stop": {("a", "b"): 1}}))
 
 
+def _config_with_an_object_value(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    # Recorded as its str(), the value would carry a memory address no later process matches.
+    models.prepare_model(_ConfiguredAs({"model_id": "m-1", "client": object()}))
+
+
+def _config_with_a_nan_value(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    models.prepare_model(_ConfiguredAs({"model_id": "m-1", "temperature": float("nan")}))
+
+
 class _Unsearchable(type(Path())):
     """A path whose existence cannot be checked, as when a directory on it cannot be searched."""
 
@@ -440,6 +449,17 @@ def _cassette_that_cannot_be_loaded(tmp_path: Path, monkeypatch: pytest.MonkeyPa
             "configure the model with plain JSON data under string keys",
         ),
         (
+            _config_with_an_object_value,
+            "the model's configuration cannot be recorded as JSON (TypeError: Object of type "
+            "object is not JSON serializable)",
+            "configure the model with plain JSON data under string keys",
+        ),
+        (
+            _config_with_a_nan_value,
+            "the model's configuration cannot be recorded as JSON (ValueError",
+            "configure the model with plain JSON data under string keys",
+        ),
+        (
             _cassette_path_that_cannot_be_checked,
             "cannot be checked (PermissionError",
             "check that the path and the directories above it can be read, or pass another "
@@ -457,6 +477,8 @@ def _cassette_that_cannot_be_loaded(tmp_path: Path, monkeypatch: pytest.MonkeyPa
         "a configured model id that is not text",
         "an empty passed model id",
         "a config JSON cannot hold",
+        "a config holding an object",
+        "a config holding NaN",
         "a cassette path that cannot be checked",
         "a cassette that cannot be loaded",
     ],

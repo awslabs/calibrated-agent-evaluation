@@ -35,6 +35,7 @@ import hashlib
 import json
 import logging
 import os
+from collections.abc import Mapping
 from dataclasses import dataclass
 from enum import StrEnum
 from pathlib import Path
@@ -102,20 +103,38 @@ class CassetteModelMismatch(CassetteError):
 
 
 def model_stamp(
-    model_id: str | None, config: dict[str, Any] | None = None
+    model_id: str | None, config: Mapping[str, Any] | None = None
 ) -> dict[str, Any] | None:
     """The model identity an entry is recorded under: its id and the decoding config it ran with.
 
     Returns ``None`` when the model id is unknown, which records and checks nothing.
+
+    Raises:
+        CassetteError: ``config`` holds a value that is not JSON (see :func:`stamp_config`).
     """
     if model_id is None:
         return None
-    return _canonical({"id": model_id, "config": dict(config or {})})
+    return {"id": model_id, "config": stamp_config(config or {})}
 
 
-def _canonical(value: dict[str, Any]) -> dict[str, Any]:
-    # Round-trip through JSON so a stamp built in this run compares equal to one read from disk.
-    return json.loads(json.dumps(value, sort_keys=True, default=str))
+def stamp_config(config: Mapping[str, Any]) -> dict[str, Any]:
+    """``config`` as a model stamp records it, read back from JSON with its keys sorted.
+
+    Round-tripped, so a stamp built in this run compares equal to one read from disk, in this
+    process or any other. A value JSON cannot hold exactly is refused rather than recorded as its
+    text: an object's text can hold a memory address, which no later process matches.
+
+    Raises:
+        CassetteError: ``config`` holds a value that is not JSON, such as an object, a NaN or an
+            infinity, or a key that is not a string, a number, a boolean or null.
+    """
+    try:
+        return json.loads(json.dumps(dict(config), sort_keys=True, allow_nan=False))
+    except (TypeError, ValueError, RecursionError) as exc:
+        raise CassetteError(
+            f"a cassette entry cannot record the model's config ({type(exc).__name__}: {exc}); "
+            "configure the model with plain JSON data under string keys"
+        ) from exc
 
 
 def fingerprint(request: dict[str, Any]) -> str:

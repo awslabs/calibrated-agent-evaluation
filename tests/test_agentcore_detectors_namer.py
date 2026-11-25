@@ -640,6 +640,10 @@ def _replay_variable_without_cassette(tmp_path: Path, monkeypatch: pytest.Monkey
     return {"model_id": "m-1"}, {}
 
 
+def _object_in_the_config(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> _Unusable:
+    return {"model_id": "m-1", "client": object()}, {}
+
+
 @pytest.mark.parametrize(
     ("unusable", "problem"),
     [
@@ -655,6 +659,9 @@ def _replay_variable_without_cassette(tmp_path: Path, monkeypatch: pytest.Monkey
             _replay_variable_without_cassette,
             "no cassette_path",
             id="replay-variable-without-cassette",
+        ),
+        pytest.param(
+            _object_in_the_config, "cannot be recorded as JSON", id="config-value-not-json"
         ),
     ],
 )

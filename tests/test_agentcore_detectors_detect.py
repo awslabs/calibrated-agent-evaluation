@@ -15,6 +15,8 @@ from __future__ import annotations
 
 import hashlib
 import json
+import subprocess
+import sys
 from datetime import UTC, datetime
 from importlib.metadata import version
 from pathlib import Path
@@ -915,6 +917,10 @@ def _naive_now(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> dict[str, Any
     return {"now": NOW.replace(tzinfo=None)}
 
 
+def _object_in_the_config(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> dict[str, Any]:
+    return {"config": {"model_id": "m-1", "client": object()}}
+
+
 @pytest.mark.parametrize(
     ("configure", "problem"),
     [
@@ -929,6 +935,7 @@ def _naive_now(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> dict[str, Any
         (_no_threshold, "confidence_threshold=None"),
         (_negative_limit, "max_live_calls=-1"),
         (_naive_now, "timezone"),
+        (_object_in_the_config, "cannot be recorded as JSON"),
     ],
     ids=[
         "no model id anywhere",
@@ -942,6 +949,7 @@ def _naive_now(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> dict[str, Any
         "no threshold",
         "a negative live-call limit",
         "a now without a timezone",
+        "a config value that is not JSON",
     ],
 )
 def test_an_unusable_configuration_is_refused_at_construction(
@@ -1030,6 +1038,43 @@ def test_one_detector_records_and_replays_every_trace_in_one_cassette(
     replayer, scripted = _detector(cassette_path=path, cassette_mode=Mode.REPLAY, max_live_calls=0)
     assert [replayer.detect(corpus_ord), replayer.detect(corpus_clm)] == recorded
     assert scripted.calls == []
+
+
+# Replays one detection of ORD-1001 from a cassette in a process of its own, and prints it.
+_REPLAY_IN_A_NEW_PROCESS = """
+import json, sys
+from datetime import datetime
+from _detector_fakes import ScriptedModel
+from _helpers import load_corpus_trace
+from calibrated_agent_evaluation.agentcore.detectors.detect import FailureDetector
+from calibrated_agent_evaluation.execute import Mode
+
+path, config, now = sys.argv[1], json.loads(sys.argv[2]), datetime.fromisoformat(sys.argv[3])
+detector = FailureDetector(
+    ScriptedModel([], config=config), cassette_path=path, cassette_mode=Mode.REPLAY, now=now
+)
+print(detector.detect(load_corpus_trace("ORD-1001")).model_dump_json())
+"""
+
+
+def test_a_recording_replays_in_a_new_process(corpus_ord: Trace, tmp_path: Path) -> None:
+    # The model stamp holds only JSON values, so another process computes the same one.
+    path = tmp_path / "detector.cassette.json"
+    config = {"model_id": "m-1", "temperature": 0.0, "max_tokens": 2048}
+    response = _answer(_entry("ORD-1001/orderbot", _finding(PREMATURE, "low", "refunded")))
+    recorder, _ = _detector(response, config=config, cassette_path=path, cassette_mode=Mode.RECORD)
+    recorded = recorder.detect(corpus_ord)
+
+    replayed = subprocess.run(
+        [sys.executable, "-c", _REPLAY_IN_A_NEW_PROCESS, str(path), json.dumps(config), str(NOW)],
+        cwd=Path(__file__).parent,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+
+    assert replayed.returncode == 0, replayed.stderr
+    assert Detection.model_validate_json(replayed.stdout) == recorded
 
 
 def test_one_cassette_keeps_two_models_detections_of_one_trace(
