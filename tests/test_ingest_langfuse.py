@@ -8,6 +8,7 @@ real ``LangfuseBackend`` over a stub client that pages like the v3 endpoint."""
 
 from __future__ import annotations
 
+import json
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, cast
@@ -15,6 +16,7 @@ from typing import Any, cast
 import pytest
 
 from _helpers import make_label, parity_sha256
+from calibrated_agent_evaluation.backends.base import SourceTrace
 from calibrated_agent_evaluation.backends.langfuse import (
     _QUERY_PAGE_SIZE,
     LangfuseBackend,
@@ -325,6 +327,73 @@ def test_a_label_whose_score_cannot_be_read_is_named_and_the_rest_still_come_in(
     assert "delete that score in Langfuse" in skipped.reason
     # A label left out is a drop, so the ingest says so in its exit code.
     assert report.exit_code == 1
+
+
+class _ForeignItemSource(_SourceBackend):
+    """A source holding one foreign export, ``refund-run``, and the labels held under it."""
+
+    def __init__(self, labels: list[Label]) -> None:
+        super().__init__([])
+        self._labels = list(labels)
+
+    def pull(self) -> Any:
+        path = _RAW / "otel" / "ORD-1002.events.otlp.json"
+        yield SourceTrace(source_id="refund-run", otlp=json.loads(path.read_text(encoding="utf-8")))
+
+    def get_scores(self, trace_id: str, span_id: str | None = None) -> list[Label]:
+        return list(self._labels) if trace_id == "refund-run" else []
+
+
+def _comes_in_as_two_traces(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Make each ingested source normalize to two traces, ``<id>/a`` and ``<id>/b``."""
+    import calibrated_agent_evaluation.ingest.core as core
+
+    normalize_source = core._normalize_source
+
+    def split(descriptor: Any) -> Any:
+        [(trace, recovery, tools)] = normalize_source(descriptor)
+        parts = []
+        for part in ("a", "b"):
+            trace_id = f"{trace.trace_id}/{part}"
+            spans = [span.model_copy(update={"trace_id": trace_id}) for span in trace.spans]
+            parts.append(
+                (trace.model_copy(update={"trace_id": trace_id, "spans": spans}), recovery, tools)
+            )
+        return parts
+
+    monkeypatch.setattr(core, "_normalize_source", split)
+
+
+def test_an_item_that_comes_in_as_several_traces_copies_each_label_once_beside_its_trace(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _comes_in_as_two_traces(monkeypatch)
+    on_a = make_label(trace_id="refund-run/a")
+    on_b = make_label(trace_id="refund-run/b", rater_id="rater-b")
+    on_the_item = make_label(trace_id="refund-run", rater_id="rater-c")
+    source = _ForeignItemSource([on_a, on_b, on_the_item])
+    dest = LocalBackend(root=str(tmp_path / "store"))
+
+    report = ingest_langfuse(source, backend=dest, copy_labels=True)
+
+    counts = [(r.trace_id, r.labels_copied, r.labels_held) for r in report.results]
+    assert counts == [("refund-run/a", 1, 0), ("refund-run/b", 1, 0)]
+    assert dest.get_scores("refund-run/a") == [on_a]
+    assert dest.get_scores("refund-run/b") == [on_b]
+    # A label naming none of the stored traces is not written under an id the store lacks.
+    assert dest.get_scores("refund-run") == []
+    [unmatched] = report.labels_not_copied
+    assert unmatched.trace_id == "refund-run"
+    assert (
+        "none of the traces langfuse:refund-run was stored as (refund-run/a, refund-run/b)"
+        in unmatched.reason
+    )
+
+    again = ingest_langfuse(source, backend=dest, copy_labels=True)
+
+    held = [(r.trace_id, r.labels_copied, r.labels_held) for r in again.results]
+    assert held == [("refund-run/a", 0, 1), ("refund-run/b", 0, 1)]
+    assert (again.labels_copied, again.labels_held) == (0, 2)
 
 
 def test_a_source_that_cannot_read_labels_is_refused_when_asked_to_copy_them(

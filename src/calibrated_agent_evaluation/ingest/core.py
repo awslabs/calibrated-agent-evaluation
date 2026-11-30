@@ -1334,12 +1334,13 @@ def ingest_langfuse(
 
     ``copy_labels`` copies each ingested trace's labels too: the source's labels for the trace
     (:func:`~calibrated_agent_evaluation.backends.base.scan_labels`), every trace's read before
-    anything is written, then written beside the trace unless the destination already holds a
-    label of the same identity (:func:`~calibrated_agent_evaluation.schema.serde.label_identity`),
-    so a re-run adds none twice. A label the source holds but can't read, such as a Langfuse score
-    whose envelope is damaged, is left out and named on the report's ``labels_not_copied``, and the
-    traces and the other labels are still ingested. A refused or skipped trace's labels are not
-    copied, and a dry run reads none.
+    anything is written, then each written once, beside the stored trace its ``trace_id`` names,
+    unless the destination already holds a label of the same identity
+    (:func:`~calibrated_agent_evaluation.schema.serde.label_identity`), so a re-run adds none
+    twice. A label the source holds but can't read, such as a Langfuse score whose envelope is
+    damaged, and one that names none of the traces its source trace was stored as, are left out
+    and named on the report's ``labels_not_copied``, and the traces and the other labels are still
+    ingested. A refused or skipped trace's labels are not copied, and a dry run reads none.
 
     The source's listing raises ``BackendError`` before any trace is yielded when it is
     unreachable, so nothing is reported ingested. Vendor-free here: this speaks the
@@ -1417,8 +1418,10 @@ def ingest_langfuse(
                 scan = labels_of.get(_item_key(item)) if labels_of is not None else None
                 if scan is not None:
                     not_copied.extend(scan.skipped)
-                    for at in range(len(results) - len(written), len(results)):
-                        results[at] = _copy_labels(results[at], scan.labels, backend)
+                    # Once per item, however many traces it came in as, each label beside its own.
+                    counted, unmatched = _copy_labels(written, scan.labels, backend)
+                    results[len(results) - len(written) :] = counted
+                    not_copied.extend(unmatched)
             except BackendError as exc:
                 _raise_aborted(label, results, exc)
     return IngestReport(
@@ -1478,26 +1481,63 @@ def _source_labels(
 
 
 def _copy_labels(
-    result: IngestResult, labels: list[Label], backend: TraceStoreBackend
-) -> IngestResult:
-    """Write an ingested trace's source labels the destination does not already hold."""
-    if result.status != "ingested" or not labels:
-        return result
+    results: list[IngestResult], labels: list[Label], backend: TraceStoreBackend
+) -> tuple[list[IngestResult], list[SkippedLabel]]:
+    """Write one pulled item's source labels the destination lacks, each beside its own trace.
+
+    ``results`` are the item's: one per trace it came in as. Each label goes with the trace its
+    ``trace_id`` names and is counted on that trace's result, once. A label naming a trace that was
+    refused stays in the source with it, as the refusal says. When some trace of the item was
+    stored, a label naming none of its traces is returned, not copied, so the summary names it;
+    written as it is, it would label a trace the store does not hold.
+    """
+    if not labels or not any(r.status == "ingested" for r in results):
+        return results, []
+    # An ingested result first, so a trace id also on a refused repeat names the stored trace.
+    at_of: dict[str, int] = {}
+    for at in sorted(range(len(results)), key=lambda i: results[i].status != "ingested"):
+        trace_id = results[at].trace_id
+        if trace_id is not None:
+            at_of.setdefault(trace_id, at)
+    stored = sorted(r.trace_id for r in results if r.status == "ingested" and r.trace_id)
+    copied = [0] * len(results)
+    already = [0] * len(results)
+    unmatched: list[SkippedLabel] = []
     held: dict[str, set[str]] = {}
-    copied = already = 0
     for label in labels:
+        at = at_of.get(label.trace_id)
+        if at is None:
+            unmatched.append(
+                SkippedLabel(
+                    trace_id=label.trace_id,
+                    reason=(
+                        f"the label names trace {label.trace_id!r}, which is none of the traces "
+                        f"{results[0].source} was stored as ({', '.join(stored)}), so it was not "
+                        "copied; label the stored trace it is about"
+                    ),
+                )
+            )
+            continue
+        if results[at].status != "ingested":
+            continue
         known = held.get(label.trace_id)
         if known is None:
-            known = {label_identity(stored) for stored in backend.get_scores(label.trace_id)}
+            known = {label_identity(existing) for existing in backend.get_scores(label.trace_id)}
             held[label.trace_id] = known
         identity = label_identity(label)
         if identity in known:
-            already += 1
+            already[at] += 1
             continue
         backend.put_score(label)
         known.add(identity)
-        copied += 1
-    return replace(result, labels_copied=copied, labels_held=already)
+        copied[at] += 1
+    counted = [
+        replace(result, labels_copied=copied[at], labels_held=already[at])
+        if copied[at] or already[at]
+        else result
+        for at, result in enumerate(results)
+    ]
+    return counted, unmatched
 
 
 def _ingest_pulled(
