@@ -186,7 +186,9 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - `calibrated-agent-evaluation results --out` writes a `gate_pass_rate` row for each mode a run
   gated: the pass rate, the one-sided 95% lower bound the gate compared, `n`, and that mode's own
   bar in the `thresholds` column. It wrote only a run's trend and judge-drift rows, so a run gated
-  on code-scorer verdicts exported "0 estimate(s)" and the gate's result was missing.
+  on code-scorer verdicts exported "0 estimate(s)" and the gate's result was missing. A stored run
+  record whose gated mode has no verdicts, or more FAILs than verdicts, is refused when it is read
+  with `RunStoreError`, naming the store, the run and the mode's count.
 - `pass_at_k` refuses a `resamples` count below 1, or one that is not an `int`, with a
   `ScorerError` naming the argument and its value. Zero raised a bare `IndexError`, and a count
   such as `2.5` a bare `TypeError`, neither naming the argument.

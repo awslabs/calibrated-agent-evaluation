@@ -326,6 +326,54 @@ def test_results_exports_a_row_per_gate_mode_of_a_run_record(tmp_path: Path) -> 
     ]
 
 
+def _refund_gate(**counts: int) -> ModeGate:
+    fields = {"n_total": 40, "n_fail": 2, **counts}
+    return ModeGate(
+        mode=ModeKey(failure_type="wrong_code", agent="payout"),
+        lower_bound=0.85,
+        threshold=0.8,
+        passed=True,
+        **fields,
+    )
+
+
+@pytest.mark.parametrize(
+    ("counts", "named"),
+    [
+        ({"n_total": 0, "n_fail": 0}, "n_total=0"),
+        ({"n_fail": -1}, "n_fail=-1"),
+        ({"n_fail": 41}, "n_fail=41, outside 0 to its n_total=40"),
+    ],
+)
+def test_a_gated_mode_with_impossible_counts_is_refused(counts: dict[str, int], named: str) -> None:
+    from calibrated_agent_evaluation.run import RunError
+
+    with pytest.raises(RunError) as refused:
+        _refund_gate(**counts)
+    assert "gated mode 'payout/wrong_code'" in str(refused.value)
+    assert named in str(refused.value)
+
+
+def test_a_stored_run_record_whose_gated_mode_has_no_verdicts_is_refused_when_read(
+    tmp_path: Path,
+) -> None:
+    from calibrated_agent_evaluation.run import RunStoreError, dump_run_records, load_run_records
+
+    record = _gated_run(_refund_gate())
+    # Written as a record whose gated mode lost its verdict count, which no gate writes.
+    damaged_gate = _refund_gate().model_copy(update={"n_total": 0, "n_fail": 0})
+    dump_run_records([record.model_copy(update={"gate_modes": (damaged_gate,)})], tmp_path)
+
+    with pytest.raises(RunStoreError) as refused:
+        load_run_records(tmp_path)
+
+    message = str(refused.value)
+    assert str(tmp_path) in message
+    assert "RunRecord(run_id='r-scorer') gate_modes" in message
+    assert "gated mode 'payout/wrong_code' has n_total=0" in message
+    assert "run `calibrated-agent-evaluation run` again" in message
+
+
 def test_a_run_record_with_no_gate_exports_no_gate_rows() -> None:
     report = RunReport(run_id="r-cadence", mode="cadence", trend=())
     assert results_table([run_record_of(report, inputs={"labels": "0"})]) == []
