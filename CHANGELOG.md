@@ -38,6 +38,12 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   subclass of `ScorerError` for such an output. The billed-call budget and the identity check
   still stop the whole run with nothing stored, and so do a broken oracle and a sandbox that
   cannot run, whose refusal now names the trace it stopped on.
+- `calibrated-agent-evaluation score` refuses `--role-arn`, `--max-billed-calls`, `--region` and
+  `--profile` as a usage error (exit 2) unless `--sandbox agentcore` is given, naming the flag,
+  before any work: with `--scorer code` it says to add `--sandbox agentcore` or drop the flag, and
+  with any other scorer that the scorer runs locally and never calls AWS. They were accepted and
+  ignored, so a user who forgot `--sandbox agentcore` got a local run with no identity check and
+  no word about the flags.
 - Ctrl-C stops any command with one line on stderr saying it was interrupted, and exit code 130,
   instead of a Python traceback. `dataset publish` goes on to say what AgentCore may hold at that
   point and that publishing again finishes it; `publish` in the library raises that as
@@ -47,6 +53,20 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   turns and the most simulated-user model calls) and runs only with `--yes`, as `dataset run` does
   for the same spend; a cassette replay needs neither. Before, it made live model calls with no
   plan and refused `--yes` as a flag of `--executor agentcore` only.
+- `generate --run --executor agentcore` (one shot or `--multi-turn`) and `dataset run --executor
+  agentcore` take `--omni`, which reads each run's spans through CloudWatch Omni, as `ingest
+  --omni` does; Logs Insights stays the default read. Omni queries are billed, so the plan names
+  the most `StartTelemetryQuery` calls one read can make and their total over the run, and
+  `dataset run` checks its billed-call budget against each possible turn's read as well as its
+  invocation; its budget refusal lists only the calls that run makes. `--omni` is refused without
+  `--executor agentcore` (and on `generate`, without `--run`), and on a cassette replay, which
+  reads the recorded spans.
+- `generate --run --executor inspect` gives each run's traces ids of their own,
+  `<eval id>/<sample id>` (with `#e<epoch>` on a run with several epochs), on one-sample logs too,
+  and keeps a trace id the sample's metadata carries; an Inspect log with no eval id is refused.
+  A trace id was the Inspect sample id, which is 1, 2, ... in every run, so a second run of the
+  same task into one store landed on the first run's trace ids, and the first run's labels
+  attached to whichever trace then held each id. Ingesting an `.eval` file is unchanged.
 - The `dataset publish` plan for an existing dataset says it creates a new version, with no
   number, and `DatasetPlan.next_version` is gone. The plan named the highest listed version plus
   one, which was wrong once the newest version had been deleted, since AgentCore does not reuse a
@@ -110,6 +130,14 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   reads name no domain and worked in an account that listed none. That unknown is informational:
   alone it leaves doctor's exit 0, and the summary says it could not decide but needs nothing. Any
   failed check, and any other unknown one, such as a denied call, still exits 1.
+- The review app shows a simulated conversation as a dialogue, each message under its turn and
+  speaker (`Turn 2 · Customer`) with the rest of the input below it, and leaves the agent's last
+  reply out of the output block, which repeated it. The span tree and the culprit, manifestation
+  and defect choices name each span the same way, by agent and in a conversation by turn too
+  (`turn 2 · orderbot`), with the span id on hover, and the span tree no longer prints `seq=`. A
+  saved verdict answers with "Saved PASS for trace X."; a refused or failed write shows none.
+  Before, the transcript showed only as the trace's raw input JSON, the span tree and the choices
+  named the turns differently, and nothing confirmed a save.
 
 ### Fixed
 
@@ -132,6 +160,36 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - The code scorer raises `ScorerError`, naming the cause, when the sandbox cannot start the
   process that runs the candidate's tests, and stores no verdict. Before, it scored the trace FAIL
   with a critique that blamed the candidate, which never ran.
+- The code scorer's critique for a failing plain `assert` cites the failing test's line from the
+  oracle ("at test line 2: assert add(1, 1) == 3") beside the exception; it read "tests failed:
+  AssertionError". The SQL scorer's refusal of an output or expected value with no string `sql`
+  says which side lacks it and lists the keys that side has.
+- The local sandbox's network block refuses only Internet sockets (`AF_INET` and `AF_INET6`, and
+  `socket.create_connection` before it resolves a name), so local sockets open. It refused every
+  socket, so `asyncio.run`, whose event loop opens a local socket pair, and `multiprocessing.Pipe`
+  raised "network disabled", and a correct `asyncio` candidate scored FAIL. The block is still a
+  Python-level, best-effort measure.
+- `calibrated-agent-evaluation score` takes `--max-billed-calls` only as a whole number of 0 or
+  more and `--role-arn` only as an IAM role ARN, and refuses any other value as a usage error
+  naming it, before any AWS client exists. A negative budget ended in a `ValueError` traceback,
+  and a value that was not an ARN was reported, after an `sts:GetCallerIdentity` call, as the
+  caller being the wrong identity.
+- `calibrated-agent-evaluation score` suggests gating its verdicts with `run --verdicts scorer`
+  only when the gate will read some of them. On traces all in the discovery frame (the ingest
+  default, every `generate --run` trace and every AgentCore ingest) it says they are not gated,
+  since the gate reads only production-representative traces, and how to score a sample it reads;
+  on a mix it counts the verdicts the gate skips. The hint sent such users to a refusal.
+- Code-scorer verdicts are no longer called a judge's. The warning for scoring before any human
+  labels exist reads `scoring with '<rater id>'`, where it said "scoring judge" for a code scorer
+  too, and `improve --evaluate --verdicts scorer` reports, and refuses split human raters over,
+  "code-scorer flips", where it called them judge-scored.
+- `calibrated-agent-evaluation results --out` writes a `gate_pass_rate` row for each mode a run
+  gated: the pass rate, the one-sided 95% lower bound the gate compared, `n`, and that mode's own
+  bar in the `thresholds` column. It wrote only a run's trend and judge-drift rows, so a run gated
+  on code-scorer verdicts exported "0 estimate(s)" and the gate's result was missing.
+- `pass_at_k` refuses a `resamples` count below 1, or one that is not an `int`, with a
+  `ScorerError` naming the argument and its value. Zero raised a bare `IndexError`, and a count
+  such as `2.5` a bare `TypeError`, neither naming the argument.
 - The plan of `probe --executor agentcore --policy-cases` says the Policy decision read lasts
   "about N s (300 s plus 10 s per trial), plus one confirming read". It said "at most N s", but a
   read under way at that point finishes and a trial whose last read matched is read once more, so
@@ -160,6 +218,19 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   cost, and says nothing from the run was stored, so running it again bills them again. It says
   the call failed before any verdict was produced only when no call was billed; on a network or
   service error it said so whatever had been billed.
+- An AgentCore judge run given the same trace more than once sends it once and stores one verdict
+  for it, with a warning naming the repeats, and its estimate and billed-call budget count
+  distinct traces. Two different traces under one trace id are refused before any billed call. A
+  repeated trace was billed each time it was given, and could leave two verdicts under one id.
+- An AgentCore judge run logs an `Evaluate` call that returned no result (denied, a server error
+  or a connection error) as failed, on a line of its own with no cost figure, and notes a read
+  timeout as possibly billed, since its request was sent. It counted a call answered with an
+  error as billed and priced it, and a call cut off by a connection error wrote no usage line. The
+  billed-call budget still counts every call sent.
+- The refusal of an advisory-only CustomCode evaluator as a judge gives its own cause: a Lambda
+  function not pinned to a published version (its ARN names no version, `$LATEST` or an alias),
+  whose code its owner can change, or a configuration that names no Lambda function at all. It
+  gave every advisory-only evaluator one reason, a type AWS can change without notice.
 - `dataset publish` reports a slice unchanged since its version, and writes nothing, only while
   that version is the dataset's newest and the dataset's draft still matches it, read from the
   `ListDatasets` summary's draft status and example count. When the draft no longer matches, the
@@ -178,12 +249,37 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   slice "was not published to it", or, for a slice that recorded an older version, made the next
   publish create another version of the same examples. A slice that records no version, whose
   newest version holds other examples, is still refused, naming that version.
+- `dataset publish` refuses a slice whose examples encode to more than AgentCore's 5 MB inline
+  limit (`MAX_INLINE_BYTES` in `calibrated_agent_evaluation.agentcore.datasets`) before any call,
+  in the plan and on `--yes`, naming the size and the limit and saying to split the slice. Such a
+  slice was sent anyway, for an existing dataset after its draft was cleared, and the SDK's
+  retries sent it four times before it came back as `AuthorizerConfigurationException` "Request
+  Too Long", which points at authorization; that rejection now names the 5 MB limit too.
 - `dataset answers` and `dataset build` take `--frame`, as `score` does, and read only that
   frame's traces; the build summary and the nothing-to-build refusal name the frame, and a
   `--trace ID` in another frame is refused naming that frame, with a suggestion to drop `--frame`
   or pass the trace's own. They read every labeled trace in the store, so a slice built from a
   shared store held scenarios from traces the user did not mean to publish, and `--frame` was
   refused as an unknown argument.
+- `dataset build` and `dataset answers` with nothing in scope name each trace they left out, by
+  reason: no trace-level human label, a PASS, a FAIL with another failure mode, a disagreement,
+  or, for an answer key, an agreed FAIL whose labels carry no failure mode. They refused with a
+  count of stored traces and no ids, which under `--trace` hid the trace's own id.
+- `dataset run --judge` checks, before the first conversation, that its judge can score the
+  conversations: a judge file whose evaluator is not session-level, and a scenario with more than
+  the 100 assertions one `Evaluate` reference input carries, are refused before any billed turn.
+  Both were refused only after every conversation had run and been stored, with a message saying
+  the refusal came before any billed call.
+- `dataset run --judge` stamps each session verdict it stores with the judge's
+  `<judge_id>@<fingerprint>` as its `rater_id`, as `judge` does. It left the rater empty, so `run
+  --judge` never read those verdicts, and a store holding only them was refused as having no
+  verdicts from that judge.
+- A failed conversation on an AgentCore Runtime agent (`generate --multi-turn`, `dataset run`)
+  ends its error saying whether its runtime session was stopped, had already ended, or could not
+  be stopped and may stay billed until its idle timeout. A stop tried again when the run closes
+  prints one line per session to stderr, with the session id and how the stop ended. The error
+  said nothing unless the stop itself raised, and the stop on close only logged, so nothing told
+  the user whether a session was left open and billing.
 - `dump` and `load` say in their help that they copy the local store only, and refuse
   `--backend langfuse` (exit 2) before the store is opened, saying the Langfuse store can't list
   everything it holds and what to do instead. Before, their help offered the Langfuse backend and
@@ -196,6 +292,20 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   store beside it, skipping any label the store already holds, and its summary counts them. It
   brought the traces only, so `audit retest` and `improve --evaluate` on roots filled from Langfuse
   refused for want of verdicts that were in Langfuse. A dry run copies no label.
+- `calibrated-agent-evaluation ingest --dry-run` against a root with no store leaves nothing on
+  disk; it created the root and an empty `store.sqlite3`. Against an existing store it still reads
+  that store, so it reports the traces a real run would refuse.
+- Every ingest (file, Langfuse and AgentCore) refuses an owned trace whose source agent spans
+  carried input or output when no normalized span came back with either. Such a trace was stored
+  as `owned`, with the ingest reporting ok, so long as one tool call kept its arguments. AgentCore
+  content counts only when it holds a value (`"[]"` passed), each AgentCore span is read under the
+  scope its record names, so a non-Strands agent is no longer read with the Strands grammar, and
+  an agent message in the Converse shape (`{"role", "content": [{"text"}]}`) is read. Sources
+  whose agent spans carry no messages ingest as before.
+- A trace whose tool spans arrived with no agent span at all, as from a run cut off before its
+  last spans were exported, is refused as missing its agent spans, saying what cuts a run off. It
+  was refused as "an adapter/parent-linking mismatch (use the Strands adapter for Strands
+  traces)". A source that has its agent spans keeps that refusal.
 - `ingest --source agentcore` without `--omni`, and `audit arms`, read a runtime's spans from the
   `spans` stream of its own log group as well as from `aws/spans`, and merge them. On unified
   telemetry, the default for agents created since July 2026, the spans are only in the runtime's
@@ -230,6 +340,19 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   `CALIBRATED_AGENT_EVALUATION_AGENTCORE_SCORE_WAIT_SECONDS` (1,200 by default), never past now,
   and prints how many labels it stored, already held, dropped and failed, and until when late
   results can still land. Results that landed after `--until` were skipped with nothing reported.
+- `ingest --source agentcore --with-scores` skips an evaluation result log group created after its
+  score read's window ends, which can hold no result for it, and names it on a `[scores] skipped`
+  line; Logs Insights refused the query with `MalformedQueryException` and the run exited 1. Every
+  other group is read, and when any fails, the score read is refused, naming each failed group,
+  its reason and what to do, and counting only the groups it read. The traces and the scores are
+  all read before anything is written, so a failed score read leaves the store as it was; the
+  traces and some labels were already stored.
+- An AgentCore window read (`ingest --source agentcore`, `audit arms`, `online read`) that cannot
+  settle within its bounded wait, such as a window that ends in the future, is refused at once,
+  naming when it would settle, instead of after the whole wait. The refusal says to lower
+  `CALIBRATED_AGENT_EVALUATION_AGENTCORE_SETTLE_SECONDS` for an account whose telemetry lands
+  sooner, names its current value and says what a value below the account's real lag risks. It
+  said to raise it, which made every read wait longer.
 - A young AgentCore window (read less than 300 s after it ended, with a lowered settle lag) is
   read again, with waits that double from 10 s to a minute, until two reads agree and every trace
   is whole. The re-reads stop 300 s after the window ended, or 5 minutes after the first read, and
@@ -244,7 +367,9 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   whose root span was not read, is named and not stored. Before, the readers selected each span by
   when it ended, so a window whose `--since` fell inside a run stored the run as complete without
   the tool spans that ended before `--since`, and Logs Insights and Omni bounded `--until`
-  differently, so a record at `--until` could be in one reader's result and not the other's.
+  differently, so a record at `--until` could be in one reader's result and not the other's. A
+  window split to fit Logs Insights' 10,000-result limit splits into halves that share their
+  boundary second, so the records stamped within it are no longer missed.
 - The per-run span reader (`AgentCoreSpanReader`, which `generate --run` and `dataset run` use)
   reads a run's spans and content from `aws/spans` and from the runtime's own log group for the
   endpoint invoked, on both its index read and its log-store check, and merges them. Every run on
@@ -266,6 +391,15 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   `calibrate` (or `bias`) with `--root` and the flags the step takes. It named only the replay
   store the verdict was in and said to run `calibrated-agent-evaluation calibrate`, which read the
   default root and needs new gold labels.
+- `calibrated-agent-evaluation audit retest` checks that `--before-root`, `--after-root` and
+  `--development-root` are directories before anything else, refusing one that is not by name
+  ("--before-root X is not a directory") with what to pass instead, and creates nothing at the
+  path. A mistyped replay root failed as "the before and after stores hold different traces" and
+  left an empty store at the path, and a mistyped development root was refused as a store that
+  "holds no trace".
+- The `audit retest` refusal of a trace that asks a different prompt in the before and after
+  replays prints both prompt digests in full, so each can be matched against the digest its store
+  records. It cut each to its first 12 characters.
 - The plain output of `audit abtest` carries what qualifies its claim: that it is provisional,
   with AgentCore's analysis time, that its arms are an A/A comparison, or that AgentCore reported
   no results. `audit recommendation` says when it has no result bundle version and names its
@@ -296,6 +430,23 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   were found. STS deactivated in the region (`RegionDisabledException`) fails the region check
   saying so, and the other checks still run; any other STS failure, such as throttling, is
   reported as it is.
+- `calibrated-agent-evaluation doctor --agentcore` with a `--region` where AgentCore isn't offered
+  runs none of the checks that call an AgentCore service or Omni: each is unknown, saying
+  AgentCore isn't offered there and to pass a region where it is. They ran anyway and, unable to
+  connect, each said "unknown: retry; network". The X-Ray and CloudWatch Logs checks still run.
+- `doctor --agentcore`, `dataset publish`, `dataset pull` and `score --sandbox agentcore` refuse a
+  missing region saying to pass `--region` or set `AWS_DEFAULT_REGION` (or configure a region on
+  the profile). They said to set `AWS_REGION`, which botocore never reads, so a user who followed
+  the advice was refused again.
+- A refusal for an AWS profile that doesn't exist names the profile and where its name came from
+  (`--profile`, `AWS_PROFILE` or `AWS_DEFAULT_PROFILE`), with the fix for that source; with the
+  name from `AWS_PROFILE` it read "AWS profile None doesn't exist". Plain output prints a
+  credentials refusal's own reason and next step, naming the profile, the call and the id, where
+  every one read "No AWS credentials were found for this command"; `AwsCredentialsMissing` carries
+  them as `reason` and `next_step`. An audit read on a profile missing half its keys, or on a
+  credential process that failed, gets the same no-credentials refusal, and one that cannot reach
+  AgentCore quotes the SDK's message with the endpoint URL and says to check the network and the
+  region; each said only the error's class name.
 - The failure detector refuses, with `SessionConversionError`, a trace with two spans under one
   span id, which pointed a failure in either at the same span, and a span payload holding NaN or
   an infinity, which reached the model as text that is not JSON. `detector_bedrock_model` refuses
