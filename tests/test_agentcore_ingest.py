@@ -160,6 +160,35 @@ def test_a_result_naming_no_evaluator_records_no_rater(tmp_path: Any) -> None:
     assert label.rater_id is None
 
 
+def test_a_re_read_adds_no_label_twice_but_one_stored_without_its_rater_is_stored_again(
+    tmp_path: Any,
+) -> None:
+    backend = LocalBackend(root=str(tmp_path / "store"))
+    source = _FakeSource([_trace("t-1")], scores=[_score()])
+    ingest_agentcore(source, backend=backend, with_scores=True)
+    [label] = backend.get_scores("t-1")
+
+    again = ingest_agentcore(source, backend=backend, with_scores=True)
+
+    assert again.scores is not None
+    assert (again.scores.stored, again.scores.already_stored) == (0, 1)
+    assert backend.get_scores("t-1") == [label]
+
+    # A store an earlier release filled holds the same verdict with no rater: another identity.
+    fresh = LocalBackend(root=str(tmp_path / "earlier"))
+    fresh.put_trace(_trace("t-1"))
+    fresh.put_score(label.model_copy(update={"rater_id": None}))
+
+    reread = ingest_agentcore(source, backend=fresh, with_scores=True)
+
+    assert reread.scores is not None
+    assert (reread.scores.stored, reread.scores.already_stored) == (1, 0)
+    assert sorted(lbl.rater_id or "" for lbl in fresh.get_scores("t-1")) == [
+        "",
+        _score()["evaluatorArn"],
+    ]
+
+
 def test_without_scores_no_label_is_stored(tmp_path: Any) -> None:
     backend = LocalBackend(root=str(tmp_path / "store"))
     ingest_agentcore(

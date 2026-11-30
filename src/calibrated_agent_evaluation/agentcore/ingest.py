@@ -5,8 +5,10 @@
 
 Vendor-free: this speaks the ``TraceSource`` / ``Trace`` / ``Label`` surface and the destination
 backend only, never boto3. The trace half reuses the shared pull orchestration (``ingest_langfuse``
-is source-generic); the score half maps evaluator results to advisory labels and persists them
-with a de-dup so a re-read never double-counts.
+is source-generic); the score half maps evaluator results to advisory labels, each naming its
+evaluator as its rater, and persists them with a de-dup so a re-read of results this release
+stored adds none twice. A label stored by an earlier release names no rater, so it is another
+identity, and a re-read of its results stores a second copy beside it.
 """
 
 from __future__ import annotations
@@ -97,9 +99,11 @@ def ingest_agentcore(
     The traces go through the same gate and report as any pulled source. A mixed-session trace the
     source re-keyed (stored under its own id, with its runtime session) is noted on its result.
     When ``with_scores`` is set, evaluator results are mapped to advisory ``llm-judge`` labels and
-    persisted, skipping any whose identity is already stored (so re-reading the same results adds
-    no duplicate). ``frame`` stamps every pulled trace with that sampling frame, as
-    :func:`~calibrated_agent_evaluation.ingest.ingest_langfuse` does.
+    persisted, each naming its evaluator as its ``rater_id``, skipping any whose identity is
+    already stored, so re-reading results this release stored adds none twice. A label an earlier
+    release stored has no ``rater_id``, so it is not the same identity, and re-reading its results
+    into the same store adds a second label for each. ``frame`` stamps every pulled trace with that
+    sampling frame, as :func:`~calibrated_agent_evaluation.ingest.ingest_langfuse` does.
 
     Everything is read before anything is written: the traces (after the window settles), then
     the scores, then the writes. A score read that fails raises with the store untouched, rather
@@ -205,7 +209,9 @@ def _ingest_scores(
     and no one turn is the trace it scored, so it is counted as unaddressable rather than filed
     under a guess or once per turn. A result that cannot be mapped to a label is collected and
     reported, never raised, so one bad record does not abort the pass after partial writes; an
-    already-stored identity is skipped so a re-read adds no duplicate.
+    already-stored identity is skipped, so a re-read of results stored with their evaluator as
+    rater adds none twice (one stored before labels named their rater is another identity, and is
+    stored again).
     """
     stored = already = dropped = failed = categorical = unaddressable = 0
     seen: dict[str, set[str]] = {}
