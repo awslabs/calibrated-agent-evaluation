@@ -554,6 +554,23 @@ def test_a_candidate_cannot_open_a_socket_to_a_live_listener() -> None:
     assert label.outcome == "PASS", label.critique
 
 
+def test_a_candidate_cannot_look_up_a_host_name() -> None:
+    """The scored code runs in the harness's child, which applies the block too: a lookup there
+    is refused like a socket, so the tests see it fail."""
+    code = (
+        "import socket\n"
+        "try:\n"
+        "    socket.getaddrinfo('localhost', 80)\n"
+        "    RESOLVED = True\n"
+        "except OSError:\n"
+        "    RESOLVED = False\n"
+    )
+    label = CodeExecutionScorer(timeout_s=10).score(
+        {"code": code}, {"tests": "assert RESOLVED is False\n"}, trace_id="t-dns"
+    )
+    assert label.outcome == "PASS", label.critique
+
+
 def test_a_correct_asyncio_candidate_passes_under_the_network_block() -> None:
     """The scored code runs under the network block, which refuses Internet sockets only, so a
     correct solution built on asyncio (whose event loop opens a local socket pair) scores PASS."""

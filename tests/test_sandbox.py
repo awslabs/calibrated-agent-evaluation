@@ -113,6 +113,48 @@ def test_an_internet_socket_is_refused_as_a_network_error(opener: str) -> None:
         assert "refused network disabled in the sandbox" in result.stdout
 
 
+@pytest.mark.parametrize(
+    "lookup",
+    [
+        "socket.getaddrinfo('localhost', 80)",
+        "socket.gethostbyname('localhost')",
+        "socket.gethostbyname_ex('localhost')",
+        "_socket.getaddrinfo('localhost', 80)",
+        "_socket.gethostbyname('localhost')",
+        "_socket.gethostbyname_ex('localhost')",
+    ],
+)
+def test_a_host_name_lookup_is_refused_as_a_network_error(lookup: str) -> None:
+    """A lookup queries DNS without opening a Python socket, so it is refused on its own."""
+    code = (
+        "import socket, _socket\n"
+        "try:\n"
+        f"    {lookup}\n"
+        "except OSError as exc:\n"
+        "    print('refused', exc)\n"
+        "else:\n"
+        "    print('resolved')\n"
+    )
+    result = LocalSubprocessSandbox().run_code(code, timeout_s=10)
+    assert result.exit_code == 0, result.stderr
+    assert "refused network disabled in the sandbox" in result.stdout
+
+
+def test_local_ipc_still_works_with_lookups_refused() -> None:
+    code = (
+        "import socket\n"
+        "a, b = socket.socketpair()\n"
+        "a.sendall(b'ping')\n"
+        "print('pair', b.recv(4).decode())\n"
+        "u = socket.socket(socket.AF_UNIX)\n"
+        "print('unix', u.family == socket.AF_UNIX)\n"
+    )
+    result = LocalSubprocessSandbox().run_code(code, timeout_s=10)
+    assert result.exit_code == 0, result.stderr
+    assert "pair ping" in result.stdout
+    assert "unix True" in result.stdout
+
+
 def test_a_limitless_host_still_runs_and_records_limits_not_applied(monkeypatch) -> None:
     # Force the no-POSIX-limits path (e.g. Windows) and confirm the run still completes.
     monkeypatch.setattr(

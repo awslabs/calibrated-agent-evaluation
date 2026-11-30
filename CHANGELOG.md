@@ -167,8 +167,9 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - The local sandbox's network block refuses only Internet sockets (`AF_INET` and `AF_INET6`, and
   `socket.create_connection` before it resolves a name), so local sockets open. It refused every
   socket, so `asyncio.run`, whose event loop opens a local socket pair, and `multiprocessing.Pipe`
-  raised "network disabled", and a correct `asyncio` candidate scored FAIL. The block is still a
-  Python-level, best-effort measure.
+  raised "network disabled", and a correct `asyncio` candidate scored FAIL. It also refuses
+  host-name lookups (`socket.getaddrinfo`, `gethostbyname` and `gethostbyname_ex`), which
+  queried DNS through the block. The block is still a Python-level, best-effort measure.
 - `calibrated-agent-evaluation score` takes `--max-billed-calls` only as a whole number of 0 or
   more and `--role-arn` only as an IAM role ARN, and refuses any other value as a usage error
   naming it, before any AWS client exists. A negative budget ended in a `ValueError` traceback,

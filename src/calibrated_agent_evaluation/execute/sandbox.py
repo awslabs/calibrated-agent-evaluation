@@ -9,15 +9,15 @@ seam and never see a vendor type. Only CODE execution is pluggable; SQL executio
 
 ``LocalSubprocessSandbox`` is the default: an isolated-mode (``python -I``) subprocess under a
 wall-clock timeout, in a per-execution temporary working directory, with a minimal environment that
-inherits none of the caller's variables, Python-level Internet sockets refused inside the child and
-POSIX CPU/memory limits applied where the platform offers them. It is best-effort resource and
-accident isolation for benchmark code and is not a security boundary: the network block and the
-working directory are Python-level measures that code can bypass (it can restore the socket module,
-call the OS directly, or write to any absolute path the user can write). Untrusted model-written
-code should run on the managed AgentCore Code Interpreter backend instead. On a platform without
-POSIX ``resource`` limits, or one that refuses a limit (macOS refuses the memory cap), the run still
-proceeds under the limits it has (always the timeout and the network block) and its result records
-that limits were not applied, rather than refusing.
+inherits none of the caller's variables, Python-level Internet sockets and host-name lookups refused
+inside the child and POSIX CPU/memory limits applied where the platform offers them. It is
+best-effort resource and accident isolation for benchmark code and is not a security boundary: the
+network block and the working directory are Python-level measures that code can bypass (it can
+restore the socket module, call the OS directly, or write to any absolute path the user can write).
+Untrusted model-written code should run on the managed AgentCore Code Interpreter backend instead.
+On a platform without POSIX ``resource`` limits, or one that refuses a limit (macOS refuses the
+memory cap), the run still proceeds under the limits it has (always the timeout and the network
+block) and its result records that limits were not applied, rather than refusing.
 """
 
 from __future__ import annotations
@@ -44,8 +44,10 @@ from calibrated_agent_evaluation.execute.errors import SandboxError
 # subclasses them) and local sockets still open: asyncio's event loop and multiprocessing pipes use
 # AF_UNIX socket pairs, which are not the network. A socket wrapped from an existing descriptor is
 # checked by the family it turns out to have. ``create_connection`` is refused outright, before it
-# resolves a host name. On Windows, where socket pairs are built from loopback TCP, asyncio and
-# multiprocessing pipes are refused too.
+# resolves a host name, and so are the host-name lookups (``getaddrinfo``, ``gethostbyname``,
+# ``gethostbyname_ex``, in ``socket`` and ``_socket`` both), which query DNS without a Python
+# socket. On Windows, where socket pairs are built from loopback TCP, asyncio and multiprocessing
+# pipes are refused too.
 NETWORK_BLOCK_SOURCE = (
     "import socket as _cae_socket, _socket as _cae_csocket\n"
     "def _cae_network_block(socket_mod, c_mod):\n"
@@ -66,6 +68,9 @@ NETWORK_BLOCK_SOURCE = (
     "    guarded = type('socket', (c_socket,), body)\n"
     "    c_mod.socket = c_mod.SocketType = socket_mod.SocketType = guarded\n"
     "    socket_mod.create_connection = refuse\n"
+    "    for name in ('getaddrinfo', 'gethostbyname', 'gethostbyname_ex'):\n"
+    "        setattr(socket_mod, name, refuse)\n"
+    "        setattr(c_mod, name, refuse)\n"
     "_cae_network_block(_cae_socket, _cae_csocket)\n"
     "del _cae_socket, _cae_csocket, _cae_network_block\n"
 )

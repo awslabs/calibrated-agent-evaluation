@@ -307,10 +307,10 @@ Runtime. Run the same code in a local process and use the [Strands recipe](galle
 `calibrated-agent-evaluation score --scorer code` grades an agent's generated code by running it
 against the task's tests. By default it runs in the local stdlib sandbox; with `--sandbox agentcore`
 it runs on the Bedrock AgentCore Code Interpreter instead. The local sandbox is best-effort and is
-not a security boundary: it strips the environment and blocks sockets with Python-level patches
-that code can undo, and it cannot stop writes outside its temporary directory. It caps each run's
-CPU time, memory and file size where the host allows. macOS refuses the memory cap, and `score`
-then says which limit the code ran without. Use
+not a security boundary: it strips the environment and blocks sockets and host-name lookups with
+Python-level patches that code can undo, and it cannot stop writes outside its temporary directory.
+It caps each run's CPU time, memory and file size where the host allows. macOS refuses the memory
+cap, and `score` then says which limit the code ran without. Use
 `--sandbox agentcore` for code written by a model you do not trust. The verdict is the same on
 either backend:
 
