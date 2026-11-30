@@ -374,9 +374,13 @@ def _ingest_agentcore(
             with_scores=config.with_scores,
         )
     outcome = report_outcome("ingest", report)
+    # A re-keyed trace the ingest went on to refuse (for its content, say) is named by its result.
+    kept = {r.trace_id for r in report.results if r.status == "ingested"}
     lines = [
-        f"  [re-keyed] {old} → runtime session {new} (mixed-session trace)"
-        for old, new in source.rekeyed
+        f"  [re-keyed] mixed-session trace {trace_id}: kept under its own id, with runtime "
+        f"session {session} as its session_id"
+        for trace_id, session in source.rekeyed
+        if trace_id in kept
     ]
     lines.extend(
         f"  [scores] skipped {group}: created {created}, after this window's evaluator results "
@@ -456,6 +460,11 @@ def _scores_line(counts: ScoreCounts, config: AgentCoreSourceConfig) -> str:
         line += (
             f", {counts.categorical} unreadable (a label with no value, from a categorical scale, "
             "so nothing says which label is a pass)"
+        )
+    if counts.unaddressable:
+        line += (
+            f", {counts.unaddressable} unaddressable (a result naming a session and no trace, for "
+            "a session this ingest stored several turns of, so no one trace is the one it scored)"
         )
     line += f"; results read up to {window.window.end}"
     if window.still_landing_until is not None:

@@ -250,6 +250,8 @@ class ArmAssignment(_AuditModel):
     window_end: str
     omni: bool
     rekey_sessions: bool
+    # "rekey-collision" is only on reads stored when --rekey-sessions keyed a trace by its runtime
+    # session, so two turns of one session shared an id; a re-keyed trace now keeps its own id.
     shared_id: Literal["repeated-source-id", "rekey-collision"] | None = None
     status: ArmStatus
     experiment_arn: str | None

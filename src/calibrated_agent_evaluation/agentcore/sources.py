@@ -83,8 +83,9 @@ class AgentCoreSourceConfig(CalibratedAgentEvaluationModel):
     ``omni`` selects the CloudWatch Omni SQL path; otherwise spans are read from Logs Insights.
     (Omni queries need no domain — verified live — so this is a plain flag, not a domain name:
     a domain value would only pick the path while never reaching a call, so a typo would read the
-    default silently.) ``rekey_sessions`` opts into collapsing a mixed-session trace to the runtime
-    session id. ``with_scores`` additionally reads AgentCore evaluator results as advisory labels.
+    default silently.) ``rekey_sessions`` opts into storing a mixed-session trace, under its own
+    trace id, with the runtime session its ``/invocations`` span names as its session.
+    ``with_scores`` additionally reads AgentCore evaluator results as advisory labels.
     """
 
     model_config = ConfigDict(frozen=True, extra="forbid")
@@ -331,8 +332,8 @@ class RawTrace:
     records (each a plain dict with ``spanId``/``eventName``/``body``) that the converter re-homes
     onto the spans (see :mod:`calibrated_agent_evaluation.agentcore.adot`); ``session_ids`` are the
     distinct ``session.id`` values the trace carried (more than one is a mixed-session trace);
-    ``runtime_session_id`` is the runtime's own session id, used when a mixed-session trace is
-    re-keyed.
+    ``runtime_session_id`` is the runtime's own session id, the session a re-keyed mixed-session
+    trace is stored with.
 
     ``incomplete`` is why the reader could not read the trace whole (its root span was not read,
     or it began before the read did), ``None`` for a trace read whole; such a trace is reported by
@@ -397,8 +398,8 @@ class AgentCoreTraceSource:
         self._reader = reader
         self._config = config
         self._settle = settle if settle is not None else _SettlePolicy.from_env()
-        # Mixed-session traces re-keyed this pull: (original id, runtime-session id). The ingest
-        # report reads this to record the re-key for each such trace.
+        # Mixed-session traces re-keyed this pull: (trace id, the runtime session it is stored
+        # with). Each keeps its own trace id; the ingest report reads this to note the re-key.
         self.rekeyed: list[tuple[str, str]] = []
         # Set by a pull whose window was young and did not settle: what to tell the user.
         self.young_note: str | None = None
@@ -418,6 +419,7 @@ class AgentCoreTraceSource:
         # raises before any trace is yielded, so a partial trace is never ingested.
         window = self._config.window
         self.young_note = None
+        self.rekeyed = []
         self._settle.wait_for_window(window)
         # The reader raises before its first yield when the account is unreachable or the read is
         # incomplete (partial/truncated/indexing), so those propagate out of pull untouched.
@@ -569,7 +571,9 @@ class AgentCoreTraceSource:
         """The id to store the trace under, and the session it belongs to (``None`` if none).
 
         A blank ``session.id`` names no session, so it is dropped before sessions are counted: it
-        neither makes a trace mixed-session nor reaches the stored trace, where it is refused.
+        neither makes a trace mixed-session nor reaches the stored trace, where it is refused. A
+        trace is always stored under its own trace id: re-keying a mixed-session trace sets only
+        its session, so two turns of one runtime session are two traces of that session.
         """
         distinct = {session for session in raw.session_ids if session.strip()}
         if len(distinct) <= 1:
@@ -578,7 +582,8 @@ class AgentCoreTraceSource:
             raise AgentCoreMixedSession(
                 f"trace {raw.trace_id!r} carries {len(distinct)} session ids "
                 f"({', '.join(sorted(distinct))}); AgentCore Evaluate rejects a mixed-session "
-                "trace. Pass --rekey-sessions to collapse them to the runtime session id"
+                "trace. Pass --rekey-sessions to store it with the runtime session its "
+                "/invocations span names as its session"
             )
         # The runtime session is the one the runtime's /invocations span names (the reader finds
         # it); a blank one names no session. Without it, which of the trace's ids is the runtime's
@@ -592,19 +597,8 @@ class AgentCoreTraceSource:
                 "rather than re-keyed to a guess. Read the window again once the runtime's request "
                 "span has landed, or ingest it without --rekey-sessions"
             )
-        new_id = runtime
-        # Two different mixed-session traces that collapse to the same runtime session id would be
-        # stored under one id, silently overwriting one. Refuse the collision rather than lose a
-        # trace; the re-keyed id is the runtime session's, so this is reproducible.
-        collided_with = next(
-            (old for old, new in self.rekeyed if new == new_id and old != raw.trace_id), None
-        )
-        if collided_with is not None:
-            raise AgentCoreMixedSession(
-                f"trace {raw.trace_id!r} re-keys to runtime session {new_id!r}, already used by "
-                f"trace {collided_with!r}; collapsing both would overwrite one. Narrow the window "
-                "so each runtime session appears once, or ingest them separately"
-            )
-        self.rekeyed.append((raw.trace_id, new_id))
-        logger.info("re-keyed mixed-session trace %s to runtime session %s", raw.trace_id, new_id)
-        return new_id, runtime
+        # The trace keeps its own id, so the turns of one runtime session (one trace each) are all
+        # stored, and group by the session they carry.
+        self.rekeyed.append((raw.trace_id, runtime))
+        logger.info("re-keyed mixed-session trace %s to runtime session %s", raw.trace_id, runtime)
+        return raw.trace_id, runtime

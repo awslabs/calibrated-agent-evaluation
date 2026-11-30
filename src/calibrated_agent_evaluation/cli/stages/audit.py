@@ -414,9 +414,6 @@ def _arms(args: argparse.Namespace) -> StageOutcome:
             window=config.window,
             omni=config.omni,
             rekey_sessions=config.rekey_sessions,
-            rekey_collisions=(
-                (lambda: log.collisions(source.rekeyed)) if config.rekey_sessions else None
-            ),
             contentless=lambda: log.contentless(source.rekeyed),
             applied_bundle_attribute=args.applied_bundle_attribute,
             applied_bundle_require=require,

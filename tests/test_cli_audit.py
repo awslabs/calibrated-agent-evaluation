@@ -272,9 +272,9 @@ def _raw(spec: Spec) -> RawTrace:
         span_records=spans,
         log_records=content,
         session_ids=sessions,
-        # As the ingest's Logs Insights reader sets it when a node span's row comes first: the
-        # trace keeps its own id when re-keyed.
-        runtime_session_id=spec.trace_id,
+        # The session the trace's first /invocations span names (a re-keyed trace is still
+        # delivered under its own id); the arm read refuses a trace whose two such spans disagree.
+        runtime_session_id=spec.sessions[0] if spec.sessions else None,
     )
 
 
@@ -646,8 +646,8 @@ def test_audit_arms_reads_through_the_agentcore_source_over_its_real_readers(
         stub_omni_counts,
     )
 
-    # One trace per runtime session, so re-keying each to its session collides nowhere.
-    one = [s for s in MAIN if s.label in {"c-1", "c-2", "t-1", "t-2", "c-nosession"}]
+    # Two turns share each of s-c1, s-c2, s-t1, s-t2 and s-split; each turn keeps its own id.
+    one = list(MAIN)
     assert _run_abtest(tmp_path, monkeypatch) == EXIT_OK
     real = optimization.audit_clients
     stubs: list[Stubber] = []
@@ -674,8 +674,15 @@ def test_audit_arms_reads_through_the_agentcore_source_over_its_real_readers(
 
     assert code == EXIT_OK
     stored = {a["trace_id"]: a for a in _assignments(tmp_path)}
-    # Each trace is keyed to the runtime session its /invocations span names.
-    assert stored["s-c1"]["variant"] == "C"
-    assert stored["s-t1"]["variant"] == "T1"
+    # Each trace is kept under its own id, with the runtime session its /invocations span names,
+    # so both turns of one session are assigned.
+    assert set(stored) == {s.trace_id for s in MAIN}
+    for label, session in (("c-1", "s-c1"), ("c-root", "s-c1"), ("t-1", "s-t1")):
+        assert stored[otlp_id(label)]["runtime_session_id"] == session
+        assert stored[otlp_id(label)]["status"] == "assigned"
+    assert stored[otlp_id("c-root")]["variant"] == "C"
+    assert stored[otlp_id("t-1")]["variant"] == "T1"
+    # Two turns of one session in two arms are seen as one session, and refused for it.
+    assert "has traces in C and T1" in (stored[otlp_id("split-c")]["reason"] or "")
     assert stored[otlp_id("c-nosession")]["runtime_session_id"] is None
     assert {a["omni"] for a in stored.values()} == {omni}

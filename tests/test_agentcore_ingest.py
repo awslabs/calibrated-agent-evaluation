@@ -28,9 +28,10 @@ from calibrated_agent_evaluation.backends.local import LocalBackend
 from calibrated_agent_evaluation.schema.types import Span, Trace
 
 
-def _trace(trace_id: str) -> Trace:
+def _trace(trace_id: str, session_id: str | None = None) -> Trace:
     return Trace(
         trace_id=trace_id,
+        session_id=session_id,
         frame="production-representative",
         ownership="owned",
         input={"q": "x"},
@@ -186,14 +187,63 @@ def test_a_score_for_a_trace_not_ingested_this_pull_is_dropped(tmp_path: Any) ->
     assert backend.get_scores("t-1") == []
 
 
-def test_a_score_is_attached_to_the_rekeyed_id_not_the_original(tmp_path: Any) -> None:
-    # The trace ingested under its runtime session id "rt-9"; a result addressed to the original
-    # mixed-session id "t-1" must attach to "rt-9" (where the trace actually lives), not "t-1".
+def _session_score(session_id: str) -> dict[str, Any]:
+    """A result addressed by its session alone, as a session-level evaluator's can be."""
+    return {**_score(), "context": {"spanContext": {"sessionId": session_id}}}
+
+
+def test_a_score_for_a_rekeyed_trace_is_attached_to_its_own_trace_id(tmp_path: Any) -> None:
+    # A re-keyed trace is stored under its own id "t-1", with its runtime session "rt-9" as its
+    # session; a result addressed to "t-1" is filed there, and nothing under the session id.
     backend = LocalBackend(root=str(tmp_path / "store"))
-    source = _FakeSource([_trace("rt-9")], scores=[_score("t-1")], rekeyed=[("t-1", "rt-9")])
-    ingest_agentcore(source, backend=backend, with_scores=True)
-    assert len(backend.get_scores("rt-9")) == 1
+    source = _FakeSource([_trace("t-1", "rt-9")], scores=[_score("t-1")], rekeyed=[("t-1", "rt-9")])
+    report = ingest_agentcore(source, backend=backend, with_scores=True)
+    assert len(backend.get_scores("t-1")) == 1
+    assert backend.get_scores("rt-9") == []
+    assert report.scores is not None
+    assert report.scores.stored == 1
+
+
+def test_a_result_naming_only_a_session_is_filed_under_the_one_trace_of_that_session(
+    tmp_path: Any,
+) -> None:
+    # As an Evaluate result naming only its call's session maps to that call's one trace.
+    backend = LocalBackend(root=str(tmp_path / "store"))
+    source = _FakeSource(
+        [_trace("t-1", "rt-9"), _trace("t-2", "rt-8")],
+        scores=[_session_score("rt-9")],
+        rekeyed=[("t-1", "rt-9")],
+    )
+    report = ingest_agentcore(source, backend=backend, with_scores=True)
+    [label] = backend.get_scores("t-1")
+    assert label.span_id is None
+    assert backend.get_scores("t-2") == []
+    assert report.scores is not None
+    assert (report.scores.stored, report.scores.unaddressable) == (1, 0)
+
+
+def test_a_result_naming_only_a_session_of_several_stored_turns_is_unaddressable(
+    tmp_path: Any, caplog: pytest.LogCaptureFixture
+) -> None:
+    # Two turns of session rt-9 are two stored traces. A session verdict scored the whole
+    # conversation, so it is filed under neither turn alone nor under each; a result naming one
+    # turn's trace is still filed under that turn.
+    backend = LocalBackend(root=str(tmp_path / "store"))
+    source = _FakeSource(
+        [_trace("t-1", "rt-9"), _trace("t-2", "rt-9")],
+        scores=[_session_score("rt-9"), _score("t-2")],
+        rekeyed=[("t-1", "rt-9"), ("t-2", "rt-9")],
+    )
+
+    with caplog.at_level(logging.WARNING, logger="calibrated_agent_evaluation.agentcore.ingest"):
+        report = ingest_agentcore(source, backend=backend, with_scores=True)
+
     assert backend.get_scores("t-1") == []
+    assert len(backend.get_scores("t-2")) == 1
+    assert backend.get_scores("rt-9") == []
+    assert report.scores is not None
+    assert (report.scores.stored, report.scores.unaddressable, report.scores.dropped) == (1, 1, 0)
+    assert "name a session and no trace" in caplog.text
 
 
 def test_a_result_with_no_verdict_is_skipped_not_stored(tmp_path: Any) -> None:
@@ -303,12 +353,13 @@ def test_scores_are_read_after_the_traces_and_before_anything_is_written(tmp_pat
 
 def test_a_rekeyed_trace_is_noted_on_its_result(tmp_path: Any) -> None:
     backend = LocalBackend(root=str(tmp_path / "store"))
-    source = _FakeSource([_trace("rt-9")], rekeyed=[("t-1", "rt-9")])
+    source = _FakeSource([_trace("t-1", "rt-9")], rekeyed=[("t-1", "rt-9")])
     report = ingest_agentcore(source, backend=backend)
-    noted = [r for r in report.results if r.trace_id == "rt-9"]
-    assert len(noted) == 1
-    assert noted[0].reason is not None
-    assert "t-1" in noted[0].reason
+    [noted] = report.results
+    assert noted.trace_id == "t-1"
+    assert noted.reason is not None
+    assert "'rt-9'" in noted.reason
+    assert "own trace id" in noted.reason
 
 
 # --- the session an ingested trace belongs to ------------------------------------------------
@@ -329,8 +380,8 @@ def _capture(*, session: object = _KEEP) -> RawTrace:
             span["attributes"].pop("session.id", None)
             if session is not None:
                 span["attributes"]["session.id"] = str(session)
-    # As readers._group_traces builds them: the distinct non-empty values, sorted, first is the
-    # runtime's own session.
+    # As the readers build them: the distinct non-empty values, sorted. The capture carries one
+    # session, which its /invocations span names.
     sessions = sorted({s["attributes"].get("session.id") for s in spans} - {None, ""})
     return RawTrace(
         trace_id=_CAPTURE_ID,
@@ -348,24 +399,28 @@ def _with_sessions(raw: RawTrace, sessions: tuple[str, ...], runtime: str | None
 class _FileReader:
     """A reader that serves decoded traces, like the Omni and Logs Insights readers yield."""
 
-    def __init__(self, traces: list[RawTrace]) -> None:
+    def __init__(self, traces: list[RawTrace], scores: list[dict] | None = None) -> None:
         self._traces = traces
+        self._scores = scores or []
 
     def read_traces(self) -> Iterator[RawTrace]:
         yield from self._traces
 
     def read_scores(self) -> Iterator[dict]:
-        return iter(())
+        yield from self._scores
 
 
-def _pull(traces: list[RawTrace], tmp_path: Path, **config: Any) -> tuple[Any, LocalBackend]:
+def _pull(
+    traces: list[RawTrace], tmp_path: Path, *, scores: list[dict] | None = None, **config: Any
+) -> tuple[Any, LocalBackend]:
     source = AgentCoreTraceSource(
-        _FileReader(traces),
+        _FileReader(traces, scores),
         AgentCoreSourceConfig(runtime="nl_sql_agent", window=_PAST, **config),
         settle=SettlePolicy(lag_seconds=0),
     )
     backend = LocalBackend(root=str(tmp_path / "store"))
-    return ingest_agentcore(source, backend=backend), backend
+    report = ingest_agentcore(source, backend=backend, with_scores=scores is not None)
+    return report, backend
 
 
 def test_an_ingested_trace_keeps_the_session_its_spans_carry(tmp_path: Path) -> None:
@@ -421,11 +476,16 @@ def _grouped(kind: str, spans: list[dict[str, Any]], logs: list[Any]) -> RawTrac
     from calibrated_agent_evaluation.agentcore import readers
 
     if kind == "omni":
+        # A span without a session.id has no session_id column in Omni's rows.
         rows = [
             {
                 "traceId": s["traceId"],
                 "spanId": s["spanId"],
-                "session_id": s["attributes"]["session.id"],
+                **(
+                    {"session_id": s["attributes"]["session.id"]}
+                    if "session.id" in s["attributes"]
+                    else {}
+                ),
                 "@message": json.dumps(s),
             }
             for s in spans
@@ -455,41 +515,127 @@ def test_rekey_never_picks_the_trace_id_as_the_runtime_session(
     report, backend = _pull([raw], tmp_path, rekey_sessions=True)
 
     assert report.ingested == 1
-    # Keyed to, and stamped with, the session the runtime's own request span names.
-    assert backend.get_trace(runtime).session_id == runtime
+    # Stored under its own trace id, stamped with the session the runtime's request span names.
+    assert [t.trace_id for t in backend.query()] == [_CAPTURE_ID]
+    assert backend.get_trace(_CAPTURE_ID).session_id == runtime
 
 
+@pytest.mark.parametrize("order", ["as-recorded", "reversed"])
+@pytest.mark.parametrize("kind", ["omni", "logs-insights"])
 def test_both_readers_rekey_a_mixed_session_trace_to_the_server_spans_session(
-    tmp_path: Path,
+    tmp_path: Path, kind: str, order: str
 ) -> None:
     # The agent runs an inner session whose id sorts before the runtime's.
     spans, logs, runtime = _mixed_capture()
     for span in spans:
         if span["name"] != "POST /invocations":
             span["attributes"]["session.id"] = "0-inner-session"
-    for kind in ("omni", "logs-insights"):
-        assert _grouped(kind, spans, logs).runtime_session_id == runtime
+    if order == "reversed":
+        spans.reverse()
+    raw = _grouped(kind, spans, logs)
+    assert raw.runtime_session_id == runtime
+
+    report, backend = _pull([raw], tmp_path, rekey_sessions=True)
+
+    assert report.ingested == 1
+    assert backend.get_trace(_CAPTURE_ID).session_id == runtime
 
 
-def test_rekeying_two_turns_of_one_session_keys_neither_to_its_trace_id(tmp_path: Path) -> None:
-    # Two turns share their runtime session, so both re-key to it: the first is stored under it,
-    # and the second is refused naming the collision rather than overwriting the first or being
-    # stored under its own trace id as if that were a session.
-    first_id, second_id = _CAPTURE_ID, "f" * 32
-    first = _grouped("logs-insights", *_mixed_capture(first_id)[:2])
-    second = _grouped("logs-insights", *_mixed_capture(second_id)[:2])
+def _two_turns(kind: str, order: str) -> tuple[list[RawTrace], str]:
+    """Two turns of one runtime session, each its own mixed-session trace, as ``kind`` reads them.
 
-    report, backend = _pull([first, second], tmp_path, rekey_sessions=True)
+    Returns the two traces and the runtime session they share.
+    """
+    turns = []
+    for trace_id in (_CAPTURE_ID, "f" * 32):
+        spans, logs, runtime = _mixed_capture(trace_id)
+        if order == "reversed":
+            spans.reverse()
+        turns.append(_grouped(kind, spans, logs))
+    return turns, runtime
 
-    _spans, _logs, runtime = _mixed_capture()
-    assert backend.get_trace(runtime).session_id == runtime
-    [refused] = [r for r in report.results if r.status != "ingested"]
-    assert "already used by" in (refused.reason or "")
-    assert {t.trace_id for t in backend.query()} == {runtime}
+
+@pytest.mark.parametrize("order", ["as-recorded", "reversed"])
+@pytest.mark.parametrize("kind", ["omni", "logs-insights"])
+def test_rekeying_two_turns_of_one_session_loses_neither(
+    tmp_path: Path, kind: str, order: str
+) -> None:
+    # A multi-turn conversation is one trace per turn in one runtime session: both turns are
+    # stored, each under its own trace id, and both carry the runtime session they share.
+    turns, runtime = _two_turns(kind, order)
+
+    report, backend = _pull(turns, tmp_path, rekey_sessions=True)
+
+    assert report.ingested == 2
+    assert [r.status for r in report.results] == ["ingested", "ingested"]
+    assert {t.trace_id for t in backend.query()} == {_CAPTURE_ID, "f" * 32}
+    assert {backend.get_trace(t.trace_id).session_id for t in turns} == {runtime}
+
+
+@pytest.mark.parametrize("kind", ["omni", "logs-insights"])
+def test_scores_for_rekeyed_turns_reach_their_traces_and_a_session_verdict_is_unaddressable(
+    tmp_path: Path, kind: str
+) -> None:
+    # A result naming a turn's trace id is filed under that turn; one naming only the session the
+    # two turns share has no one trace to be filed under.
+    turns, runtime = _two_turns(kind, "as-recorded")
+    second = "f" * 32
+
+    report, backend = _pull(
+        turns, tmp_path, scores=[_score(second), _session_score(runtime)], rekey_sessions=True
+    )
+
+    assert report.ingested == 2
+    assert len(backend.get_scores(second)) == 1
+    assert backend.get_scores(_CAPTURE_ID) == []
+    assert report.scores is not None
+    assert (report.scores.stored, report.scores.unaddressable) == (1, 1)
+
+
+def test_a_session_verdict_for_one_rekeyed_turn_is_filed_under_that_turn(tmp_path: Path) -> None:
+    spans, logs, runtime = _mixed_capture()
+
+    report, backend = _pull(
+        [_grouped("logs-insights", spans, logs)],
+        tmp_path,
+        scores=[_session_score(runtime)],
+        rekey_sessions=True,
+    )
+
+    assert len(backend.get_scores(_CAPTURE_ID)) == 1
+    assert report.scores is not None
+    assert report.scores.stored == 1
 
 
 def test_a_rekey_with_no_invocations_span_is_refused_as_ambiguous(tmp_path: Path) -> None:
     raw = _with_sessions(_capture(), ("s-1", "s-2"), None)
+
+    report, backend = _pull([raw], tmp_path, rekey_sessions=True)
+
+    [result] = report.results
+    assert result.status == "skipped"
+    assert "ambiguous" in (result.reason or "")
+    assert backend.query() == []
+
+
+@pytest.mark.parametrize("order", ["as-recorded", "reversed"])
+@pytest.mark.parametrize("kind", ["omni", "logs-insights"])
+def test_both_readers_leave_a_trace_no_invocations_span_names_a_session_ambiguous(
+    tmp_path: Path, kind: str, order: str
+) -> None:
+    # The agent's spans carry two session ids and the runtime's request span names none, so no
+    # session is the runtime's: the trace is refused, under neither id nor its own.
+    spans, logs, _runtime = _mixed_capture()
+    agent_spans = [s for s in spans if s["name"] != "POST /invocations"]
+    for span in spans:
+        if span["name"] == "POST /invocations":
+            del span["attributes"]["session.id"]
+    agent_spans[0]["attributes"]["session.id"] = "0-inner-session"
+    if order == "reversed":
+        spans.reverse()
+    raw = _grouped(kind, spans, logs)
+    assert raw.runtime_session_id is None
+    assert len(raw.session_ids) == 2
 
     report, backend = _pull([raw], tmp_path, rekey_sessions=True)
 

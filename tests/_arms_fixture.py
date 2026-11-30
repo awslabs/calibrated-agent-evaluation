@@ -192,8 +192,8 @@ _RESOURCE = {"attributes": {"service.name": RUNTIME, "aws.log.group.names": CONT
 def span_records(specs: Sequence[Spec], order: str = "node-first") -> list[dict[str, Any]]:
     """The ``aws/spans`` records of ``specs``, in ``node-first`` or ``invocations-first`` row order.
 
-    Which row a reader meets first decides the session id the Logs Insights reader re-keys a
-    mixed-session trace to: a node span's (the trace's own id) or the runtime session.
+    Which row a reader meets first, a node span's (carrying the trace's own id as its session) or
+    the runtime's ``/invocations`` span, must not change the runtime session either reader finds.
     """
     out: list[dict[str, Any]] = []
     for spec in specs:

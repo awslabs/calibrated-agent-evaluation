@@ -63,6 +63,9 @@ class ScoreCounts:
             pass direction.
         categorical: Results with a label and no value, as a categorical rating scale gives:
             nothing says which label is a pass, so none was stored.
+        unaddressable: Results that name a session and no trace, when this pull stored more than
+            one trace (turn) of that session: a session verdict scores the whole conversation,
+            and no one turn is the trace it scored, so none was stored.
     """
 
     stored: int = 0
@@ -70,6 +73,7 @@ class ScoreCounts:
     dropped: int = 0
     failed: int = 0
     categorical: int = 0
+    unaddressable: int = 0
 
 
 @dataclass(frozen=True)
@@ -91,15 +95,17 @@ def ingest_agentcore(
     """Pull AgentCore traces into ``backend``; optionally read evaluator scores as advisory labels.
 
     The traces go through the same gate and report as any pulled source. A mixed-session trace the
-    source re-keyed is noted on its result. When ``with_scores`` is set, evaluator results are
-    mapped to advisory ``llm-judge`` labels and persisted, skipping any whose identity is already
-    stored (so re-reading the same results adds no duplicate). ``frame`` stamps every pulled trace
-    with that sampling frame, as :func:`~calibrated_agent_evaluation.ingest.ingest_langfuse` does.
+    source re-keyed (stored under its own id, with its runtime session) is noted on its result.
+    When ``with_scores`` is set, evaluator results are mapped to advisory ``llm-judge`` labels and
+    persisted, skipping any whose identity is already stored (so re-reading the same results adds
+    no duplicate). ``frame`` stamps every pulled trace with that sampling frame, as
+    :func:`~calibrated_agent_evaluation.ingest.ingest_langfuse` does.
 
     Everything is read before anything is written: the traces (after the window settles), then
     the scores, then the writes. A score read that fails raises with the store untouched, rather
     than after the traces and some labels were written. With scores, the report's ``scores``
-    counts what was stored, already stored, dropped and failed; none of them fails the ingest.
+    counts what was stored, already stored, dropped, failed and unaddressable; none of them fails
+    the ingest.
     """
     pulled = list(source.pull())
     scores = list(source.read_scores()) if with_scores and not dry_run else []
@@ -111,14 +117,18 @@ def ingest_agentcore(
         source_kind="agentcore",
         frame=frame,
     )
-    rekeyed = dict(source.rekeyed)  # original trace id -> runtime session id it was stored under
-    report = _note_rekeys(report, rekeyed)
+    report = _note_rekeys(report, dict(source.rekeyed))
     counts: ScoreCounts | None = None
     if with_scores and not dry_run:
         ingested_ids = {
             r.trace_id for r in report.results if r.status == "ingested" and r.trace_id is not None
         }
-        counts = _ingest_scores(scores, backend=backend, ingested_ids=ingested_ids, rekeyed=rekeyed)
+        counts = _ingest_scores(
+            scores,
+            backend=backend,
+            ingested_ids=ingested_ids,
+            turns=_turns_by_session(pulled, ingested_ids),
+        )
     return AgentCoreIngestReport(
         results=report.results, dry_run=report.dry_run, sample=report.sample, scores=counts
     )
@@ -136,17 +146,35 @@ class _Pulled:
 
 
 def _note_rekeys(report: IngestReport, rekeyed: dict[str, str]) -> IngestReport:
-    """Record on each re-keyed trace's result that it was collapsed from a mixed-session id."""
+    """Record on each re-keyed trace's result the runtime session it was stored with."""
     if not rekeyed:
         return report
-    original_of = {new: old for old, new in rekeyed.items()}
     results = [
-        dataclasses.replace(r, reason=f"re-keyed from mixed-session id {original_of[r.trace_id]!r}")
-        if r.trace_id in original_of and r.status == "ingested"
+        dataclasses.replace(
+            r,
+            reason=(
+                f"mixed-session trace re-keyed to runtime session {rekeyed[r.trace_id]!r}, "
+                "stored under its own trace id"
+            ),
+        )
+        if r.trace_id in rekeyed and r.status == "ingested"
         else r
         for r in report.results
     ]
     return dataclasses.replace(report, results=results)
+
+
+def _turns_by_session(
+    pulled: list[SourceTrace], ingested_ids: set[str]
+) -> dict[str, tuple[str, ...]]:
+    """Per session, the traces of it this pull stored: one per turn of a multi-turn session."""
+    turns: dict[str, list[str]] = {}
+    for item in pulled:
+        trace_id = item.trace.trace_id if item.trace is not None else item.source_id
+        session = item.trace.session_id if item.trace is not None else item.session_id
+        if session and trace_id in ingested_ids:
+            turns.setdefault(session, []).append(trace_id)
+    return {session: tuple(sorted(set(ids))) for session, ids in turns.items()}
 
 
 def _evaluator_rater(result: dict[str, Any]) -> str | None:
@@ -163,29 +191,43 @@ def _ingest_scores(
     *,
     backend: TraceStoreBackend,
     ingested_ids: set[str],
-    rekeyed: dict[str, str],
+    turns: dict[str, tuple[str, ...]],
 ) -> ScoreCounts:
     """Persist advisory labels for the evaluator results that belong to this pull's traces.
 
-    A result is stored only when it addresses a trace that actually ingested in THIS pull: a
-    re-keyed trace's id is mapped to the runtime session id it was stored under, and a result for
-    any other trace (another runtime's evaluation that shared the window, or a trace that was
-    refused) is dropped rather than written against an id that is not in the store. A result that
-    cannot be mapped to a label is collected and reported, never raised, so one bad record does not
-    abort the pass after partial writes; an already-stored identity is skipped so a re-read adds no
-    duplicate.
+    A result is stored only when it addresses a trace that actually ingested in THIS pull; a result
+    for any other trace (another runtime's evaluation that shared the window, or a trace that was
+    refused) is dropped rather than written against an id that is not in the store. Every trace,
+    re-keyed or not, is stored under its own id, so a result naming a trace id is filed under it.
+    A result naming only a session is filed, as an Evaluate result naming only its call's session
+    is, under the one trace of that session: ``turns`` gives each session's traces in this pull.
+    When the pull stored several turns of the session, the verdict scored the whole conversation
+    and no one turn is the trace it scored, so it is counted as unaddressable rather than filed
+    under a guess or once per turn. A result that cannot be mapped to a label is collected and
+    reported, never raised, so one bad record does not abort the pass after partial writes; an
+    already-stored identity is skipped so a re-read adds no duplicate.
     """
-    stored = already = dropped = failed = categorical = 0
+    stored = already = dropped = failed = categorical = unaddressable = 0
     seen: dict[str, set[str]] = {}
     for result in results:
         context = result.setdefault("context", {})
         span_context = context.setdefault("spanContext", {})
-        raw_id = span_context.get("traceId") or span_context.get("sessionId")
-        final_id = rekeyed.get(raw_id, raw_id) if isinstance(raw_id, str) else None
+        named_trace = span_context.get("traceId")
+        named_session = span_context.get("sessionId")
+        final_id: str | None = None
+        if isinstance(named_trace, str) and named_trace:
+            final_id = named_trace
+        elif isinstance(named_session, str) and named_session:
+            of_session = turns.get(named_session, ())
+            if len(of_session) > 1:
+                unaddressable += 1
+                continue
+            # No trace of this pull carries the session: the id can still be a stored trace's.
+            final_id = of_session[0] if of_session else named_session
         if final_id not in ingested_ids:
             dropped += 1
             continue
-        # Attach the label to the id the trace was actually stored under (post-re-key).
+        # Attach the label to the id the trace is stored under.
         span_context["traceId"] = final_id
         try:
             label = result_to_label(result)
@@ -222,10 +264,18 @@ def _ingest_scores(
             "scale gives: nothing says which label is a pass, so none was stored as PASS or FAIL",
             categorical,
         )
+    if unaddressable:
+        logger.warning(
+            "skipped %d evaluator result(s) that name a session and no trace, for a session this "
+            "pull stored several turns of: a session verdict scores the whole conversation, so "
+            "none was stored on one turn or on each",
+            unaddressable,
+        )
     return ScoreCounts(
         stored=stored,
         already_stored=already,
         dropped=dropped,
         failed=failed,
         categorical=categorical,
+        unaddressable=unaddressable,
     )

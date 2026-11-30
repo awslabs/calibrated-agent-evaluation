@@ -134,36 +134,34 @@ def test_a_mixed_session_trace_is_refused_naming_both_ids() -> None:
     assert "s-2" in pulled.error
 
 
-def test_rekey_collapses_a_mixed_session_trace_and_records_it() -> None:
+def test_rekey_keeps_the_trace_id_and_sets_the_runtime_session_and_records_it() -> None:
     src = _source(
         _FakeReader([_raw("t-1", session_ids=("s-1", "s-2"), runtime="rt-9")]),
         _cfg(rekey_sessions=True),
     )
     (pulled,) = list(src.pull())
-    assert pulled.source_id == "rt-9"
+    assert pulled.source_id == "t-1"
+    assert pulled.session_id == "rt-9"
     assert pulled.otlp is not None
     assert src.rekeyed == [("t-1", "rt-9")]
 
 
-def test_two_mixed_session_traces_rekeying_to_one_id_refuse_rather_than_overwrite() -> None:
-    # Both collapse to runtime session "rt-9"; storing both under one id would silently drop one,
-    # so the second is refused (with its own error) rather than overwriting the first.
+def test_two_mixed_session_turns_of_one_runtime_session_are_both_delivered() -> None:
+    # Two turns of one runtime session: each keeps its own trace id, so neither overwrites the
+    # other, and both carry the session they share.
     src = _source(
         _FakeReader(
             [
-                _raw("t-1", session_ids=("s-1", "s-2"), runtime="rt-9"),
-                _raw("t-2", session_ids=("s-3", "s-4"), runtime="rt-9"),
+                _raw("t-1", session_ids=("s-1", "rt-9"), runtime="rt-9"),
+                _raw("t-2", session_ids=("s-2", "rt-9"), runtime="rt-9"),
             ]
         ),
         _cfg(rekey_sessions=True),
     )
     first, second = list(src.pull())
-    assert first.source_id == "rt-9"
-    assert first.otlp is not None
-    assert second.otlp is None
-    assert second.error is not None
-    assert "overwrite" in second.error
-    assert src.rekeyed == [("t-1", "rt-9")]
+    assert (first.source_id, first.session_id, first.error) == ("t-1", "rt-9", None)
+    assert (second.source_id, second.session_id, second.error) == ("t-2", "rt-9", None)
+    assert src.rekeyed == [("t-1", "rt-9"), ("t-2", "rt-9")]
 
 
 def test_a_trace_the_reader_could_not_read_whole_is_named_and_not_stored() -> None:

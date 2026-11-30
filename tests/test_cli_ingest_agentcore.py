@@ -309,6 +309,41 @@ def test_the_ingest_summary_reports_stored_dropped_and_failed_labels(
     assert "can still land" not in first.summary
 
 
+def test_the_summary_names_each_rekeyed_turn_and_counts_a_session_verdict_as_unaddressable(
+    tmp_path: Any, monkeypatch: Any
+) -> None:
+    import calibrated_agent_evaluation.agentcore as agentcore
+
+    class _TwoTurns(_FakeSource):
+        """Two turns of runtime session rt-9, re-keyed: each delivered under its own id."""
+
+        def pull(self) -> Iterator[SourceTrace]:
+            self.rekeyed = [("t-1", "rt-9"), ("t-2", "rt-9")]
+            for trace_id in ("t-1", "t-2"):
+                trace = _trace(trace_id).model_copy(update={"session_id": "rt-9"})
+                yield SourceTrace(source_id=trace_id, trace=trace)
+
+    session_only = {**_SCORE_RESULT, "context": {"spanContext": {"sessionId": "rt-9"}}}
+    monkeypatch.setattr(
+        agentcore,
+        "agentcore_source",
+        lambda _clients, _config: _TwoTurns([_SCORE_RESULT, session_only]),
+    )
+
+    outcome = ingest_handler(_scores_args(tmp_path, with_scores=True))
+
+    assert outcome.exit_code == 0
+    store = LocalBackend(root=str(tmp_path / "store"))
+    assert {t.trace_id for t in store.query()} == {"t-1", "t-2"}
+    for trace_id in ("t-1", "t-2"):
+        assert (
+            f"[re-keyed] mixed-session trace {trace_id}: kept under its own id, with runtime "
+            "session rt-9 as its session_id" in outcome.summary
+        )
+    assert "[scores] 1 evaluator label(s) stored" in outcome.summary
+    assert "1 unaddressable (a result naming a session and no trace" in outcome.summary
+
+
 def test_without_the_scores_flag_no_label_is_stored(tmp_path: Any, monkeypatch: Any) -> None:
     import calibrated_agent_evaluation.agentcore as agentcore
 

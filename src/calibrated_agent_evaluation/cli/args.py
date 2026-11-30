@@ -258,8 +258,8 @@ def _ingest(sub: argparse.ArgumentParser) -> None:
         "--rekey-sessions",
         dest="rekey_sessions",
         action="store_true",
-        help="collapse a mixed-session AgentCore trace to the runtime session id "
-        "(default: refuse it)",
+        help="store a mixed-session AgentCore trace under its own trace id, with the runtime "
+        "session its /invocations span names as its session_id (default: refuse it)",
     )
     sub.add_argument(
         "--with-scores",
@@ -1584,7 +1584,8 @@ def _audit(sub: argparse.ArgumentParser) -> None:
         "--rekey-sessions",
         dest="rekey_sessions",
         action="store_true",
-        help="arms: re-key mixed-session traces to the runtime session id, as at ingest",
+        help="arms: read mixed-session traces under their own trace ids, each with the runtime "
+        "session its /invocations span names, as at ingest",
     )
     sub.add_argument(
         "--applied-bundle-attribute",

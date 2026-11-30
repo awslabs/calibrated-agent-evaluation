@@ -127,11 +127,24 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   a role granted Omni alone, the refusal says it is `--omni`'s trace-count cross-check and names
   the permissions it needs (`logs:DescribeLogGroups`, `logs:StartQuery`, `logs:GetQueryResults`);
   it passed on the raw "could not start a Logs Insights query" error.
-- `--rekey-sessions` (on `ingest --source agentcore` and `audit arms`) keys a mixed-session trace
-  to the runtime session its `/invocations` server span names, on both readers. The Omni reader
-  took the session id that sorted first and the Logs Insights reader the first it saw, so a trace
-  could be stored under, and carry, its own trace id as its session. A mixed-session trace with no
-  such span is refused as ambiguous.
+- `--rekey-sessions` (on `ingest --source agentcore` and `audit arms`) stores a mixed-session
+  trace under its own trace id, with the runtime session its `/invocations` server span names as
+  its `session_id`, on both readers and in either span order. A multi-turn conversation is one
+  trace per turn in one runtime session, so every turn is stored and the turns group by
+  `session_id`; `audit arms` assigns each turn under its own id, counts their session once in its
+  arm, and refuses a session whose turns sit in both arms. Before, the trace was stored under the
+  session id, so the second and later turns of a conversation were refused as a collision, and
+  the Omni reader took the session id that sorted first and the Logs Insights reader the first it
+  saw. A mixed-session trace with no such span is refused as ambiguous. A store or an arms read
+  made with `--rekey-sessions` before holds those traces under their session ids: ingest the
+  window into a fresh store, and an arms read of the same window is refused as changed. From
+  Python, `read_arms` no longer takes `rekey_collisions`, and `RawTraceLog.collisions`,
+  `KeptTrace.rekey_target` and `KeptTrace.experiment_arns` are gone.
+- `ingest --source agentcore --with-scores` stores a result that names a session and no trace on
+  the one trace of that session the ingest stored. When it stored several turns of the session,
+  the result scored the whole conversation, so it is stored on no turn and the `[scores]` line
+  counts it as unaddressable. Before, such a result was stored only on a trace keyed by its
+  session id, and dropped otherwise.
 - Labels `ingest --source agentcore --with-scores` stores name the evaluator that gave them as
   their `rater_id` (its ARN), so two evaluators on one trace are two raters. Labels ingested
   before carry no rater, and ingesting their window again into the same store adds a second

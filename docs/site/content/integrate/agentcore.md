@@ -62,14 +62,17 @@ it with the traces; a manifest under another `--log-dir` is not carried.
 Each stored trace also carries its run's session ID as `session_id`, the same value as its run
 record. `calibrated-agent-evaluation ingest --source agentcore` fills `session_id` from the
 `session.id` its spans carry, and a trace whose spans carry none gets none. A mixed-session trace
-re-keyed with `--rekey-sessions` is stored under, and carries, the runtime session its
-`/invocations` server span names, on either reader and in whatever order the spans come back;
-the agent's own spans can carry another session id, such as the trace's own id. A mixed-session
-trace with no such span is refused as ambiguous. Two turns of one runtime session re-key to the
-same id, so the second is refused naming the first. A trace ingested before the library stored
-sessions has no `session_id`, and pulling the same window again into that store is refused as a
-different stored trace. `--overwrite` is refused with `--source agentcore`, so to pick up the sessions, ingest the
-window into a fresh store (a new `--root`, or a new Langfuse project).
+re-keyed with `--rekey-sessions` is stored under its own trace ID and carries, as `session_id`, the
+runtime session its `/invocations` server span names, on either reader and in whatever order the
+spans come back; the agent's own spans can carry another session id, such as the trace's own id.
+A multi-turn conversation is one trace per turn in one runtime session, so every turn is stored,
+and the turns share their `session_id`. A mixed-session trace with no such span is refused as
+ambiguous. A store ingested with `--rekey-sessions` by an earlier version holds such traces under
+their session IDs, and ingesting the window again adds them under their trace IDs: ingest into a
+fresh store instead. A trace ingested before the library stored sessions has no `session_id`, and
+pulling the same window again into that store is refused as a different stored trace.
+`--overwrite` is refused with `--source agentcore`, so to pick up the sessions, ingest the window
+into a fresh store (a new `--root`, or a new Langfuse project).
 
 Live runs read each run's spans with the AgentCore per-run span reader
 (`calibrated_agent_evaluation.agentcore.AgentCoreSpanReader`), which finds the run by its trace ID
@@ -152,10 +155,13 @@ its trace: the ingest reads results up to `--until` plus
 timeout and the 300-second settle lag), never past now. A `[scores]` line counts the labels
 stored, already stored, dropped (for a trace not ingested here) and failed (no verdict), and, when
 the read came before every result could land, says until when; ingest the window again after then
-to add the late ones. A result with a label and no value, which is what a categorical rating scale
-gives, is not stored: with no judge's scale to read it against, nothing says whether its label is
-a pass, so the `[scores]` line counts it as unreadable. Through Logs Insights the ingest reads each
-log group under `/aws/bedrock-agentcore/evaluations/`, and skips, on a `[scores] skipped` line, a
+to add the late ones. A result that names a session and no trace is stored on the one trace of
+that session the ingest stored. When the ingest stored several turns of the session, the result
+scored the whole conversation and no one turn is the trace it scored, so it is not stored and the
+`[scores]` line counts it as unaddressable. A result with a label and no value, which is what a
+categorical rating scale gives, is not stored: with no judge's scale to read it against, nothing
+says whether its label is a pass, so the `[scores]` line counts it as unreadable. Through Logs
+Insights the ingest reads each log group under `/aws/bedrock-agentcore/evaluations/`, and skips, on a `[scores] skipped` line, a
 group created after that read's end, since that group holds no result for the window. If a group
 can't be read, the ingest stops with nothing stored and names each such group
 and the reason; grant the role `logs:StartQuery`, `logs:GetQueryResults` and `logs:FilterLogEvents`
@@ -796,7 +802,7 @@ The messages below are specific to AgentCore. The rest are on
 | a trace refused with `carrying one arm attribute without the other` | the request's baggage named the experiment or the variant but not both, so its arm can't be read safely | send both baggage keys through the Gateway; the rest of the read is kept |
 | a trace refused with `is stamped with ... experiment(s) ... and ... variant(s)` | one trace's spans name two arms | look up the trace; it is left out of every count |
 | traces refused with `runtime session ... has traces in C and T1` | one runtime session's traces sit in both arms | the session's arm is ambiguous; nothing to fix on this side |
-| an assignment refused with `traces arrived under source id` | two traces share the id the source delivered them under (with `--rekey-sessions`, two turns of one runtime session) | read a narrower window, or without `--rekey-sessions` if the store was ingested without it |
+| an assignment refused with `traces arrived under source id` | two traces share the id the source delivered them under | read a narrower window |
 | a trace refused naming `--applied-bundle-attribute` or `--applied-bundle-require` values | the trace's spans don't carry the bundle version or value you required | check the agent applied the arm's bundle; drop the flag to count traces regardless |
 | `no trace was assigned to either arm, so no re-test can use this read` | every trace in the window was refused, unassigned or another experiment's, often for an `--applied-bundle-require` value no trace carries | read the stored reasons with `calibrated-agent-evaluation audit report`, fix the window, runtime or flag, and read again |
 | `arms read ... is already stored and this re-read differs` | a stored read never changes, and this one added, dropped or reassigned a trace | read another window (it is kept beside the first) |
@@ -804,7 +810,7 @@ The messages below are specific to AgentCore. The rest are on
 | `arms read ... assigned no trace to either arm` from `calibrated-agent-evaluation audit retest` | the arms read the re-test would record (the one `--arms-read` names, or the only one stored) has no assigned trace, so the audit record would count no traffic in either arm | read the arms again with `calibrated-agent-evaluation audit arms` and pass that read's id with `--arms-read` |
 | `calibrated-agent-evaluation audit retest ... needs --development-root` | a re-test must show its held-out slice was not what the change was developed on | pass the store of the development traces; a session-span recommendation names them by trace id |
 | `--development-root is not taken for recommendation ...` | a CloudWatch Logs or online-evaluation recommendation names its own window, which the audit reads | drop the flag |
-| `AgentCoreDevelopmentInputMissing` | the development store holds no trace, or a trace the recommendation read is not in it (a store ingested with `--rekey-sessions` keys traces by session id) | pass the store that holds those trace ids, ingested without re-keying |
+| `AgentCoreDevelopmentInputMissing` | the development store holds no trace, or a trace the recommendation read is not in it (a store ingested with `--rekey-sessions` by an earlier version keys mixed-session traces by session id) | pass the store that holds those trace ids; a store ingested with `--rekey-sessions` now keeps each trace's own id |
 | `the development store ... does not hold ... trace(s) its AgentCore ingest left out` | an `ingest --source agentcore` into the development root refused or skipped those traces, so the held-out check can't see them | ingest a window that stores them (for a trace cut off at the window's end, one that ends later), or pass a development root whose ingest stored every trace |
 | `AgentCoreDevelopmentSourceUnread` | the development read did not cover a log group the recommendation names, or the source names a group by prefix | read the window with every group readable; a prefix source can't be checked |
 | `AgentCoreDevelopmentSourceChanged` | the online evaluation was updated after the widened development window began, so its traces may have followed another configuration | re-test against a recommendation started after the last change |

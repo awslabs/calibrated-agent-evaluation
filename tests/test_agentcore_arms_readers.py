@@ -4,7 +4,7 @@
 """The arm read through the AgentCore ingest's own source and both its readers, over ``Stubber``.
 
 The span rows are served as each reader parses them, through the audit's read-only clients, so
-the ingest's session re-keying and its collision refusal are its own and not a double's.
+the ingest's session re-keying is its own and not a double's.
 """
 
 from __future__ import annotations
@@ -93,7 +93,6 @@ def _read(
             window=_WINDOW,
             omni=omni,
             rekey_sessions=rekey,
-            rekey_collisions=(lambda: log.collisions(source.rekeyed)) if rekey else None,
             contentless=lambda: log.contentless(source.rekeyed),
             groups_read=log.groups_read,
         )
@@ -131,40 +130,56 @@ def _by_label(read: Any, specs: list[Spec]) -> dict[str, tuple[str, str | None]]
     return {labels.get(a.trace_id) or a.trace_id: (a.status, a.variant) for a in read.assignments}
 
 
-# The main window's traces whose runtime session holds no other trace, so re-keying each to its
-# session collides nowhere; keyed by that session.
-_ONE_TURN = [
-    s
-    for s in MAIN
-    if s.label in {"c-1", "c-2", "t-1", "t-2", "unstamped", "mixed", "other-arn", "t2"}
-]
-_EXPECTED_ONE_TURN = {
-    "s-c1": ("assigned", "C"),
-    "s-c2": ("assigned", "C"),
-    "s-t1": ("assigned", "T1"),
-    "s-t2": ("assigned", "T1"),
-    "s-u": ("unassigned", None),
-    "s-m": ("refused", None),
-    "s-o": ("other-experiment", None),
-    "s-x": ("refused", None),
+# Every main-window trace by label, read with re-keying: each under its own trace id. Two turns
+# share each of s-c1, s-c2, s-t1 and s-t2, and the two turns of s-split sit in two arms.
+_EXPECTED = {
+    "c-1": ("assigned", "C"),
+    "c-2": ("assigned", "C"),
+    "c-root": ("assigned", "C"),
+    "c-fallback": ("assigned", "C"),
+    "c-nosession": ("assigned", "C"),
+    "t-1": ("assigned", "T1"),
+    "t-2": ("assigned", "T1"),
+    "t-otherversion": ("assigned", "T1"),
+    "t-noconfig": ("assigned", "T1"),
+    "unstamped": ("unassigned", None),
+    "mixed": ("refused", None),
+    "split-c": ("refused", None),
+    "split-t": ("refused", None),
+    "other-arn": ("other-experiment", None),
+    "t2": ("refused", None),
+    # Its two /invocations spans name two sessions: the ingest refuses it as ambiguous.
+    "two-sessions": ("unread", None),
 }
 
 
-def _by_session(read: Any) -> dict[str, tuple[str, str | None]]:
-    return {a.trace_id: (a.status, a.variant) for a in read.assignments}
+def _sessions(read: Any, specs: list[Spec]) -> dict[str, str | None]:
+    labels = {s.trace_id: s.label for s in specs}
+    return {labels[a.trace_id]: a.runtime_session_id for a in read.assignments}
 
 
 @pytest.mark.parametrize("order", ["node-first", "invocations-first"])
 @pytest.mark.parametrize("omni", [False, True], ids=["logs-insights", "omni"])
-def test_both_readers_rekey_each_trace_to_its_invocations_spans_session_in_either_row_order(
+def test_both_readers_keep_each_trace_under_its_own_id_with_its_runtime_session(
     clients: AwsClients, omni: bool, order: str
 ) -> None:
     # The agent's own spans carry the trace's id as session.id; only the runtime's /invocations
     # span names the runtime session, whichever row comes first and however the ids sort.
-    read = _read(clients, _ONE_TURN, omni=omni, rekey=True, order=order)
+    specs = list(MAIN)
 
-    assert _by_session(read) == _EXPECTED_ONE_TURN
+    read = _read(clients, specs, omni=omni, rekey=True, order=order)
+
+    assert _by_label(read, specs) == _EXPECTED
     assert all(a.rekey_sessions and a.omni is omni for a in read.assignments)
+    sessions = _sessions(read, specs)
+    for spec in specs:
+        if _EXPECTED[spec.label][0] == "assigned":
+            assert sessions[spec.label] == (spec.sessions[0] if spec.sessions else None)
+    assert read.counts["C.traces"] == 5
+    assert read.counts["C.runtime_sessions"] == 2
+    assert read.counts["T1.traces"] == 4
+    assert read.counts["T1.runtime_sessions"] == 2
+    assert read.counts["refused.shared_id"] == 0
 
 
 @pytest.mark.parametrize("omni", [False, True], ids=["logs-insights", "omni"])
@@ -176,7 +191,13 @@ def test_both_readers_rekey_a_mixed_session_trace_to_the_server_spans_session(
 
     for order in ("node-first", "invocations-first"):
         read = _read(clients, specs, omni=omni, rekey=True, order=order)
-        assert _by_session(read) == {"s-runtime": ("assigned", "C")}
+        [assignment] = read.assignments
+        assert (assignment.trace_id, assignment.status, assignment.variant) == (
+            specs[0].trace_id,
+            "assigned",
+            "C",
+        )
+        assert assignment.runtime_session_id == "s-runtime"
 
 
 def test_a_trace_two_invocations_spans_name_two_sessions_is_not_rekeyed_to_a_guess(
@@ -186,11 +207,12 @@ def test_a_trace_two_invocations_spans_name_two_sessions_is_not_rekeyed_to_a_gue
 
     read = _read(clients, specs, omni=False, rekey=True)
 
-    by_id = {a.trace_id: a for a in read.assignments}
-    [unread] = [a for a in read.assignments if a.status == "unread"]
-    assert unread.trace_id == next(s.trace_id for s in specs if s.label == "two-sessions")
+    labels = {s.trace_id: s.label for s in specs}
+    by_label = {labels[a.trace_id]: a for a in read.assignments}
+    unread = by_label["two-sessions"]
+    assert unread.status == "unread"
     assert "ambiguous" in (unread.reason or "")
-    assert by_id["s-c1"].variant == "C"
+    assert (by_label["c-1"].variant, by_label["c-1"].runtime_session_id) == ("C", "s-c1")
 
 
 @pytest.mark.parametrize("omni", [False, True], ids=["logs-insights", "omni"])
@@ -207,18 +229,18 @@ def test_without_rekeying_every_mixed_session_trace_is_unread_and_named(
     assert "BedrockAgentCoreApp" not in message
 
 
-_COLLIDING = [
+_TWO_TURNS = [
     Spec("r-1", "C", sessions=["s-r"]),
     Spec("r-2", "C", sessions=["s-r"]),
     Spec("r-3", "T1", sessions=["s-r3"]),
 ]
 
 
-def test_half_stamped_spans_on_collided_traces_name_the_half_stamped_cause(
+def test_half_stamped_spans_on_two_turns_of_one_session_name_both_turns(
     clients: AwsClients,
 ) -> None:
-    # The only half-stamped spans sit on two turns re-keyed to one runtime session, and no span
-    # carries both attributes, so the refusal must say half-stamped, not blame the agent's build.
+    # The only half-stamped spans sit on two turns of one runtime session, and no span carries
+    # both attributes, so the refusal must name each turn as half-stamped, not blame the build.
     half = {ARM_ARN_ATTRIBUTE: AB_TEST_ARN}
     specs = [
         Spec("r-1", sessions=["s-r"], half_node=half),
@@ -229,56 +251,49 @@ def test_half_stamped_spans_on_collided_traces_name_the_half_stamped_cause(
         _read(clients, specs, omni=False, rekey=True, order="invocations-first")
 
     message = str(refused.value)
-    assert "half-stamped spans: s-r" in message
+    assert f"half-stamped spans: {', '.join(sorted(s.trace_id for s in specs))}" in message
     assert "BedrockAgentCoreApp" not in message
 
 
 @pytest.mark.parametrize("first", ["r-1", "r-2"])
-def test_a_logs_insights_rekey_collision_is_one_refused_assignment_whichever_turn_was_kept(
-    clients: AwsClients, first: str
-) -> None:
-    order = sorted(_COLLIDING, key=lambda s: s.label != first)
-    read = _read(clients, order, omni=False, rekey=True, order="invocations-first")
-    by_id = {a.trace_id: a for a in read.assignments}
-
-    shared = by_id["s-r"]
-    assert shared.shared_id == "rekey-collision"
-    assert shared.status == "refused"
-    assert shared.otlp_trace_ids == tuple(sorted(s.trace_id for s in _COLLIDING[:2]))
-    assert not any(a.status == "unread" for a in read.assignments)
-    assert by_id["s-r3"].variant == "T1"
-
-
 @pytest.mark.parametrize("order", ["node-first", "invocations-first"])
 @pytest.mark.parametrize("omni", [False, True], ids=["logs-insights", "omni"])
-def test_two_turns_of_one_session_collide_whichever_reader_and_row_order(
-    clients: AwsClients, omni: bool, order: str
+def test_rekeying_two_turns_of_one_session_assigns_both_under_their_own_ids(
+    clients: AwsClients, omni: bool, order: str, first: str
 ) -> None:
-    # Both turns re-key to their one runtime session, so both are one refused collision; neither
-    # is kept under its own trace id as if the trace id were a session.
-    read = _read(clients, _COLLIDING, omni=omni, rekey=True, order=order)
+    # Both turns keep their own trace ids and carry their one runtime session, so neither is
+    # refused for sharing an id, and the session counts once in its arm.
+    specs = sorted(_TWO_TURNS, key=lambda s: s.label != first)
 
-    assert _by_session(read) == {"s-r": ("refused", None), "s-r3": ("assigned", "T1")}
-    assert next(a for a in read.assignments if a.trace_id == "s-r").shared_id == "rekey-collision"
+    read = _read(clients, specs, omni=omni, rekey=True, order=order)
+
+    assert _by_label(read, specs) == {
+        "r-1": ("assigned", "C"),
+        "r-2": ("assigned", "C"),
+        "r-3": ("assigned", "T1"),
+    }
+    assert _sessions(read, specs) == {"r-1": "s-r", "r-2": "s-r", "r-3": "s-r3"}
+    assert (read.counts["C.traces"], read.counts["C.runtime_sessions"]) == (2, 1)
+    assert all(a.shared_id is None for a in read.assignments)
 
 
-def test_a_half_stamped_collision_counts_both_turns_whichever_was_delivered(
+def test_a_half_stamped_turn_is_refused_alone_whichever_turn_comes_first(
     clients: AwsClients,
 ) -> None:
-    from calibrated_agent_evaluation.agentcore.arms import ARM_ARN_ATTRIBUTE
-
     hc1 = Spec("hc-1", "C", sessions=["s-hc"])
     hc2 = Spec("hc-2", "C", sessions=["s-hc"], half_node={ARM_ARN_ATTRIBUTE: AB_TEST_ARN})
     reads = [
         _read(clients, pair, omni=False, rekey=True, order="invocations-first")
         for pair in ([hc1, hc2], [hc2, hc1])
     ]
-    shared = [next(a for a in r.assignments if a.trace_id == "s-hc") for r in reads]
 
-    assert shared[0] == shared[1]
-    assert shared[0].shared_id == "rekey-collision"
-    assert shared[0].spans_half_stamped == 1
-    assert shared[0].spans_total == sum(len(span_records([s])) for s in (hc1, hc2))
+    assert reads[0].assignments == reads[1].assignments
+    assert _by_label(reads[0], [hc1, hc2]) == {
+        "hc-1": ("assigned", "C"),
+        "hc-2": ("refused", None),
+    }
+    [half] = [a for a in reads[0].assignments if a.trace_id == hc2.trace_id]
+    assert half.spans_half_stamped == 1
 
 
 def test_a_window_read_again_keeps_each_trace_once() -> None:
@@ -323,7 +338,6 @@ def test_a_real_trace_without_a_gateway_carries_no_arm(clients: AwsClients) -> N
             runtime=runtime,
             window=window,
             rekey_sessions=True,
-            rekey_collisions=lambda: log.collisions(source.rekeyed),
         )
 
     invocation = next(s for s in spans if s["name"] == "POST /invocations")

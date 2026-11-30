@@ -259,7 +259,8 @@ class AgentCoreMixedSession(AgentCoreError):
     """A single trace carries more than one ``session.id``.
 
     The AgentCore ``Evaluate`` API rejects such input, and fusing the sessions would mislabel the
-    trace. Refused by default; an explicit re-key opts into collapsing them to the runtime session.
+    trace. Refused by default; an explicit re-key opts into storing the trace, under its own id,
+    with the runtime session its ``/invocations`` span names, and refuses it when no such span does.
     """
 
 

@@ -1589,7 +1589,7 @@ def test_a_development_trace_id_without_an_input_is_refused(
     assert "sessionSpans" in err
     assert _improves(root) == []
 
-    # A development root holding the same traces under re-keyed session ids names all 10.
+    # A development root holding the same traces under other ids (session ids, say) names all 10.
     def rekeyed(doc: dict[str, Any]) -> None:
         for item in (*doc["traces"], *doc["labels"]):
             item["trace_id"] = f"s-{item['trace_id'][:8]}"
@@ -1685,3 +1685,44 @@ def test_a_development_window_is_read_on_the_logs_insights_path_with_its_groups(
     for s in none:
         s["resource"]["attributes"].pop("aws.log.group.names", None)
     assert kept(none) == ("aws/spans",)
+
+
+def test_a_development_window_holds_each_turn_of_a_multi_turn_session_under_its_own_id(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # The development read re-keys mixed-session traces. Two turns of one runtime session, whose
+    # agent spans carry each turn's own trace id as their session, are both read, each under its
+    # own trace id, so a recommendation's trace ids find them and neither turn is left out.
+    from botocore.stub import Stubber
+
+    from _arms_fixture import stub_insights
+    from calibrated_agent_evaluation.cli.stages.audit import _window_read
+
+    turns = [captured_run()["trace_id"], "f" * 32]
+    spans: list[dict[str, Any]] = []
+    content: list[dict[str, Any]] = []
+    runtime = ""
+    for trace_id in turns:
+        captured = captured_run()
+        for span in captured["span_records"]:
+            span["traceId"] = trace_id
+            if span["name"] == "POST /invocations":
+                runtime = span["attributes"]["session.id"]
+            else:
+                span["attributes"]["session.id"] = trace_id
+            spans.append(span)
+        for record in captured["log_records"]:
+            record["traceId"] = trace_id
+            content.append(record)
+    service = spans[0]["resource"]["attributes"]["service.name"]
+    window = ("2026-11-06T18:00:00+00:00", "2026-11-06T19:00:00+00:00")
+
+    with optimization.audit_clients("us-west-2") as clients:
+        stub = Stubber(clients.client("logs"))
+        stub_insights(stub, spans, content)
+        with stub:
+            delivered = list(_window_read(clients, service, window).pull())
+
+    assert [(d.source_id, d.session_id, d.error) for d in delivered] == [
+        (trace_id, runtime, None) for trace_id in turns
+    ]
