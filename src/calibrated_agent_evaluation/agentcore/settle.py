@@ -172,18 +172,25 @@ class SettlePolicy:
         whole and names the rest.
         """
         first_read_at = self._now()
+        first_read_age = (first_read_at - _parse_end(window)).total_seconds()
         result = read()
         if not self.is_young(window, now=first_read_at):
-            return SettledRead(result)
+            return SettledRead(result, first_read_age_seconds=first_read_age)
         stop_at = min(first_read_at + timedelta(seconds=self.reread_seconds), self.final_at(window))
         previous: Hashable | None = None
         reads = 1
         wait = self.reread_poll_seconds
         while True:
             signature, pending = check(result)
-            if pending is None and reads > 1 and signature == previous:
-                return SettledRead(result, young=True)
             now = self._now()
+            if pending is None and reads > 1 and signature == previous:
+                return SettledRead(
+                    result,
+                    young=True,
+                    reads=reads,
+                    first_read_age_seconds=first_read_age,
+                    rereads_seconds=(now - first_read_at).total_seconds(),
+                )
             if now >= stop_at:
                 return SettledRead(
                     result,
@@ -191,7 +198,7 @@ class SettlePolicy:
                     settled=False,
                     reason=pending or "the window's traces were still changing between reads",
                     reads=reads,
-                    first_read_age_seconds=(first_read_at - _parse_end(window)).total_seconds(),
+                    first_read_age_seconds=first_read_age,
                     rereads_seconds=(now - first_read_at).total_seconds(),
                 )
             previous = signature

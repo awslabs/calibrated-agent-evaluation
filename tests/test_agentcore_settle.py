@@ -87,3 +87,33 @@ def test_a_window_safely_in_the_past_is_settled() -> None:
     well_past = _END + timedelta(seconds=3600)
     assert policy.is_settled(_window(), now=well_past) is True
     policy.refuse_if_unsettled(_window(), now=well_past)  # does not raise
+
+
+def test_a_young_window_that_settles_on_its_third_read_reports_three_reads() -> None:
+    # Read 30s after the window ended, with the lag lowered to 10: young, so it is read again.
+    clock = _Clock(_END + timedelta(seconds=30))
+    policy = SettlePolicy(lag_seconds=10, now=clock.now, sleep=clock.sleep)
+    results = iter(["partial", "whole", "whole"])
+
+    read = policy.read_until_settled(
+        _window(), lambda: next(results), lambda r: (r, None if r == "whole" else "partial")
+    )
+
+    assert (read.value, read.young, read.settled) == ("whole", True, True)
+    assert read.reads == 3
+    assert read.first_read_age_seconds == 30.0
+    # Ten seconds, then twice as long.
+    assert clock.slept == [10.0, 20.0]
+    assert read.rereads_seconds == 30.0
+
+
+def test_one_read_of_a_window_old_enough_to_be_final_reports_one_read_and_its_age() -> None:
+    clock = _Clock(_END + timedelta(seconds=400))
+    policy = SettlePolicy(lag_seconds=300, now=clock.now, sleep=clock.sleep)
+
+    read = policy.read_until_settled(_window(), lambda: "whole", lambda r: (r, None))
+
+    assert (read.young, read.settled, read.reads) == (False, True, 1)
+    assert read.first_read_age_seconds == 400.0
+    assert read.rereads_seconds == 0.0
+    assert clock.slept == []
