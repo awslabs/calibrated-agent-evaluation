@@ -595,7 +595,7 @@ class AgentCoreTraceSource:
                 f"({', '.join(sorted(distinct))}) and no /invocations server span names the "
                 "runtime session it ran in, so which one is the runtime's is ambiguous; refused "
                 "rather than re-keyed to a guess. Read the window again once the runtime's request "
-                "span has landed, or ingest it without --rekey-sessions"
+                "span has landed; a mixed-session trace is refused without --rekey-sessions too"
             )
         # The trace keeps its own id, so the turns of one runtime session (one trace each) are all
         # stored, and group by the session they carry.
