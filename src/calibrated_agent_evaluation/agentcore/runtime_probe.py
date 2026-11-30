@@ -416,7 +416,9 @@ class RuntimeProbeAdapter:
                         f"({_cause_named(exc)}), so its session was stopped without seeing it",
                     )
                     return
-                if root_span(read.spans) is not None:
+                # The run's root is the span the probe's traceparent made the child of its own:
+                # the /invocations span, or the agent's on a runtime without one.
+                if root_span(read.spans, caller_span_id=run.ids.parent_span_id) is not None:
                     return
         except BaseException as exc:
             # Ctrl-C, or anything else that ends the wait: the session is still stopped (the

@@ -237,7 +237,12 @@ _TIMED_GROUP = "/aws/bedrock-agentcore/runtimes/nl_sql_agent-a1b2c3d4e5-DEFAULT"
 
 
 def _timed_span(
-    trace_id: str, span_id: str, start: datetime, end: datetime, parent: str | None = None
+    trace_id: str,
+    span_id: str,
+    start: datetime,
+    end: datetime,
+    parent: str | None = None,
+    operation: str = "invoke_agent",
 ) -> dict[str, Any]:
     """One span; with no ``parent`` it is its trace's root."""
     span: dict[str, Any] = {
@@ -246,7 +251,7 @@ def _timed_span(
         "startTimeUnixNano": (start - _EPOCH) // timedelta(microseconds=1) * 1000,
         "endTimeUnixNano": (end - _EPOCH) // timedelta(microseconds=1) * 1000,
         "resource": {"attributes": {"service.name": _TIMED_RUNTIME}},
-        "attributes": {"gen_ai.operation.name": "invoke_agent"},
+        "attributes": {"gen_ai.operation.name": operation},
     }
     if parent is not None:
         span["parentSpanId"] = parent
@@ -419,13 +424,38 @@ def test_both_readers_place_a_trace_in_the_window_its_root_span_ended_in(kind: s
         _timed_span("c" * 32, "s-c", until - timedelta(seconds=10), until),
         # Its root ended before --since: an earlier window's, read only through the read-back.
         _timed_span("d" * 32, "s-d", since - timedelta(seconds=50), since - timedelta(seconds=1)),
-        # Spans that ended in the window, but no root span: named, not stored.
+        # Spans that ended in the window, but no root span: a tool call of an agent still running
+        # at --until, whose own span was not read. Named, not stored.
         _timed_span(
-            "e" * 32, "s-e", until - timedelta(minutes=2), until - timedelta(minutes=1), "s-root"
+            "e" * 32,
+            "s-e",
+            until - timedelta(minutes=2),
+            until - timedelta(minutes=1),
+            "s-agent",
+            "execute_tool",
         ),
         # No root, and a span that ended after --until: the window its root ends in is later.
         _timed_span(
-            "f" * 32, "s-f", until - timedelta(seconds=5), until + timedelta(seconds=5), "s-root"
+            "f" * 32,
+            "s-f",
+            until - timedelta(seconds=5),
+            until + timedelta(seconds=5),
+            "s-agent",
+            "execute_tool",
+        ),
+        # A runtime without HTTP server instrumentation, invoked with a sampled traceparent: no
+        # /invocations span, and its agent span's parent is the caller's, which is not in the
+        # trace. The agent span roots the run, which ended in the window: this window's.
+        _timed_span(
+            "9" * 32, "s-9", until - timedelta(minutes=3), until - timedelta(minutes=2), "caller"
+        ),
+        _timed_span(
+            "9" * 32,
+            "s-9-tool",
+            until - timedelta(minutes=3),
+            until - timedelta(minutes=2, seconds=30),
+            "s-9",
+            "execute_tool",
         ),
     ]
     config = AgentCoreSourceConfig(
@@ -435,9 +465,12 @@ def test_both_readers_place_a_trace_in_the_window_its_root_span_ended_in(kind: s
     traces, _ = _read_window(kind, config, spans, [])
 
     placed = {t.trace_id: t for t in traces}
-    assert sorted(placed) == ["a" * 32, "b" * 32, "e" * 32]
+    assert sorted(placed) == ["9" * 32, "a" * 32, "b" * 32, "e" * 32]
     assert placed["a" * 32].incomplete is None
     assert placed["b" * 32].incomplete is None
+    assert placed["9" * 32].incomplete is None
+    assert not placed["9" * 32].awaiting_root
+    assert len(placed["9" * 32].span_records) == 2
     assert placed["e" * 32].awaiting_root
     assert "no root span" in (placed["e" * 32].incomplete or "")
 

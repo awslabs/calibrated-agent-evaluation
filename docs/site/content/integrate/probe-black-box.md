@@ -142,7 +142,9 @@ Each prompt runs in a new runtime session. Stopping the session ends the runtime
 exporter has sent the spans it still holds, the run's root span among them, so after the reply the
 probe reads the run's trace from the log store of `aws/spans` and the endpoint's own log group with
 `FilterLogEvents`, every 5 seconds for about 60, and stops the session once the root span is
-there. A session it stops without seeing the root span, at that deadline or because the log store
+there: the span whose parent is the one the probe's `traceparent` names, which is the
+`/invocations` span, or the agent's own span on a runtime without HTTP server instrumentation. A
+session it stops without seeing the root span, at that deadline or because the log store
 can't be read, is recorded as one whose spans may be incomplete, and the summary counts those
 runs. A prompt that got no reply is stopped at once. The probe stores the reply and never the
 agent's spans, so each reply is stored as a probed trace with no spans, the kind an HTTP probe

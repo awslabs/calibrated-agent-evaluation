@@ -100,7 +100,10 @@ calibrated-agent-evaluation ingest --source agentcore --runtime orderbot.DEFAULT
 
 A window holds the traces whose run ended inside it, from `--since` up to but not including
 `--until`, on both readers (Logs Insights, the default, and `--omni`): a trace belongs to the
-window its root span, the runtime's `/invocations` span, ended in. CloudWatch stamps each span when
+window its root span, the runtime's `/invocations` span, ended in. A runtime without HTTP server
+instrumentation writes no `/invocations` span; its root is then the agent's own `invoke_agent`
+span, whose parent is the caller's span when you invoked it with a `traceparent`, so long as every
+other span of the trace sits under it. CloudWatch stamps each span when
 it ends, so the ingest reads back before `--since` by the longest a run lasts,
 `CALIBRATED_AGENT_EVALUATION_AGENTCORE_MAX_RUN_SECONDS` (900 by default), and a run that started
 before `--since` is stored whole, with the tool calls it made before then. A run that ends on or

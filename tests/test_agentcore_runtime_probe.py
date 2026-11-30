@@ -312,7 +312,12 @@ def test_each_probe_prompt_gets_its_own_session_and_one_stop(
 # --- the wait for the run's root span before the stop -------------------------------------------
 
 # A span of the run that is not its root: the agent's own, whose parent is the /invocations span.
-_CHILD_SPAN = {"traceId": "0" * 31 + "1", "spanId": "c" * 16, "parentSpanId": "a" * 16}
+_CHILD_SPAN = {
+    "traceId": "0" * 31 + "1",
+    "spanId": "c" * 16,
+    "parentSpanId": "a" * 16,
+    "attributes": {"gen_ai.operation.name": "invoke_agent"},
+}
 
 
 class _Sleeps:
@@ -359,6 +364,35 @@ def test_the_probe_stops_a_session_only_after_the_runs_root_span_is_in_the_log_s
     w3c = _w3c_trace_id(sent.params["traceParent"])
     assert all(w3c in c.params["filterPattern"] for c in clients.calls_to("FilterLogEvents"))
     assert sleeps.waits == [5.0]
+    [record] = adapter.run_records
+    assert record.session_stop == "stopped"
+    assert record.spans_incomplete is None
+    clients.assert_no_pending_responses()
+
+
+def test_a_runtime_without_an_invocations_span_is_stopped_once_its_agent_span_is_read(
+    tmp_path: Path, clients: StubbedAwsClients, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import calibrated_agent_evaluation.agentcore.runtime_probe as runtime_probe
+    from calibrated_agent_evaluation.agentcore.runtime import new_run_ids
+
+    ids = new_run_ids()
+    monkeypatch.setattr(runtime_probe, "new_run_ids", lambda: ids)
+    add_preflight_responses(clients)
+    add_invocation_response(clients)
+    # No HTTP server instrumentation, so no /invocations span: the agent's span is the top, and
+    # its parent is the span the probe's traceparent named.
+    agent = {**_CHILD_SPAN, "parentSpanId": ids.parent_span_id}
+    add_store_read(clients, root=False, spans=[agent])
+    add_stop_response(clients)
+    sleeps = _Sleeps()
+
+    with _adapter(clients, tmp_path, sleep=sleeps, span_poll_seconds=5.0) as adapter:
+        adapter.send(_PROMPT)
+
+    [sent] = clients.calls_to("InvokeAgentRuntime")
+    assert sent.params["traceParent"].split("-")[2] == ids.parent_span_id
+    assert sleeps.waits == []
     [record] = adapter.run_records
     assert record.session_stop == "stopped"
     assert record.spans_incomplete is None

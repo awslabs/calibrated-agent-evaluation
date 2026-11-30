@@ -328,3 +328,59 @@ def test_one_trace_is_read_from_both_groups_log_store() -> None:
 
 _WINDOW_START = 1790812800  # 2026-10-01T00:00:00Z
 _WINDOW_END = 1790816400  # 2026-10-01T01:00:00Z
+
+
+# --- the span that roots a run ----------------------------------------------------------------
+
+
+def _run_span(span_id: str, parent: str, operation: str, start: int = 0) -> dict[str, Any]:
+    return {
+        "traceId": _TRACE,
+        "spanId": span_id,
+        "parentSpanId": parent,
+        "startTimeUnixNano": start,
+        "attributes": {"gen_ai.operation.name": operation},
+    }
+
+
+_INVOCATIONS = {
+    "traceId": _TRACE,
+    "spanId": "invocations",
+    "parentSpanId": "caller",
+    "kind": "SERVER",
+    "attributes": {"http.route": "/invocations"},
+}
+
+
+def test_an_agent_span_whose_parent_is_outside_the_trace_roots_it() -> None:
+    # A runtime without HTTP server instrumentation, invoked with a sampled traceparent.
+    agent = _run_span("agent", "caller", "invoke_agent")
+    tool = _run_span("tool", "agent", "execute_tool", start=5)
+    assert span_groups.root_span([tool, agent]) is agent
+
+
+def test_the_invocations_span_is_the_root_when_it_was_read() -> None:
+    agent = _run_span("agent", "invocations", "invoke_agent")
+    assert span_groups.root_span([agent, _INVOCATIONS]) is _INVOCATIONS
+
+
+def test_spans_under_an_agent_still_running_have_no_root() -> None:
+    tool = _run_span("tool", "agent", "execute_tool")
+    chat = _run_span("chat", "agent", "chat", start=5)
+    assert span_groups.root_span([tool, chat]) is None
+
+
+def test_an_inner_agent_read_beside_the_spans_of_the_agent_above_it_is_not_the_root() -> None:
+    inner = _run_span("inner", "delegating-tool", "invoke_agent", start=5)
+    outer_chat = _run_span("chat", "outer-agent", "chat")
+    assert span_groups.root_span([inner, outer_chat]) is None
+
+
+def test_a_caller_that_knows_its_span_waits_for_the_root_its_traceparent_named() -> None:
+    # The agent's span landed before the /invocations span it runs under.
+    early = _run_span("agent", "invocations", "invoke_agent")
+    assert span_groups.root_span([early], caller_span_id="caller") is None
+    assert span_groups.root_span([early, _INVOCATIONS], caller_span_id="caller") is _INVOCATIONS
+    # A runtime with no /invocations span: the agent's parent is the caller's span.
+    direct = _run_span("agent", "caller", "invoke_agent")
+    assert span_groups.root_span([direct], caller_span_id="caller") is direct

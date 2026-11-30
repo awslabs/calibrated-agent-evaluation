@@ -52,7 +52,7 @@ from calibrated_agent_evaluation.agentcore.errors import (
     AgentCoreLogGroupUnresolved,
     AgentCoreSettlingLag,
 )
-from calibrated_agent_evaluation.normalize.otlp_json import attributes
+from calibrated_agent_evaluation.normalize.otlp_json import ATTR_OP, attributes
 
 if TYPE_CHECKING:
     from calibrated_agent_evaluation.agentcore.sources import AgentCoreSourceConfig
@@ -113,17 +113,47 @@ def is_invocation_span(span: dict[str, Any]) -> bool:
     )
 
 
-def root_span(spans: Iterable[dict[str, Any]]) -> dict[str, Any] | None:
+def root_span(
+    spans: Iterable[dict[str, Any]], *, caller_span_id: str | None = None
+) -> dict[str, Any] | None:
     """The span that roots a run's tree, or ``None`` when none was read.
 
     A runtime's ``/invocations`` server span roots the run though its parent is the caller's span,
     which the runtime never records; a span with no parent at all is a root too. Of several, the
-    one that started first. ``None`` when the read holds neither: the root has not been read.
+    one that started first.
+
+    A runtime without HTTP server instrumentation writes no ``/invocations`` span, and when it was
+    invoked with a sampled ``traceparent`` its top span's parent is the caller's span, which is not
+    among the trace's spans. A caller that knows the span it invoked from passes its id as
+    ``caller_span_id``, and a span whose parent it is roots the run; a span whose parent is any
+    other span not read is under a root still to come. A reader that does not know the caller
+    takes, with no root above, the one span whose parent is not among the trace's spans as the
+    root when it is the agent's own span (``invoke_agent``), as
+    :func:`~calibrated_agent_evaluation.agentcore.adot.adot_to_otlp` re-roots it: every other span
+    of the trace descends from it, and it holds the agent's whole run. A read of a run still going
+    holds only spans under its agent's, and one of an inner agent holds the spans of the agent above
+    it beside it, so neither has a root: ``None``, the root has not been read.
     """
-    candidates = [s for s in spans if is_invocation_span(s) or not s.get("parentSpanId")]
-    if not candidates:
+    records = list(spans)
+    candidates = [
+        s
+        for s in records
+        if is_invocation_span(s)
+        or not s.get("parentSpanId")
+        or (caller_span_id is not None and s.get("parentSpanId") == caller_span_id)
+    ]
+    if candidates:
+        return min(candidates, key=lambda s: _nanos(s.get("startTimeUnixNano")) or 0)
+    return _agent_top_span(records) if caller_span_id is None else None
+
+
+def _agent_top_span(spans: list[dict[str, Any]]) -> dict[str, Any] | None:
+    """The one span whose parent is not among ``spans``, when it is an ``invoke_agent`` span."""
+    ids = {s.get("spanId") for s in spans if isinstance(s.get("spanId"), str)}
+    tops = [s for s in spans if s.get("parentSpanId") not in ids]
+    if len(tops) != 1 or attributes(tops[0]).get(ATTR_OP) != "invoke_agent":
         return None
-    return min(candidates, key=lambda s: _nanos(s.get("startTimeUnixNano")) or 0)
+    return tops[0]
 
 
 def _nanos(value: Any) -> int | None:

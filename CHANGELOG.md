@@ -370,7 +370,11 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   before `--since` by `CALIBRATED_AGENT_EVALUATION_AGENTCORE_MAX_RUN_SECONDS` (900 by default), so
   a run that started before `--since` is stored whole, and a run whose root ends at or after
   `--until` is the next window's, on both readers. A trace that started before the read began, or
-  whose root span was not read, is named and not stored. Before, the readers selected each span by
+  whose root span was not read, is named and not stored. A run's root is its `/invocations` server
+  span, a span with no parent, or, on a runtime without HTTP server instrumentation invoked with a
+  sampled `traceparent`, its agent (`invoke_agent`) span whose parent is the caller's span, when
+  every other span of the trace descends from it; the probe's wait for the root span takes a span
+  whose parent is the span its own `traceparent` named. Before, the readers selected each span by
   when it ended, so a window whose `--since` fell inside a run stored the run as complete without
   the tool spans that ended before `--since`, and Logs Insights and Omni bounded `--until`
   differently, so a record at `--until` could be in one reader's result and not the other's. A
