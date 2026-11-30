@@ -134,7 +134,8 @@ class _StoredTrace:
 
 
 class _StoredScore:
-    def __init__(self, value: str, comment: str, metadata: dict[str, Any]) -> None:
+    def __init__(self, score_id: str, value: str, comment: str, metadata: dict[str, Any]) -> None:
+        self.id = score_id
         self.value = value
         self.comment = comment
         self.metadata = metadata
@@ -177,14 +178,15 @@ class _ScoreApi:
         # non-2xx (verified langfuse==3.15.0 against server 3.202.1). The request goes as a JSON
         # body, which the server parses with its one number type before it stores the metadata.
         doc = _server_json(json.dumps(request.dict(), default=str))
+        self.created += 1
         self._scores.setdefault(str(doc["traceId"]), []).append(
             _StoredScore(
+                f"score-{self.created}",
                 str(doc["value"]),
                 str(doc.get("comment") or ""),
                 _as_read_back(doc.get("metadata") or {}),
             )
         )
-        self.created += 1
         return type("CreateScoreResponse", (), {"id": f"score-{self.created}"})()
 
     def get(self, *, trace_id: str, page: int = 1, limit: int = 50, **_: Any) -> Any:
@@ -525,6 +527,66 @@ def test_a_prefixed_envelope_that_is_corrupt_is_a_backend_error(
     assert f"{key!r} is damaged" in message
     assert f"the text after its {_PREFIX!r} prefix {problem}" in message
     assert remedy in message
+
+
+def _score_metadata(client: StubLangfuseClient, key: str) -> list[dict[str, Any]]:
+    """Every stored score's metadata that holds ``key``, in the order the scores were written."""
+    scores = [score for held in client._scores.values() for score in held]
+    return [score.metadata for score in scores if key in score.metadata]
+
+
+def test_a_label_scan_names_a_damaged_score_and_returns_the_trace_s_other_labels(
+    lf: LangfuseBackend,
+) -> None:
+    kept = make_label(trace_id="P-7", rater_id="rater-b")
+    lf.put_score(make_label(trace_id="P-7"))
+    lf.put_score(kept)
+    client = cast("StubLangfuseClient", lf._client)  # type: ignore[attr-defined]
+    damaged = _score_metadata(client, "calibrated_agent_evaluation_label")[0]
+    damaged["calibrated_agent_evaluation_label"] = _PREFIX + "{"
+
+    scan = lf.scan_scores("P-7")
+
+    assert [parity_sha256(label) for label in scan.labels] == [parity_sha256(kept)]
+    [skipped] = scan.skipped
+    assert skipped.trace_id == "P-7"
+    assert "score score-1 on trace 'P-7'" in skipped.reason
+    assert "is damaged" in skipped.reason
+    assert "delete that score in Langfuse, then put the label again" in skipped.reason
+    with pytest.raises(BackendError, match="is damaged"):
+        lf.get_scores("P-7")
+
+
+def test_a_label_scan_skips_every_label_a_damaged_retraction_could_have_retracted(
+    lf: LangfuseBackend,
+) -> None:
+    lf.put_score(make_label(trace_id="P-7"))
+    lf.put_score(make_label(trace_id="P-7", rater_id="rater-b"))
+    lf.retract_score(make_label(trace_id="P-7", rater_id="rater-b"))
+    client = cast("StubLangfuseClient", lf._client)  # type: ignore[attr-defined]
+    [retraction] = _score_metadata(client, "calibrated_agent_evaluation_retraction")
+    retraction["calibrated_agent_evaluation_retraction"] = _PREFIX + "{"
+
+    scan = lf.scan_scores("P-7")
+
+    assert scan.labels == []
+    assert len(scan.skipped) == 2
+    for skipped in scan.skipped:
+        assert "may be the one a retraction on it retracted" in skipped.reason
+        assert "then retract the label again" in skipped.reason
+
+
+def test_a_label_scan_raises_when_langfuse_cannot_be_read(lf: LangfuseBackend) -> None:
+    lf.put_score(make_label(trace_id="P-7"))
+    client = cast("StubLangfuseClient", lf._client)  # type: ignore[attr-defined]
+
+    def unreachable(**_: Any) -> Any:
+        raise ConnectionError("connection refused")
+
+    client.api.score_v_2.get = unreachable  # type: ignore[method-assign]
+
+    with pytest.raises(BackendError, match="connection refused"):
+        lf.scan_scores("P-7")
 
 
 def test_a_span_envelope_damaged_in_an_earlier_write_does_not_block_the_re_put(

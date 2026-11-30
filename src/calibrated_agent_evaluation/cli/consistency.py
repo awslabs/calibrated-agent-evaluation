@@ -44,9 +44,11 @@ from time import time_ns
 from typing import Any, TypeVar
 
 from calibrated_agent_evaluation.backends import (
+    LabelScan,
     SourceTrace,
     TraceScan,
     TraceStoreBackend,
+    scan_labels,
     scan_traces,
 )
 from calibrated_agent_evaluation.cli.errors import StaleReadError
@@ -314,6 +316,11 @@ class ConsistentBackend:
         """Read a trace's labels once every recorded write is visible."""
         self._settle()
         return self._inner.get_scores(trace_id, span_id)
+
+    def scan_scores(self, trace_id: str) -> LabelScan:
+        """Scan a trace's labels once every recorded write is visible (see ``scan_labels``)."""
+        self._settle()
+        return scan_labels(self._inner, trace_id)
 
     def query(
         self,

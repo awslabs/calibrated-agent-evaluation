@@ -55,7 +55,13 @@ from typing import Any, Protocol, cast
 
 from calibrated_agent_evaluation.backends._bounded import call_bounded
 from calibrated_agent_evaluation.backends._export_tap import ExportTap, tapped_tracer_provider
-from calibrated_agent_evaluation.backends.base import SkippedTrace, SourceTrace, TraceScan
+from calibrated_agent_evaluation.backends.base import (
+    LabelScan,
+    SkippedLabel,
+    SkippedTrace,
+    SourceTrace,
+    TraceScan,
+)
 from calibrated_agent_evaluation.schema.errors import BackendError, SchemaError, TraceNotFoundError
 from calibrated_agent_evaluation.schema.serde import (
     dedup_labels,
@@ -1053,39 +1059,95 @@ class LangfuseBackend:
             BackendError: Langfuse can't be read, or a stored score isn't a Calibrated Agent
                 Evaluation label.
         """
+        labels = self._read_scores(trace_id, skip_unreadable=False).labels
+        if span_id is not None:
+            labels = [lbl for lbl in labels if lbl.span_id == span_id]
+        return labels
+
+    def scan_scores(self, trace_id: str) -> LabelScan:
+        """Return the labels :meth:`get_scores` returns, and each stored label it can't read.
+
+        A score whose envelope can't be read (damaged, or not written by this library) is a
+        :class:`~calibrated_agent_evaluation.backends.base.SkippedLabel` naming the score and why,
+        and the trace's other labels are still returned. Scores are append-only, so a damaged one
+        stays until it is deleted in Langfuse. A retraction that can't be read could have retracted
+        any of the trace's labels, so then every label of the trace is skipped, each with that
+        reason.
+
+        Args:
+            trace_id: The trace whose labels to read.
+
+        Returns:
+            The labels read and the labels skipped.
+
+        Raises:
+            BackendError: Langfuse can't be read.
+        """
+        return self._read_scores(trace_id, skip_unreadable=True)
+
+    def _read_scores(self, trace_id: str, *, skip_unreadable: bool) -> LabelScan:
+        """Read a trace's scores; with ``skip_unreadable``, one that can't be read is skipped."""
         lf_trace_id = self._client.create_trace_id(seed=trace_id)
+        op = f"get_scores({trace_id!r})"
         try:
             # Walk every page; score_v_2.get paginates (data + meta.total_pages, verified shape
             # langfuse==3.15.0), so reading only page 1 would silently drop a heavily-labeled
             # trace's later labels (violates "no silent truncation"), mirroring query()/_list_all.
+            scores = list(self._list_all_scores(lf_trace_id))
+        except Exception as exc:
+            raise self._as_backend_error(exc, op) from exc
+        puts: list[_StoredScoreLabel] = []
+        retractions: list[_StoredScoreLabel] = []
+        unreadable: list[SkippedLabel] = []
+        unread_retraction: str | None = None
+        for score in scores:
+            # The score's id, when the API gives one, so a damaged score can be found and deleted.
+            score_id = getattr(score, "id", None)
+            named = f"score {score_id}" if score_id else "score"
+            where = f"{named} on trace {trace_id!r}"
+            is_retraction = False
             # Reconstruction stays INSIDE the try so a partial envelope surfaces as a typed
             # BackendError, not a bare KeyError escaping the CalibratedAgentEvaluationDataError
             # family.
-            puts: list[_StoredScoreLabel] = []
-            retractions: list[_StoredScoreLabel] = []
-            where = f"score on trace {trace_id!r}"
-            for score in self._list_all_scores(lf_trace_id):
+            try:
                 meta = self._read_metadata(score)
                 written = str(meta.get(_WRITTEN_AT) or "")
                 if meta.get(_LABEL_ENVELOPE) is not None:
                     as_object = isinstance(meta[_LABEL_ENVELOPE], dict)
-                    label = self._reconstruct_label(score, where)
+                    label = self._reconstruct_label(meta, where)
                     puts.append(_StoredScoreLabel(label, written, as_object))
                 elif meta.get(_RETRACTION_ENVELOPE) is not None:
+                    is_retraction = True
                     as_object = isinstance(meta[_RETRACTION_ENVELOPE], dict)
                     retracted = label_from_dict(_envelope(meta, _RETRACTION_ENVELOPE, where))
                     retractions.append(_StoredScoreLabel(retracted, written, as_object))
-        except Exception as exc:
-            raise self._as_backend_error(exc, f"get_scores({trace_id!r})") from exc
+            except Exception as exc:
+                error = self._as_backend_error(exc, op)
+                if not skip_unreadable:
+                    raise error from exc
+                if is_retraction:
+                    unread_retraction = str(error)
+                else:
+                    unreadable.append(SkippedLabel(trace_id=trace_id, reason=str(error)))
         # Last write wins per label: a put survives only if it is newer than every tombstone for
         # the same label. The result is oldest first like LocalBackend's, which `dedup_labels` and
         # `latest_verdicts` rely on to keep the newest write. Same append-only root cause as
         # `_reconstruct_trace`'s span dedup: `create_score` has no update, so a re-`put_score`
         # leaves N scores server-side for one label, and the last is kept.
         labels = _visible_labels(puts, retractions)
-        if span_id is not None:
-            labels = [lbl for lbl in labels if lbl.span_id == span_id]
-        return labels
+        if unread_retraction is not None:
+            withheld = tuple(
+                SkippedLabel(
+                    trace_id=trace_id,
+                    reason=(
+                        f"its {label.kind} {label.outcome} label may be the one a retraction on it "
+                        f"retracted, and that retraction can't be read: {unread_retraction}"
+                    ),
+                )
+                for label in labels
+            )
+            return LabelScan(labels=[], skipped=(*unreadable, *withheld))
+        return LabelScan(labels=labels, skipped=tuple(unreadable))
 
     def _list_all_scores(self, lf_trace_id: str) -> Iterator[Any]:
         page = 1
@@ -1199,8 +1261,9 @@ class LangfuseBackend:
             ) from exc
         return trace
 
-    def _reconstruct_label(self, raw: Any, where: str) -> Label:
-        label_doc = _envelope(self._read_metadata(raw), _LABEL_ENVELOPE, where)
+    @staticmethod
+    def _reconstruct_label(meta: dict[str, Any], where: str) -> Label:
+        label_doc = _envelope(meta, _LABEL_ENVELOPE, where)
         if label_doc is None:
             raise BackendError(
                 "Langfuse score is missing the calibrated_agent_evaluation_label metadata envelope"

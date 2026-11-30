@@ -50,7 +50,10 @@ Traces the library itself stored in Langfuse come back exactly as they were writ
 their labels: the human, judge and scorer verdicts on each ingested trace are copied into the store
 beside it. A label the store already holds is not written again, so ingesting the project twice
 adds nothing, and the summary line counts the labels copied. A dry run copies none, and a refused
-trace's labels stay in Langfuse with it.
+trace's labels stay in Langfuse with it. A label whose Langfuse score can't be read, such as one
+whose envelope was damaged, stays in Langfuse too: a `[label not copied]` line names its trace and
+why, the traces and the other labels come in, and the command exits 1. When Langfuse can't be read
+for the labels at all, the ingest stops with nothing stored; run it again once Langfuse answers.
 
 ## Use Langfuse as the store
 

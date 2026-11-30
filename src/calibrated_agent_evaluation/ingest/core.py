@@ -21,7 +21,14 @@ from typing import Any, Literal, NoReturn, cast
 
 from calibrated_agent_evaluation._install import install_hint
 from calibrated_agent_evaluation._model import replace
-from calibrated_agent_evaluation.backends.base import SourceTrace, TraceSource, TraceStoreBackend
+from calibrated_agent_evaluation.backends.base import (
+    LabelScan,
+    SkippedLabel,
+    SourceTrace,
+    TraceSource,
+    TraceStoreBackend,
+    scan_labels,
+)
 from calibrated_agent_evaluation.ingest.detect import detect_dataset, detect_source, wire_trace_id
 from calibrated_agent_evaluation.ingest.errors import IngestAbortedError, IngestError
 from calibrated_agent_evaluation.ingest.sample import SampleRecord, draw_sample
@@ -105,17 +112,22 @@ class IngestReport:
     # Whether the ingest copies each ingested trace's labels from its source (a dry run of one
     # reads and writes none).
     copy_labels: bool = False
+    # The source labels an ingest that copies them left out, each with the trace it was read for
+    # and why, such as a Langfuse score whose envelope can't be read.
+    labels_not_copied: tuple[SkippedLabel, ...] = ()
 
     @property
     def exit_code(self) -> int:
-        """0 iff every source ingested (or this was a ``--dry-run`` preview); else 1.
+        """0 iff every source ingested with every label it copies (or this was a dry run); else 1.
 
         A dry run writes nothing and is a preview, so it never fails the process; a real run
-        exits non-zero if any source was skipped or refused; never a silent exit-zero on a drop.
+        exits non-zero if any source was skipped or refused, or any of its labels was not copied;
+        never a silent exit-zero on a drop.
         """
         if self.dry_run:
             return 0
-        return 0 if all(r.status == "ingested" for r in self.results) else 1
+        whole = all(r.status == "ingested" for r in self.results) and not self.labels_not_copied
+        return 0 if whole else 1
 
     @property
     def ingested(self) -> int:
@@ -1320,11 +1332,14 @@ def ingest_langfuse(
     sample of the agent's traffic); a sample is always ``production-representative``, so ``frame``
     is refused together with ``sample_size``.
 
-    ``copy_labels`` copies each ingested trace's labels too: the source's ``get_scores`` for the
-    trace, every one read before anything is written, then written beside the trace unless the
-    destination already holds a label of the same identity
-    (:func:`~calibrated_agent_evaluation.schema.serde.label_identity`), so a re-run adds none
-    twice. A refused or skipped trace's labels are not copied, and a dry run reads none.
+    ``copy_labels`` copies each ingested trace's labels too: the source's labels for the trace
+    (:func:`~calibrated_agent_evaluation.backends.base.scan_labels`), every trace's read before
+    anything is written, then written beside the trace unless the destination already holds a
+    label of the same identity (:func:`~calibrated_agent_evaluation.schema.serde.label_identity`),
+    so a re-run adds none twice. A label the source holds but can't read, such as a Langfuse score
+    whose envelope is damaged, is left out and named on the report's ``labels_not_copied``, and the
+    traces and the other labels are still ingested. A refused or skipped trace's labels are not
+    copied, and a dry run reads none.
 
     The source's listing raises ``BackendError`` before any trace is yielded when it is
     unreachable, so nothing is reported ingested. Vendor-free here: this speaks the
@@ -1378,6 +1393,7 @@ def ingest_langfuse(
     )
     claimed: dict[str, str] = {}
     results: list[IngestResult] = []
+    not_copied: list[SkippedLabel] = []
     with tempfile.TemporaryDirectory(prefix="calibrated-agent-evaluation-langfuse-") as tmp:
         for index, item in enumerate(items):
             label = f"{source_kind}:{item.source_id}"
@@ -1398,16 +1414,18 @@ def ingest_langfuse(
                 # In the results before its labels are written, so a store that fails on a label
                 # is reported with this trace among the ones it already holds.
                 results.extend(written)
-                if labels_of is not None:
-                    labels = labels_of.get(_item_key(item), [])
+                scan = labels_of.get(_item_key(item)) if labels_of is not None else None
+                if scan is not None:
+                    not_copied.extend(scan.skipped)
                     for at in range(len(results) - len(written), len(results)):
-                        results[at] = _copy_labels(results[at], labels, backend)
+                        results[at] = _copy_labels(results[at], scan.labels, backend)
             except BackendError as exc:
                 _raise_aborted(label, results, exc)
     return IngestReport(
         results=results,
         dry_run=dry_run,
         copy_labels=copy_labels,
+        labels_not_copied=tuple(not_copied),
         sample=_sample_record(
             sample_id,
             source=source_label,
@@ -1435,19 +1453,22 @@ def _item_in_cell(item: SourceTrace, cell: dict[str, str]) -> bool:
 
 def _source_labels(
     source: TraceStoreBackend, items: list[SourceTrace], source_kind: str
-) -> dict[str, list[Label]]:
+) -> dict[str, LabelScan]:
     """Every pulled trace's labels in the source, read before anything is written.
+
+    A label the source holds but can't read is on its scan's ``skipped``, so the rest are copied;
+    only a read of the source that fails refuses the ingest.
 
     Raises:
         BackendError: A trace's labels can't be read; nothing has been written.
     """
-    labels: dict[str, list[Label]] = {}
+    labels: dict[str, LabelScan] = {}
     for item in items:
         if item.trace is None and item.otlp is None:
             continue  # skipped: there is no trace to copy labels beside
         key = _item_key(item)
         try:
-            labels[key] = source.get_scores(key)
+            labels[key] = scan_labels(source, key)
         except BackendError as exc:
             raise BackendError(
                 f"reading the labels of {source_kind} trace {key!r} failed, so nothing was "

@@ -273,24 +273,58 @@ def test_a_dry_run_and_a_refused_trace_copy_no_label(tmp_path: Path) -> None:
 
 
 def test_a_label_read_that_fails_is_refused_before_anything_is_written(tmp_path: Path) -> None:
-    source, _, _ = _labelled_source()
+    source, traces, _ = _labelled_source()
+    client = cast("StubLangfuseClient", source._client)  # type: ignore[attr-defined]
+    real = client.api.score_v_2.get
     reads: list[str] = []
-    real = source.get_scores
 
-    def second_read_fails(trace_id: str, span_id: str | None = None) -> list[Label]:
-        reads.append(trace_id)
+    def second_read_fails(**kwargs: Any) -> Any:
+        reads.append(kwargs["trace_id"])
         if len(reads) == 2:
-            raise BackendError("get_scores: connection refused")
-        return real(trace_id, span_id)
+            raise ConnectionError("connection refused")
+        return real(**kwargs)
 
-    source.get_scores = second_read_fails  # type: ignore[method-assign]
+    client.api.score_v_2.get = second_read_fails  # type: ignore[method-assign]
     dest = LocalBackend(root=str(tmp_path / "store"))
 
     with pytest.raises(BackendError, match="nothing was ingested") as refused:
         ingest_langfuse(source, backend=dest, copy_labels=True)
 
-    assert reads[1] in str(refused.value)
+    message = str(refused.value)
+    assert traces[1].trace_id in message
+    assert "connection refused" in message
+    assert "run the ingest again" in message
     assert dest.query() == []
+    assert dest.all_scores() == []
+
+
+def _damage_label(source: LangfuseBackend, trace: Trace) -> str:
+    """Damage the envelope of ``trace``'s first label score in the source; return the score id."""
+    client = cast("StubLangfuseClient", source._client)  # type: ignore[attr-defined]
+    stored = client._scores[client.create_trace_id(seed=trace.trace_id)][0]
+    stored.metadata["calibrated_agent_evaluation_label"] = "calibrated-agent-evaluation-json:{"
+    return str(stored.id)
+
+
+def test_a_label_whose_score_cannot_be_read_is_named_and_the_rest_still_come_in(
+    tmp_path: Path,
+) -> None:
+    source, traces, labels = _labelled_source()
+    score_id = _damage_label(source, traces[0])
+    dest = LocalBackend(root=str(tmp_path / "store"))
+
+    report = ingest_langfuse(source, backend=dest, copy_labels=True)
+
+    assert (report.ingested, report.labels_copied, report.labels_held) == (2, 3, 0)
+    assert {t.trace_id for t in dest.query()} == {t.trace_id for t in traces}
+    assert parity_sha256(_stored_labels(dest, traces)) == parity_sha256(labels[1:])
+    [skipped] = report.labels_not_copied
+    assert skipped.trace_id == traces[0].trace_id
+    assert f"score {score_id} on trace {traces[0].trace_id!r}" in skipped.reason
+    assert "is damaged" in skipped.reason
+    assert "delete that score in Langfuse" in skipped.reason
+    # A label left out is a drop, so the ingest says so in its exit code.
+    assert report.exit_code == 1
 
 
 def test_a_source_that_cannot_read_labels_is_refused_when_asked_to_copy_them(
@@ -334,3 +368,31 @@ def test_the_from_langfuse_summary_counts_the_labels_it_copied(
     assert main(ingest) == 0
     assert "; 0 label(s) copied (4 already in the store)" in capsys.readouterr().out
     assert len(_stored_labels(LocalBackend(root=str(root)), traces)) == 4
+
+
+def test_the_from_langfuse_summary_names_each_label_it_could_not_read(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    import calibrated_agent_evaluation.cli.backends as cli_backends
+    from calibrated_agent_evaluation.cli import main
+
+    source, traces, _ = _labelled_source()
+    score_id = _damage_label(source, traces[1])
+    real = cli_backends.backend_from_flag
+    monkeypatch.setattr(
+        cli_backends,
+        "backend_from_flag",
+        lambda flag, **kw: source if flag == "langfuse" else real(flag, **kw),
+    )
+    monkeypatch.setenv("LANGFUSE_PUBLIC_KEY", "pk-test")
+    root = tmp_path / "root"
+
+    assert main(["--root", str(root), "ingest", "--from-langfuse", "orders"]) == 1
+
+    # A failing outcome is reported on stderr.
+    out = capsys.readouterr().err
+    assert "2 ingested, 0 refused, 0 skipped; 3 label(s) copied, 1 not copied" in out
+    assert (
+        f"  [label not copied] trace {traces[1].trace_id}: Langfuse score {score_id} on trace "
+        f"{traces[1].trace_id!r}: metadata 'calibrated_agent_evaluation_label' is damaged"
+    ) in out

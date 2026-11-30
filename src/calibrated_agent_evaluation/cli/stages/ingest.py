@@ -532,6 +532,10 @@ def report_outcome(
         f"{_sample_note(report)}"
     )
     lines = [_render(result) for result in report.results]
+    lines.extend(
+        f"  [label not copied] trace {skipped.trace_id}: {skipped.reason}"
+        for skipped in report.labels_not_copied
+    )
     # Ignored files do not change the exit code, but each is named: a file left out of a batch is
     # only acceptable when the reader can see it was left out.
     lines.extend(
@@ -550,7 +554,8 @@ def _labels_note(report: IngestReport) -> str:
     if report.dry_run:
         return "; labels are copied on a real run, not on a dry run"
     held = f" ({report.labels_held} already in the store)" if report.labels_held else ""
-    return f"; {report.labels_copied} label(s) copied{held}"
+    left_out = f", {len(report.labels_not_copied)} not copied" if report.labels_not_copied else ""
+    return f"; {report.labels_copied} label(s) copied{held}{left_out}"
 
 
 def _render(r: IngestResult) -> str:

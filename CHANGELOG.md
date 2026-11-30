@@ -291,7 +291,11 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - `calibrated-agent-evaluation ingest --from-langfuse` copies each ingested trace's labels into the
   store beside it, skipping any label the store already holds, and its summary counts them. It
   brought the traces only, so `audit retest` and `improve --evaluate` on roots filled from Langfuse
-  refused for want of verdicts that were in Langfuse. A dry run copies no label.
+  refused for want of verdicts that were in Langfuse. A dry run copies no label. A label whose
+  score can't be read is not copied: a `[label not copied]` line names its trace and why, the
+  traces and the other labels are still ingested, and the command exits 1. A label read that fails
+  stops the ingest with nothing written. `LangfuseBackend.scan_scores` reads a trace's labels this
+  way, returning a `LabelScan` of the labels and each `SkippedLabel`.
 - `calibrated-agent-evaluation ingest --dry-run` against a root with no store leaves nothing on
   disk; it created the root and an empty `store.sqlite3`. Against an existing store it still reads
   that store, so it reports the traces a real run would refuse.
