@@ -66,7 +66,7 @@ _WEAK_COPYLEFT = re.compile(
 # is one reviewed here, so a new name still needs review.
 REVIEWED_WEAK_COPYLEFT: dict[str, tuple[tuple[str, ...], str]] = {
     "certifi": (
-        # certifi 2026.10.23 added the SPDX "MPL-2.0" License field beside its classifier.
+        # certifi 2026.10.23 declares the SPDX "MPL-2.0" License field beside its classifier.
         ("Mozilla Public License 2.0 (MPL 2.0)", "MPL-2.0"),
         "Mozilla's CA bundle, required by httpx and requests; used unmodified",
     ),
@@ -75,6 +75,49 @@ REVIEWED_WEAK_COPYLEFT: dict[str, tuple[tuple[str, ...], str]] = {
         "progress bars, required by huggingface-hub and datasets; unmodified",
     ),
 }
+
+# Packages whose own license is permissive but whose license text also covers copyleft libraries
+# bundled in their wheels, reviewed per bundled component. The text lists each bundled library in
+# a section that starts with a "Name:" line and has a "License:" line. A package passes only when
+# its own text, before the first such section, names no copyleft family, and every section that
+# does names one of the licenses reviewed here; any other copyleft text fails as before. This is an
+# exception to the no-copyleft rule, made for libraries the package ships unmodified as separate
+# shared libraries.
+REVIEWED_BUNDLED_COPYLEFT: dict[str, tuple[frozenset[str], str]] = {
+    "scipy": (
+        frozenset({"GPL-3.0-or-later WITH GCC-exception-3.1", "LGPL-2.1-or-later"}),
+        "the GCC runtime (libgfortran, libgcc) under the GCC Runtime Library Exception, which "
+        "allows its use from non-GPL software, and libquadmath under LGPL-2.1-or-later, both "
+        "bundled unmodified in scipy's wheels as shared libraries",
+    ),
+}
+
+_BUNDLED_SECTION = re.compile(r"^[ \t]*Name:[ \t]*(?P<name>.+?)[ \t]*$", re.MULTILINE)
+_BUNDLED_LICENSE = re.compile(r"^[ \t]*License:[ \t]*(?P<license>.+?)[ \t]*$", re.MULTILINE)
+
+
+def _names_copyleft(text: str) -> bool:
+    lowered = text.lower()
+    return any(marker in lowered for marker in _COPYLEFT_MARKERS)
+
+
+def _is_reviewed_bundled(name: str, license_str: str) -> bool:
+    """Whether ``license_str`` names a copyleft family only in reviewed bundled sections."""
+    entry = REVIEWED_BUNDLED_COPYLEFT.get(name)
+    if entry is None:
+        return False
+    starts = [match.start() for match in _BUNDLED_SECTION.finditer(license_str)]
+    if not starts or _names_copyleft(license_str[: starts[0]]):
+        return False
+    for begin, end in zip(starts, [*starts[1:], len(license_str)], strict=True):
+        section = license_str[begin:end]
+        if not _names_copyleft(section):
+            continue
+        declared = _BUNDLED_LICENSE.search(section)
+        if declared is None or declared.group("license") not in entry[0]:
+            return False
+    return True
+
 
 # Nodes whose wheel declares no license metadata, with the license read from the LICENSE file the
 # wheel ships, at the version named.
@@ -93,6 +136,7 @@ class Findings:
     weak_copyleft: list[tuple[str, str]] = field(default_factory=list)
     unknown: list[tuple[str, str]] = field(default_factory=list)
     reviewed_weak_copyleft: list[tuple[str, str]] = field(default_factory=list)
+    reviewed_bundled_copyleft: list[tuple[str, str]] = field(default_factory=list)
 
     @property
     def failures(self) -> int:
@@ -121,7 +165,10 @@ def classify(packages: Iterable[dict[str, str]]) -> Findings:
         license_str = (pkg.get("License", "") or "").strip()
         entry = (name, license_str)
         if name in copyleft:
-            findings.copyleft.append(entry)
+            if _is_reviewed_bundled(name, license_str):
+                findings.reviewed_bundled_copyleft.append(entry)
+            else:
+                findings.copyleft.append(entry)
         elif license_str.upper() in ("", "UNKNOWN"):
             if not _is_reviewed(REVIEWED_UNKNOWN, name, license_str or "UNKNOWN"):
                 findings.unknown.append(entry)
@@ -234,6 +281,9 @@ def main(argv: list[str] | None = None) -> int:
         for name, lic in found.reviewed_weak_copyleft:
             reason = REVIEWED_WEAK_COPYLEFT[name][1]
             print(f"note: reviewed weak copyleft in {scope}: {name} ({lic}): {reason}")
+        for name, _lic in found.reviewed_bundled_copyleft:
+            reason = REVIEWED_BUNDLED_COPYLEFT[name][1]
+            print(f"note: reviewed bundled copyleft in {scope}: {name}: {reason}")
         for name, lic in found.copyleft:
             print(f"COPYLEFT in {scope}: {name} ({lic})", file=sys.stderr)
         for name, lic in found.weak_copyleft:
@@ -253,8 +303,8 @@ def main(argv: list[str] | None = None) -> int:
         )
         return 1
     print(
-        "license-scan OK: no copyleft node, and no unreviewed weak-copyleft or unknown-license "
-        f"node, in {_scanned(list(findings))}."
+        "license-scan OK: no unreviewed copyleft, weak-copyleft or unknown-license node, "
+        f"in {_scanned(list(findings))}."
     )
     return 0
 

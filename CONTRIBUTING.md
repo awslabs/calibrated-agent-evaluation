@@ -124,7 +124,7 @@ Individually:
 | `just fix`       | Ruff autofix + format                                    |
 | `just typecheck` | Pyright (standard mode)                                  |
 | `just fmt-check` | Ruff format check, no changes                            |
-| `just license-scan` | fail on any copyleft node in the resolved tree        |
+| `just license-scan` | fail on any unreviewed copyleft node in the resolved tree |
 | `just no-ids`    | fail on a requirement or ticket id in code, tests, scripts, corpus, fixture prose, skills or config |
 | `just matrix`    | the full test matrix across Python 3.11–3.14 (nox)       |
 | `just test-extras` | install each extra alone from the built wheel and import what it enables |
@@ -202,10 +202,16 @@ license such as MIT, BSD or Apache-2.0. Copyleft licenses (GPL, LGPL, AGPL) are 
 anywhere in the shipped tree. A weak-copyleft dependency (MPL, EPL, CDDL) or one with no declared
 license needs a review entry in `scripts/license_scan.py` (`REVIEWED_WEAK_COPYLEFT` or
 `REVIEWED_UNKNOWN`) naming the license string and why it is acceptable; certifi and tqdm, both
-MPL-2.0 and used unmodified, are the reviewed weak-copyleft entries today. Two checks enforce this:
+MPL-2.0 and used unmodified, are the reviewed weak-copyleft entries today.
+
+One exception to the copyleft rule is reviewed: scipy's wheels bundle the GCC runtime (libgfortran,
+libgcc, GPL-3.0-or-later with the GCC Runtime Library Exception, which allows its use from non-GPL
+software) and libquadmath (LGPL-2.1-or-later), unmodified, as separate shared libraries.
+`REVIEWED_BUNDLED_COPYLEFT` accepts scipy only when every copyleft mention in its license text is
+one of those bundled sections; any other copyleft text fails. Two checks enforce these rules:
 
 - `just license-scan` resolves the default install and each extra and fails on any copyleft
-  node, or any unreviewed weak-copyleft or unknown-license node. It runs in `just check`, and in
+  node outside that review, or any unreviewed weak-copyleft or unknown-license node. It runs in `just check`, and in
   the pre-commit hook whenever `pyproject.toml` or `uv.lock` changes.
 - The dependency review workflow checks the dependency changes in every pull request.
 

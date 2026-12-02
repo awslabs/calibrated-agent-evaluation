@@ -247,6 +247,66 @@ def test_a_reviewed_package_that_adds_an_unreviewed_license_name_needs_review(tm
     assert "WEAK COPYLEFT in default: certifi (MPL-2.0; EPL-2.0)" in run.stderr
 
 
+def _bundled_text(own: str, *sections: tuple[str, str, str]) -> str:
+    """A license text shaped like scipy's: the package's own license, then one section per
+    bundled library (name, declared license, license text)."""
+    parts = [own]
+    for name, declared, body in sections:
+        parts.append(
+            f"\n----\n\n Name: {name}\n Files: lib/{name}.so\n License: {declared}\n\n{body}\n"
+        )
+    return "".join(parts)
+
+
+_SCIPY_OWN = "Copyright (c) SciPy Developers. Redistribution and use in source and binary forms..."
+_GCC = (
+    "GCC runtime library",
+    "GPL-3.0-or-later WITH GCC-exception-3.1",
+    "GNU General Public License",
+)
+_QUADMATH = ("libquadmath", "LGPL-2.1-or-later", "GNU Lesser General Public License")
+_OPENBLAS = ("OpenBLAS", "BSD-3-Clause", "Redistribution and use in source and binary forms")
+
+
+def test_scipy_passes_when_its_copyleft_text_is_only_its_reviewed_bundled_libraries(tmp_path):
+    lic = _bundled_text(_SCIPY_OWN, _OPENBLAS, _GCC, _QUADMATH)
+    run = _scan(tmp_path, stats=[{"Name": "scipy", "License": lic}])
+    assert run.returncode == 0, run.stderr
+    assert "reviewed bundled copyleft in stats: scipy" in run.stdout
+
+
+@pytest.mark.parametrize(
+    "lic",
+    [
+        # A bundled library under a copyleft license nobody reviewed.
+        _bundled_text(_SCIPY_OWN, _GCC, ("libfoo", "GPL-2.0-only", "GNU General Public License")),
+        # A section that names GPL text but declares a permissive license.
+        _bundled_text(_SCIPY_OWN, ("libbar", "BSD-3-Clause", "GNU General Public License")),
+        # The package's own license, before any bundled section, names a copyleft family.
+        _bundled_text("GPL-3.0-only", _GCC),
+        # No bundled sections at all: plain copyleft text.
+        "GNU General Public License v3",
+    ],
+    ids=[
+        "unreviewed_bundled_license",
+        "mislabelled_section",
+        "own_license_copyleft",
+        "no_sections",
+    ],
+)
+def test_scipy_with_any_other_copyleft_text_still_fails(tmp_path, lic):
+    run = _scan(tmp_path, stats=[{"Name": "scipy", "License": lic}])
+    assert run.returncode == 1
+    assert "COPYLEFT in stats: scipy" in run.stderr
+
+
+def test_the_bundled_review_covers_only_the_package_it_names(tmp_path):
+    lic = _bundled_text("Copyright (c) Someone. MIT License.", _GCC)
+    run = _scan(tmp_path, default=[{"Name": "other-numeric-pkg", "License": lic}])
+    assert run.returncode == 1
+    assert "COPYLEFT in default: other-numeric-pkg" in run.stderr
+
+
 def test_a_reviewed_package_whose_license_changes_needs_review_again(tmp_path):
     run = _scan(tmp_path, default=[{"Name": "certifi", "License": "EPL-2.0"}])
     assert run.returncode == 1
