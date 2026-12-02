@@ -17,6 +17,8 @@ import pathlib
 import subprocess
 import sys
 
+import pytest
+
 _REPO = pathlib.Path(__file__).resolve().parent.parent
 _SCRIPT = _REPO / "scripts" / "license_scan.py"
 
@@ -222,6 +224,27 @@ def test_reviewed_mpl_dependencies_pass_and_are_reported(tmp_path):
     assert run.returncode == 0, run.stderr
     assert "reviewed weak copyleft in default: certifi" in run.stdout
     assert "reviewed weak copyleft in default: tqdm" in run.stdout
+
+
+@pytest.mark.parametrize(
+    "license_str",
+    [
+        "MPL-2.0",
+        "MPL-2.0; Mozilla Public License 2.0 (MPL 2.0)",
+        "Mozilla Public License 2.0 (MPL 2.0); MPL-2.0",
+    ],
+)
+def test_a_reviewed_package_passes_under_any_order_of_its_reviewed_names(tmp_path, license_str):
+    # A package's license string joins its License field and classifiers, in either order.
+    run = _scan(tmp_path, default=[{"Name": "certifi", "License": license_str}])
+    assert run.returncode == 0, run.stderr
+    assert "reviewed weak copyleft in default: certifi" in run.stdout
+
+
+def test_a_reviewed_package_that_adds_an_unreviewed_license_name_needs_review(tmp_path):
+    run = _scan(tmp_path, default=[{"Name": "certifi", "License": "MPL-2.0; EPL-2.0"}])
+    assert run.returncode == 1
+    assert "WEAK COPYLEFT in default: certifi (MPL-2.0; EPL-2.0)" in run.stderr
 
 
 def test_a_reviewed_package_whose_license_changes_needs_review_again(tmp_path):

@@ -59,16 +59,19 @@ _WEAK_COPYLEFT = re.compile(
     re.IGNORECASE,
 )
 
-# Weak-copyleft nodes reviewed for the shipped tree, with the license string they were reviewed
+# Weak-copyleft nodes reviewed for the shipped tree, with the license names they were reviewed
 # under. Each is used as an unmodified dependency; MPL-2.0 obligations apply only to modified
-# files of the covered package.
-REVIEWED_WEAK_COPYLEFT: dict[str, tuple[str, str]] = {
+# files of the covered package. A package's license string can list several names (its License
+# field and its classifiers, joined by "; " in either order); it passes only when every name in it
+# is one reviewed here, so a new name still needs review.
+REVIEWED_WEAK_COPYLEFT: dict[str, tuple[tuple[str, ...], str]] = {
     "certifi": (
-        "Mozilla Public License 2.0 (MPL 2.0)",
+        # certifi 2026.10.23 added the SPDX "MPL-2.0" License field beside its classifier.
+        ("Mozilla Public License 2.0 (MPL 2.0)", "MPL-2.0"),
         "Mozilla's CA bundle, required by httpx and requests; used unmodified",
     ),
     "tqdm": (
-        "MPL-2.0 AND MIT",
+        ("MPL-2.0 AND MIT",),
         "progress bars, required by huggingface-hub and datasets; unmodified",
     ),
 }
@@ -101,6 +104,13 @@ def _is_reviewed(reviewed: dict[str, tuple[str, str]], name: str, license_str: s
     return entry is not None and entry[0] == license_str
 
 
+def _is_reviewed_weak(name: str, license_str: str) -> bool:
+    """Whether every license name ``license_str`` lists is one ``name`` was reviewed under."""
+    entry = REVIEWED_WEAK_COPYLEFT.get(name)
+    names = {part.strip() for part in license_str.split(";") if part.strip()}
+    return entry is not None and bool(names) and names <= set(entry[0])
+
+
 def classify(packages: Iterable[dict[str, str]]) -> Findings:
     """Classify pip-licenses-shaped records (``{"Name", "License"}``) for one scope."""
     packages = list(packages)
@@ -116,7 +126,7 @@ def classify(packages: Iterable[dict[str, str]]) -> Findings:
             if not _is_reviewed(REVIEWED_UNKNOWN, name, license_str or "UNKNOWN"):
                 findings.unknown.append(entry)
         elif _WEAK_COPYLEFT.search(license_str):
-            if _is_reviewed(REVIEWED_WEAK_COPYLEFT, name, license_str):
+            if _is_reviewed_weak(name, license_str):
                 findings.reviewed_weak_copyleft.append(entry)
             else:
                 findings.weak_copyleft.append(entry)
