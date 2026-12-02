@@ -60,27 +60,48 @@ _TIMEOUT_GRACE_S = 5.0
 # FAILs.
 _RESULT_MARKER = "__CALIBRATED_AGENT_EVALUATION_EXEC_RESULT__ "
 
-# The runner (run as a CHILD process by the harness below). Before it touches the candidate it
-# reads the tests and a fresh per-run nonce from stdin, so a candidate cannot rewrite the tests and
-# never sees the nonce on disk. It then imports the candidate under a non-``__main__`` name from its
-# own file (so an ``if __name__ == "__main__"`` block never fires and a leading ``from __future__``
-# import stays valid), runs the tests in the candidate's namespace, captures the candidate's output
-# into a bounded tail, and writes ONE nonce-tagged result record to a private copy of its stdout.
-# The harness trusts only that record; a missing or extra record, or an early exit, is a FAIL.
+# The runner (run as a CHILD process by the harness below). Before any candidate code runs it
+# binds every function it needs afterwards (``exec``, ``os.read``, ``json.dumps``, ...), so a
+# candidate that rebinds a builtin or patches a module changes nothing the runner uses. It also
+# moves stdin to a private descriptor and points descriptor 0 at /dev/null, and reads nothing from
+# it yet: the tests and the per-run nonce are still in that pipe, so the candidate's code has
+# neither in memory to rewrite or read. It imports the candidate under a non-``__main__`` name from
+# its own file (so an ``if __name__ == "__main__"`` block never fires and a leading
+# ``from __future__`` import stays valid), and captures the candidate's output into a bounded
+# tail. Only then does it read the tests and the nonce, compile the tests and run them in the
+# candidate's namespace, and write ONE nonce-tagged record to a private copy of its stdout. The
+# record starts with a one-letter verdict (``P`` or ``F``) that the runner picks by its own control
+# flow and never passes through a JSON encoder, followed by the details (error, test line, output
+# tail) encoded for the harness. The harness trusts only that record; a missing or extra record,
+# or an early exit, is a FAIL.
 #
 # This raises the bar; it is not a proof. The tests share the candidate's interpreter, so a
-# candidate can in principle reach into the runner (frames, ``gc``, patched builtins or ``__eq__``)
-# and subvert them, on either backend. The AgentCore sandbox protects the host and its credentials
-# from untrusted model output; it does not make the verdict unforgeable. The runner is a fresh
-# interpreter, so it applies the network block itself: a block in the harness would not reach it.
+# candidate that reaches into the runner (frame inspection, ``gc``, a trace hook, scanning
+# descriptors for the one the nonce waits on, or an object whose ``__eq__`` always answers
+# True) can in principle still subvert them, on either backend. The AgentCore sandbox protects
+# the host and its credentials from untrusted model output; it does not make the verdict
+# unforgeable. The runner is a fresh interpreter, so it applies the network block itself: a block
+# in the harness would not reach it.
 _RUNNER_SRC = (
     NETWORK_BLOCK_SOURCE
     + r"""
-import io, json, os, runpy, sys, traceback
+import base64, io, json, os, runpy, sys, traceback
 
 sys.path.insert(0, os.getcwd())
 
+# Bound before any candidate code runs: what the runner calls after it is these references, not the
+# names a candidate may have rebound by then.
+_exec, _compile = exec, compile
+_read, _write, _dup, _dup2, _open, _close = (
+    os.read, os.write, os.dup, os.dup2, os.open, os.close
+)
+_dumps, _b64encode = json.dumps, base64.b64encode
+_format_exc, _extract_tb = traceback.format_exc, traceback.extract_tb
+_run_path = runpy.run_path
+_BaseException = BaseException
+
 _LIMIT = 8000
+_TESTS_FILE = "_calibrated_agent_evaluation_tests.py"
 
 
 class _Tail(io.TextIOBase):
@@ -95,55 +116,97 @@ class _Tail(io.TextIOBase):
         return self._buf
 
 
-_TESTS_FILE = "_calibrated_agent_evaluation_tests.py"
+def _read_line(fd):
+    out = b""
+    while True:
+        byte = _read(fd, 1)
+        if not byte or byte == b"\n":
+            return out
+        out += byte
 
 
-def _failing_test_line(tests, tb):
+def _read_exact(fd, size):
+    out = b""
+    while len(out) < size:
+        chunk = _read(fd, size - len(out))
+        if not chunk:
+            raise EOFError("the harness closed the runner's input before sending the tests")
+        out += chunk
+    return out
+
+
+def _failing_test_line(lines, tb):
     # The innermost frame in the tests is the failing test; its source is not on disk, so the
     # traceback can't show it. Cite it from the oracle text, numbered as the user wrote it.
     lineno = None
-    for frame in traceback.extract_tb(tb):
+    for frame in _extract_tb(tb):
         if frame.filename == _TESTS_FILE:
             lineno = frame.lineno
-    lines = tests.splitlines()
     if not lineno or lineno > len(lines):
         return None
     return "test line %d: %s" % (lineno, lines[lineno - 1].strip()[:200])
 
 
 def _main():
-    payload = json.loads(sys.stdin.buffer.read().decode("utf-8"))
-    nonce, tests = payload["nonce"], payload["tests"]
-    del payload
-    dumps = json.dumps
+    # The harness sends the tests' byte length, the tests, then the nonce line. None of it is read
+    # until the candidate has been imported: the pipe is moved to a private descriptor and
+    # descriptor 0 pointed at /dev/null, so while the candidate's code runs neither the tests
+    # nor the nonce is in this process's memory.
+    inbox = _dup(0)
+    null_in = _open(os.devnull, os.O_RDONLY)
+    _dup2(null_in, 0)
+    _close(null_in)
     # The record leaves on a private copy of the result pipe, which a program the candidate runs
     # does not inherit (os.dup's copy is closed on exec). The candidate's descriptors 1 and 2 point
     # at /dev/null, so a process it leaves running holds nothing the harness reads, and what it
     # writes there is dropped rather than buffered.
-    result_out = os.fdopen(os.dup(1), "w", encoding="utf-8")
-    sink = os.open(os.devnull, os.O_WRONLY)
-    os.dup2(sink, 1)
-    os.dup2(sink, 2)
-    os.close(sink)
+    out_fd = _dup(1)
+    sink = _open(os.devnull, os.O_WRONLY)
+    _dup2(sink, 1)
+    _dup2(sink, 2)
+    _close(sink)
     real_out, real_err = sys.stdout, sys.stderr
     cap = _Tail()
-    passed, err, test_line = False, None, None
+    passed, err, test_line, ns = False, None, None, None
     sys.stdout = sys.stderr = cap
     try:
-        ns = runpy.run_path(
-            "_calibrated_agent_evaluation_solution.py",
-            run_name="_calibrated_agent_evaluation_candidate",
-        )
-        exec(compile(tests, _TESTS_FILE, "exec"), ns)
-        passed = True
-    except BaseException:
-        err = traceback.format_exc()
-        test_line = _failing_test_line(tests, sys.exc_info()[2])
+        try:
+            ns = _run_path(
+                "_calibrated_agent_evaluation_solution.py",
+                run_name="_calibrated_agent_evaluation_candidate",
+            )
+        except _BaseException:
+            err = _format_exc()
+        # The candidate is imported. Only now are the tests and the nonce read, and the tests are
+        # compiled before they run, with the references bound above.
+        tests = _read_exact(inbox, int(_read_line(inbox))).decode("utf-8")
+        nonce = _read_line(inbox).decode("ascii", "replace")
+        lines = tuple(tests.splitlines())
+        code = _compile(tests, _TESTS_FILE, "exec")
+        del tests
+        # Set here, not before the import: the verdict is decided by the tests returning.
+        passed = False
+        if ns is not None:
+            try:
+                _exec(code, ns)
+                passed = True
+            except _BaseException:
+                err = _format_exc()
+                test_line = _failing_test_line(lines, sys.exc_info()[2])
     finally:
         sys.stdout, sys.stderr = real_out, real_err
-    record = dumps({"passed": passed, "error": err, "test_line": test_line, "tail": cap.value()})
-    result_out.write(nonce + " " + record + "\n")
-    result_out.flush()
+    if not nonce:
+        # Something else read the nonce first: report nothing, so the harness sees a runner that
+        # ended without a record.
+        return
+    details = _dumps({"error": err, "test_line": test_line, "tail": cap.value()})
+    verdict = "P" if passed else "F"
+    packed = _b64encode(details.encode("utf-8")).decode("ascii")
+    # A descriptor and os.write, not a file object a candidate could have swapped for one that
+    # rewrites the line it is handed.
+    line = (nonce + " " + verdict + " " + packed + "\n").encode("ascii")
+    while line:
+        line = line[_write(out_fd, line):]
 
 
 _main()
@@ -171,7 +234,7 @@ _TIMEOUT = @@TIMEOUT@@
 # Once the runner's group is killed, how long its output may take to finish arriving. The record
 # was written before the runner exited; only a process that left the group can hold the pipe open.
 _DRAIN_S = 2.0
-_TESTS = base64.b64decode(@@TESTS_B64@@).decode("utf-8")
+_TESTS_BYTES = base64.b64decode(@@TESTS_B64@@)
 
 
 def _read_all(fd, chunks):
@@ -223,7 +286,13 @@ if _start_error is None:
     _reader.start()
     # A runner that ended before reading its input reports no record, which reads as a FAIL below.
     try:
-        _runner.stdin.write(json.dumps({"nonce": _nonce, "tests": _TESTS}).encode("utf-8"))
+        _runner.stdin.write(
+            str(len(_TESTS_BYTES)).encode("ascii")
+            + b"\n"
+            + _TESTS_BYTES
+            + _nonce.encode("ascii")
+            + b"\n"
+        )
     except BrokenPipeError:
         pass
     try:
@@ -256,14 +325,21 @@ if _start_error is None and not _timed_out:
     elif len(_records) > 1:
         _result["error"] = "the runner reported more than one result; refusing to trust any"
     else:
-        try:
-            _inner = json.loads(_records[0])
-            _result["passed"] = _inner.get("passed") is True
-            _result["error"] = _inner.get("error")
-            _result["test_line"] = _inner.get("test_line")
-            _result["tail"] = _inner.get("tail", "")
-        except (ValueError, AttributeError):
+        _status, _, _details = _records[0].partition(" ")
+        if _status not in ("P", "F"):
             _result["error"] = "the runner's result record was malformed"
+        else:
+            # The verdict is the status letter alone; the details only explain a FAIL, so a
+            # record whose details can't be read still has its verdict.
+            _result["passed"] = _status == "P"
+            try:
+                _inner = json.loads(base64.b64decode(_details).decode("utf-8"))
+                _result["error"] = _inner.get("error")
+                _result["test_line"] = _inner.get("test_line")
+                _result["tail"] = _inner.get("tail", "")
+            except (ValueError, AttributeError):
+                if not _result["passed"]:
+                    _result["error"] = "the runner reported a failure with unreadable details"
 
 sys.stdout.write(_MARKER + json.dumps(_result) + "\n")
 sys.stdout.flush()

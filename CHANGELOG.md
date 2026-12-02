@@ -157,6 +157,15 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   Before, it waited for the process to let go of the test runner's output, scored the solution
   FAIL as timed out, and left the process running after scoring. A process the scored code moves
   into a session of its own is still not ended.
+- The code scorer's verdict no longer depends on anything the scored code can rebind while it is
+  imported. The test runner now binds `exec`, `compile` and the I/O it uses before the code runs,
+  reads the tests and the per-run nonce from a private descriptor only after the code is imported,
+  and writes its verdict as a one-letter status of its own beside the details. Before, a wrong
+  solution that rebound `builtins.exec` or `builtins.compile`, patched `json`, or wrote to the
+  runner's local variables through its stack frames scored PASS. The runner still shares an
+  interpreter with the code it tests, so code that scans open descriptors, installs a trace hook
+  or returns an object whose `__eq__` always answers True can still subvert it; run untrusted code
+  on `--sandbox agentcore`.
 - The code scorer raises `ScorerError`, naming the cause, when the sandbox cannot start the
   process that runs the candidate's tests, and stores no verdict. Before, it scored the trace FAIL
   with a critique that blamed the candidate, which never ran.

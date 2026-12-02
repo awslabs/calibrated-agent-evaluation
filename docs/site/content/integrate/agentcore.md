@@ -310,9 +310,12 @@ it runs on the Bedrock AgentCore Code Interpreter instead. The local sandbox is 
 not a security boundary: it strips the environment and blocks sockets and host-name lookups with
 Python-level patches that code can undo, and it cannot stop writes outside its temporary directory.
 It caps each run's CPU time, memory and file size where the host allows. macOS refuses the memory
-cap, and `score` then says which limit the code ran without. Use
-`--sandbox agentcore` for code written by a model you do not trust. The verdict is the same on
-either backend:
+cap, and `score` then says which limit the code ran without. The test runner shares its Python
+process with the code it tests, so it binds what it needs before that code runs and reads the
+tests only afterwards, which stops a wrong solution from rebinding builtins or patching modules to
+score PASS; code that deliberately scans descriptors, traces the runner or fakes equality can
+still subvert it, on either backend. Use `--sandbox agentcore` for code written by a model you do
+not trust. The verdict is the same on either backend:
 
 ```sh
 uv sync --inexact --extra agentcore

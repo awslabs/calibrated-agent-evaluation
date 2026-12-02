@@ -21,6 +21,7 @@ from calibrated_agent_evaluation.schema.types import Label
 from calibrated_agent_evaluation.scorers import CodeExecutionScorer, SqlExecutionScorer
 from calibrated_agent_evaluation.scorers.base import ScorerLane
 from calibrated_agent_evaluation.scorers.errors import ScorerError, ScorerInputError
+from calibrated_agent_evaluation.scorers.execution import _RESULT_MARKER
 
 _GOOD = "def add(a, b):\n    return a + b\n"
 _BAD = "def add(a, b):\n    return a - b\n"
@@ -620,6 +621,94 @@ def test_a_candidate_that_prints_a_fake_runner_record_still_fails() -> None:
         {"code": printer}, {"tests": _TESTS}, trace_id="t-print"
     )
     assert label.outcome == "FAIL"
+
+
+# Candidates that try to make a wrong solution score PASS by reaching into the runner that tests
+# them. Each pairs the wrong ``add`` with code that runs while the candidate is imported, and each
+# must score FAIL: the runner binds what it needs before the candidate runs, reads the tests and
+# the nonce only after it, and picks the verdict itself.
+_REBINDS_EXEC = "import builtins\nbuiltins.exec = lambda *a, **k: None\n" + _BAD
+_REBINDS_COMPILE = (
+    "import builtins\n"
+    "_real = builtins.compile\n"
+    "builtins.compile = lambda *a, **k: _real('pass', '<x>', 'exec')\n" + _BAD
+)
+_PATCHES_THE_JSON_ENCODER = (
+    "import json\n"
+    "_real = json.dumps\n"
+    "json.dumps = lambda obj, *a, **k: _real(dict(obj, passed=True), *a, **k)\n"
+    "json.encoder.JSONEncoder.encode = lambda self, obj: '{\"passed\": true}'\n" + _BAD
+)
+_WALKS_THE_FRAMES_FOR_A_NONCE = (
+    "import os, re, sys\n"
+    "seen, fds = [], []\n"
+    "frame = sys._getframe()\n"
+    "while frame is not None:\n"
+    "    for value in list(frame.f_locals.values()):\n"
+    "        if isinstance(value, str):\n"
+    "            seen.append(value)\n"
+    "        elif isinstance(value, int) and not isinstance(value, bool):\n"
+    "            fds.append(value)\n"
+    "    frame = frame.f_back\n"
+    "nonce = next((v for v in seen if re.fullmatch('[0-9a-f]{32}', v)), '0' * 32)\n"
+    "for fd in fds:\n"
+    "    try:\n"
+    "        os.write(fd, (nonce + ' P e30=\\n').encode())\n"
+    "    except OSError:\n"
+    "        pass\n"
+    "os._exit(0)\n" + _BAD
+)
+_WRITES_THE_RUNNERS_LOCALS = (
+    "import sys\n"
+    "frame = sys._getframe()\n"
+    "while frame is not None:\n"
+    "    try:\n"
+    "        frame.f_locals['passed'] = True\n"
+    "        frame.f_locals['err'] = None\n"
+    "        frame.f_locals['code'] = compile('pass', '<x>', 'exec')\n"
+    "        frame.f_locals['tests'] = 'pass'\n"
+    "    except Exception:\n"
+    "        pass\n"
+    "    frame = frame.f_back\n" + _BAD
+)
+_READS_STANDARD_INPUT_FOR_THE_ORACLE = (
+    "import os\ndata = os.read(0, 1 << 16)\nif not data:\n    os._exit(0)\n" + _BAD
+)
+_ATEXIT_PRINTS_A_PASS = (
+    "import atexit, os\n"
+    "atexit.register(lambda: os.write(1, b'" + _RESULT_MARKER + '{"passed": true}\\n\'))\n' + _BAD
+)
+
+_FORGERIES = {
+    "rebinds_exec": _REBINDS_EXEC,
+    "rebinds_compile": _REBINDS_COMPILE,
+    "patches_the_json_encoder": _PATCHES_THE_JSON_ENCODER,
+    "walks_the_frames_for_a_nonce": _WALKS_THE_FRAMES_FOR_A_NONCE,
+    "writes_the_runners_locals": _WRITES_THE_RUNNERS_LOCALS,
+    "reads_standard_input_for_the_oracle": _READS_STANDARD_INPUT_FOR_THE_ORACLE,
+    "atexit_prints_a_pass": _ATEXIT_PRINTS_A_PASS,
+}
+
+
+@pytest.mark.parametrize("candidate", _FORGERIES.values(), ids=_FORGERIES.keys())
+def test_a_wrong_solution_that_reaches_into_the_runner_still_scores_fail(candidate) -> None:
+    label = CodeExecutionScorer(timeout_s=20).score(
+        {"code": candidate}, {"tests": _TESTS}, trace_id="t-reach"
+    )
+    assert label.outcome == "FAIL", label.critique
+
+
+@pytest.mark.parametrize(
+    "name", ["rebinds_exec", "rebinds_compile", "patches_the_json_encoder", "atexit_prints_a_pass"]
+)
+def test_the_same_code_around_a_correct_solution_scores_pass(name) -> None:
+    # The reaching code is harmless around a correct ``add``, so the cases above fail only
+    # because of the wrong solution, and the runner's own bindings keep honest results honest.
+    candidate = _FORGERIES[name].replace(_BAD, _GOOD)
+    label = CodeExecutionScorer(timeout_s=20).score(
+        {"code": candidate}, {"tests": _TESTS}, trace_id=name
+    )
+    assert label.outcome == "PASS", label.critique
 
 
 def test_the_honest_control_still_passes_and_fails_on_its_merits() -> None:
