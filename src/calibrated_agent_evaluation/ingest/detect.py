@@ -64,7 +64,7 @@ def _load_otlp(path: Path) -> dict[str, Any]:
     return loaded
 
 
-def _looks_strands(otlp: dict[str, Any]) -> bool:
+def looks_strands(otlp: dict[str, Any]) -> bool:
     """True if the trace was emitted by the Strands SDK.
 
     Two independent signals, either sufficient: the instrumentation scope name contains ``strands``
@@ -193,7 +193,7 @@ def detect_source(
         return OTelSpans(path=path, trace_id=tid, frame=frame)
     if path.name.endswith(".otlp.json") or path.suffix == ".json":
         otlp = _load_otlp(path)
-        if _looks_strands(otlp):
+        if looks_strands(otlp):
             return StrandsSession(path=path, trace_id=tid, frame=frame)
         return OTelSpans(path=path, trace_id=tid, frame=frame)
     raise IngestError(f"unrecognized trace source {path.name!r}; expected one of {_SUPPORTED}")

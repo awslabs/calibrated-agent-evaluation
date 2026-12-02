@@ -108,11 +108,16 @@ def _offline_credentials() -> None:
     os.environ.pop("CALIBRATED_AGENT_EVALUATION_AGENTCORE_MAX_BILLED_CALLS", None)
 
 
+def _explained(lines: Any) -> str:
+    """What ``calibrated-agent-evaluation audit ... --explain`` prints for ``lines``."""
+    return "\n".join(lines.plain) + ("\n\n" + "\n".join(lines.explained) if lines.explained else "")
+
+
 def record_test(root: Path, fixture: str = "stopped") -> Any:
-    """Record the fixture A/B test into ``root`` and print its vendor-claim block."""
+    """Record the fixture A/B test into ``root`` and print its vendor-claim block, as --explain."""
     from botocore.stub import Stubber
 
-    from calibrated_agent_evaluation.agentcore.audit_report import claim_lines
+    from calibrated_agent_evaluation.agentcore.audit_report import claim_output
     from calibrated_agent_evaluation.agentcore.optimization import audit_clients, read_ab_test
     from calibrated_agent_evaluation.cli.records import append_records
 
@@ -138,7 +143,7 @@ def record_test(root: Path, fixture: str = "stopped") -> Any:
         with data, control:
             record = read_ab_test(clients, test["abTestId"])
     append_records(root, "agentcore-abtest", [record])
-    print("\n".join(claim_lines(record)))
+    print(_explained(claim_output(record)))
     return record
 
 
@@ -168,7 +173,7 @@ def read_window(
 ) -> Any:
     """Read the arms of a fixture window against the stored claim, store them, print the counts."""
     from calibrated_agent_evaluation.agentcore.arms import merge_arms_read, read_arms
-    from calibrated_agent_evaluation.agentcore.audit_report import arms_lines
+    from calibrated_agent_evaluation.agentcore.audit_report import arms_output
     from calibrated_agent_evaluation.cli.records import append_records, load_records_of
     from calibrated_agent_evaluation.cli.stages.audit import resolve_claim_record
 
@@ -192,8 +197,8 @@ def read_window(
     new = merge_arms_read(load_records_of(root, "agentcore-arms"), read)
     stored = append_records(root, "agentcore-arms", new) if new else 0
     print(
-        "\n".join(
-            arms_lines(
+        _explained(
+            arms_output(
                 read_id=read.read_id,
                 counts=read.counts,
                 stored=stored,
@@ -477,7 +482,7 @@ def record_recommendation(root: Path, fixture: str = "completed") -> Any:
 
     from botocore.stub import Stubber
 
-    from calibrated_agent_evaluation.agentcore.audit_report import recommendation_lines
+    from calibrated_agent_evaluation.agentcore.audit_report import recommendation_output
     from calibrated_agent_evaluation.agentcore.optimization import (
         audit_clients,
         read_recommendation,
@@ -519,7 +524,7 @@ def record_recommendation(root: Path, fixture: str = "completed") -> Any:
         with data, control:
             record = read_recommendation(clients, doc["recommendationId"])
     append_records(root, "agentcore-recommendation", [record])
-    print("\n".join(recommendation_lines(record)))
+    print(_explained(recommendation_output(record)))
     return record
 
 

@@ -146,8 +146,11 @@ def test_leaving_a_call_boundarys_block_stops_a_session_left_open_and_closes_its
     with _boundary(clients) as boundary:
         run = _call(boundary)
         assert run.session_stop == "failed"
+        assert boundary.closing_stops == ()
 
     assert _stopped_sessions(clients) == [run.session_id, run.session_id]
+    # How the one more stop ended is kept, so a caller can tell the user.
+    assert boundary.closing_stops == ((run.session_id, "stopped"),)
     views = [entry for entry in clients.built if entry.view]
     assert views
     assert all(entry.closed for entry in views)

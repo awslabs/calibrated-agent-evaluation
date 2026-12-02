@@ -566,9 +566,33 @@ def test_scorer_verdicts_are_their_own_source(root, tmp_path, capsys):
     out = capsys.readouterr().out
     assert "paired fail-rate change (after - before) -0.250" in out
     assert f"{after} (after), code-scorer verdicts" in out
+    # The adjudicated flips came from the code scorer, and the line says so.
+    assert (
+        "10 code-scorer flip(s) adjudicated by a human, whose verdict on the after run replaced "
+        "the code scorer's; 0 overturned"
+    ) in out
+    assert "judge-scored" not in out
+    assert "the judge's" not in out
     (record,) = load_records_of(root, "improve")
     assert record.inputs["verdict_source"] == "scorer"
     assert record.inputs["n_adjudicated"] == "10"
+
+
+def test_raters_who_disagree_on_a_code_scorer_flip_are_refused_naming_the_scorer(
+    root, tmp_path, capsys
+):
+    _register(root)
+    before = _store(tmp_path / "before", {TARGET: set(range(12)), GUARD: {30, 31}}, kind="code")
+    after = _store(tmp_path / "after", {TARGET: {0, 1}, GUARD: {30, 31}}, kind="code")
+    _label_after(after, range(2, 12), "PASS", None, "alice")
+    _label_after(after, range(2, 3), "FAIL", TARGET, "bob")
+    capsys.readouterr()
+    rc = _evaluate(root, before, after, _development(tmp_path), "--verdicts", "scorer")
+    assert rc == EXIT_DOMAIN_ERROR
+    err = capsys.readouterr().err
+    assert f"the human raters disagree about {TARGET!r} on 1 code-scorer flip(s)" in err
+    assert "judge-scored" not in err
+    assert load_records_of(root, "improve") == []
 
 
 def test_a_source_with_no_verdicts_for_the_target_is_refused_not_swapped(root, tmp_path, capsys):

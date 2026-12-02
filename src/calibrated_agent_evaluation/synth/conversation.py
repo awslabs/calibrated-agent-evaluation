@@ -37,6 +37,7 @@ from calibrated_agent_evaluation._conversation import (
     UserTurn,
 )
 from calibrated_agent_evaluation._model import replace
+from calibrated_agent_evaluation.normalize.content import as_object
 from calibrated_agent_evaluation.schema.types import Frame, Span, Trace
 from calibrated_agent_evaluation.schema.validate import validate
 from calibrated_agent_evaluation.synth.errors import ConversationError, SynthError
@@ -61,6 +62,21 @@ Simulator = Literal["strands", "agentcore"]
 
 _USER = "user"
 _AGENT = "assistant"
+
+#: The keys a reply that is prose is stored under: the shared normalizer's, and the one an
+#: outcome-only reply keeps.
+_PROSE_KEYS = frozenset({"answer", "text"})
+
+# How a runtime session's stop ended, as the Runtime executor's ``end_conversation`` returns it,
+# and the sentence a failed conversation's error ends with. Any other return adds nothing.
+_SESSION_ENDS: Mapping[str, str] = {
+    "stopped": "The conversation's runtime session was stopped.",
+    "already_gone": "The conversation's runtime session had already ended, so none was stopped.",
+    "failed": (
+        "Stopping the conversation's runtime session failed, so it may stay billed until its idle "
+        "timeout; the stop is tried once more when the run closes."
+    ),
+}
 
 _log = logging.getLogger(__name__)
 
@@ -123,9 +139,12 @@ def drive_conversation(
         opening: The first customer message.
         max_turns: The most agent turns, at least 1.
         on_end: Called once when the conversation ends, fails or is interrupted. When the
-            conversation failed, an error from the hook is logged and added to the failure's
-            notes, and the failure is raised; after a finished conversation the hook's error
-            is raised.
+            conversation failed, the failure is raised: an error from the hook is logged and
+            added to the failure's notes, and a hook that returns how a runtime session's stop
+            ended (``"stopped"``, ``"already_gone"`` or ``"failed"``, as the Runtime executor's
+            ``end_conversation`` does) has the failure's message say so. After a finished
+            conversation, an error from the hook is logged as a warning and the conversation is
+            kept.
 
     Returns:
         The history (both sides, in order) and the stop reason. A user who stops with a last
@@ -179,12 +198,14 @@ def _end_after_failure(
     """Run the end hook while ``primary`` propagates, without letting the hook's error replace it.
 
     The conversation's own failure is what the user must see; a hook that also fails (a session
-    stop that cannot reach AWS) is logged and attached to it as a note.
+    stop that cannot reach AWS) is logged and attached to it as a note. A hook that returns how
+    the conversation's runtime session was stopped has the failure's message end with it, so the
+    user knows whether the session was left open.
     """
     if on_end is None:
         return
     try:
-        on_end()
+        ended = on_end()
     except Exception as hook_exc:  # noqa: BLE001 - reported on the primary error, which is re-raised
         note = (
             f"ending conversation {conversation_id!r} after the failure also failed: "
@@ -192,6 +213,22 @@ def _end_after_failure(
         )
         _log.warning("%s", note)
         primary.add_note(note)
+        return
+    sentence = _SESSION_ENDS.get(ended) if isinstance(ended, str) else None
+    if sentence is not None:
+        _end_message_with(primary, sentence)
+
+
+def _end_message_with(primary: BaseException, sentence: str) -> None:
+    """End a conversation failure's message with ``sentence``; any other error gets it as a note.
+
+    The message is what the CLI prints, so what happened to the session is said there.
+    """
+    if isinstance(primary, ConversationError) and len(primary.args) == 1:
+        message = str(primary.args[0]).rstrip().rstrip(".")
+        primary.args = (f"{message}. {sentence}",)
+        return
+    primary.add_note(sentence)
 
 
 def _end_after_success(on_end: Callable[[], object] | None, conversation_id: str) -> None:
@@ -229,11 +266,12 @@ def run_simulated_conversation(
     Args:
         user: The simulated user.
         agent_turn: Runs one agent turn and returns its trace; the reply is read off the trace's
-            text output.
+            output with :func:`reply_text`.
         conversation_id: Names the conversation.
         opening: The first customer message.
         max_turns: The most agent turns, at least 1.
-        on_end: Called once when the conversation ends, fails or is interrupted.
+        on_end: Called once when the conversation ends, fails or is interrupted, as for
+            :func:`drive_conversation`.
 
     Returns:
         The finished run.
@@ -328,8 +366,10 @@ def assemble_conversation_trace(
         frame=frame,
         ownership="probed" if probed else "owned",
         input=conversation_input,
-        # The agent's last reply, not a customer's goodbye that may follow it.
-        output={"text": next(m["text"] for m in reversed(run.transcript) if m["role"] == _AGENT)},
+        # The agent's last reply, not a customer's goodbye that may follow it, decoded from the
+        # text it sent as ingest decodes a reply, so a JSON object reply is stored as that object,
+        # as a single-turn run stores it.
+        output=as_object(next(m["text"] for m in reversed(run.transcript) if m["role"] == _AGENT)),
         taxonomy_cell=dict(taxonomy_cell),
         spans=spans,
         captured_at=first.captured_at,
@@ -357,20 +397,30 @@ def conversation_trace_id(
 
 
 def reply_text(trace: Trace) -> str:
-    """The agent's reply for one turn, read off its trace's text output.
+    """The agent's reply for one turn as the text it sent, read back off its trace's output.
 
-    The normalized output is a dict whose shape depends on what the agent emitted, so every string
-    value is joined in key order rather than one key being assumed. An output with no text is
-    refused: the simulated user would otherwise answer an empty message.
+    An executor stores a reply decoded by the shared normalizer: prose under one key (``answer``,
+    or ``text`` for an outcome-only reply), and a reply that was a JSON object as that object.
+    Prose comes back as written. An object comes back as its JSON, every key kept, so the
+    transcript and the simulated user see what the agent sent, and decoding the text again gives
+    the object a single-turn run of the same reply stores. An output with no text is refused: the
+    simulated user would otherwise answer an empty message.
 
     Raises:
         SynthError: The trace carries no text output.
     """
-    texts = [str(value) for _key, value in sorted(trace.output.items()) if isinstance(value, str)]
-    text = "\n".join(t for t in texts if t.strip())
+    output = trace.output
+    if len(output) == 1:
+        [(key, value)] = output.items()
+        if key in _PROSE_KEYS and isinstance(value, str):
+            return _non_empty(value, trace.trace_id)
+    return _non_empty(json.dumps(output, ensure_ascii=False) if output else "", trace.trace_id)
+
+
+def _non_empty(text: str, trace_id: str) -> str:
     if not text.strip():
         raise SynthError(
-            f"the agent's turn on trace {trace.trace_id!r} carried no text output, so the "
+            f"the agent's turn on trace {trace_id!r} carried no text output, so the "
             "conversation cannot continue"
         )
     return text

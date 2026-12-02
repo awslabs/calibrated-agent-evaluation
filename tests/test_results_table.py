@@ -42,8 +42,10 @@ from calibrated_agent_evaluation.dumpload import (
     write_results_csv,
 )
 from calibrated_agent_evaluation.run import (
+    ModeGate,
     ModeKey,
     RunGateDecision,
+    RunRecord,
     RunReport,
     TrendPoint,
     run_record_of,
@@ -261,6 +263,120 @@ def test_run_record_of_keeps_the_gate_threshold_and_trend() -> None:
     assert (corrected.estimand, corrected.slice, corrected.seed) == ("corrected_rate", "refund", 2)
     # The raw rate is a closed-form Wilson interval: no seed, and it sits on the next row.
     assert (raw.estimand, raw.slice, raw.seed) == ("raw_rate", "refund", None)
+
+
+def _gated_run(*modes: ModeGate) -> RunRecord:
+    """A run record like one from `run --verdicts scorer`: gate bounds, no trend, no drift."""
+    report = RunReport(
+        run_id="r-scorer",
+        mode="ci",
+        trend=(),
+        gate=RunGateDecision(
+            passed=all(m.passed for m in modes),
+            failing_modes=tuple(m.mode for m in modes if not m.passed),
+            threshold=0.8,
+            n_modes=len(modes),
+            modes=modes,
+        ),
+    )
+    return run_record_of(report, inputs={"verdicts": "scorer"})
+
+
+def test_results_exports_a_row_per_gate_mode_of_a_run_record(tmp_path: Path) -> None:
+    """A run's gate decision is in the results table: one row per gated mode, carrying the pass
+    rate, its lower bound (the number the gate compares) and the bar that mode had to clear."""
+    refund = ModeGate(
+        mode=ModeKey(failure_type="wrong_code"),
+        n_total=40,
+        n_fail=2,
+        lower_bound=0.85,
+        threshold=0.8,
+        passed=True,
+    )
+    payout = ModeGate(
+        mode=ModeKey(failure_type="over_refund", agent="payout"),
+        n_total=20,
+        n_fail=5,
+        lower_bound=0.56,
+        threshold=0.9,
+        passed=False,
+    )
+    record = _gated_run(refund, payout)
+    first, second = results_table([record])
+    assert (first.estimand, first.slice, first.source) == (
+        "gate_pass_rate",
+        "wrong_code",
+        "run:r-scorer",
+    )
+    assert (first.point, first.lo, first.hi, first.n) == (38 / 40, 0.85, 1.0, 40)
+    assert (first.sided, first.level, first.method) == ("lower", 0.95, METHOD_WILSON)
+    assert first.refusal_reason is None
+    assert first.provenance.thresholds == {"gate": 0.8}
+    assert (second.slice, second.point, second.lo) == ("payout/over_refund", 0.75, 0.56)
+    # A per-mode bar is the one that mode was gated against, not the run's default.
+    assert second.provenance.thresholds == {"gate": 0.9}
+
+    out = tmp_path / "results.csv"
+    assert write_results_csv([record], out) == 2
+    with out.open(encoding="utf-8", newline="") as f:
+        rows = list(csv.DictReader(f))
+    assert [(r["estimand"], r["slice"], r["lo"], r["thresholds"]) for r in rows] == [
+        ("gate_pass_rate", "wrong_code", "0.85", '{"gate": 0.8}'),
+        ("gate_pass_rate", "payout/over_refund", "0.56", '{"gate": 0.9}'),
+    ]
+
+
+def _refund_gate(**counts: int) -> ModeGate:
+    fields = {"n_total": 40, "n_fail": 2, **counts}
+    return ModeGate(
+        mode=ModeKey(failure_type="wrong_code", agent="payout"),
+        lower_bound=0.85,
+        threshold=0.8,
+        passed=True,
+        **fields,
+    )
+
+
+@pytest.mark.parametrize(
+    ("counts", "named"),
+    [
+        ({"n_total": 0, "n_fail": 0}, "n_total=0"),
+        ({"n_fail": -1}, "n_fail=-1"),
+        ({"n_fail": 41}, "n_fail=41, outside 0 to its n_total=40"),
+    ],
+)
+def test_a_gated_mode_with_impossible_counts_is_refused(counts: dict[str, int], named: str) -> None:
+    from calibrated_agent_evaluation.run import RunError
+
+    with pytest.raises(RunError) as refused:
+        _refund_gate(**counts)
+    assert "gated mode 'payout/wrong_code'" in str(refused.value)
+    assert named in str(refused.value)
+
+
+def test_a_stored_run_record_whose_gated_mode_has_no_verdicts_is_refused_when_read(
+    tmp_path: Path,
+) -> None:
+    from calibrated_agent_evaluation.run import RunStoreError, dump_run_records, load_run_records
+
+    record = _gated_run(_refund_gate())
+    # Written as a record whose gated mode lost its verdict count, which no gate writes.
+    damaged_gate = _refund_gate().model_copy(update={"n_total": 0, "n_fail": 0})
+    dump_run_records([record.model_copy(update={"gate_modes": (damaged_gate,)})], tmp_path)
+
+    with pytest.raises(RunStoreError) as refused:
+        load_run_records(tmp_path)
+
+    message = str(refused.value)
+    assert str(tmp_path) in message
+    assert "RunRecord(run_id='r-scorer') gate_modes" in message
+    assert "gated mode 'payout/wrong_code' has n_total=0" in message
+    assert "run `calibrated-agent-evaluation run` again" in message
+
+
+def test_a_run_record_with_no_gate_exports_no_gate_rows() -> None:
+    report = RunReport(run_id="r-cadence", mode="cadence", trend=())
+    assert results_table([run_record_of(report, inputs={"labels": "0"})]) == []
 
 
 def test_run_record_of_refuses_empty_inputs() -> None:

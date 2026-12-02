@@ -5,7 +5,9 @@
 
 from __future__ import annotations
 
+import dataclasses
 from collections.abc import Iterator
+from datetime import datetime, timedelta
 from typing import Any
 
 import pytest
@@ -132,36 +134,44 @@ def test_a_mixed_session_trace_is_refused_naming_both_ids() -> None:
     assert "s-2" in pulled.error
 
 
-def test_rekey_collapses_a_mixed_session_trace_and_records_it() -> None:
+def test_rekey_keeps_the_trace_id_and_sets_the_runtime_session_and_records_it() -> None:
     src = _source(
         _FakeReader([_raw("t-1", session_ids=("s-1", "s-2"), runtime="rt-9")]),
         _cfg(rekey_sessions=True),
     )
     (pulled,) = list(src.pull())
-    assert pulled.source_id == "rt-9"
+    assert pulled.source_id == "t-1"
+    assert pulled.session_id == "rt-9"
     assert pulled.otlp is not None
     assert src.rekeyed == [("t-1", "rt-9")]
 
 
-def test_two_mixed_session_traces_rekeying_to_one_id_refuse_rather_than_overwrite() -> None:
-    # Both collapse to runtime session "rt-9"; storing both under one id would silently drop one,
-    # so the second is refused (with its own error) rather than overwriting the first.
+def test_two_mixed_session_turns_of_one_runtime_session_are_both_delivered() -> None:
+    # Two turns of one runtime session: each keeps its own trace id, so neither overwrites the
+    # other, and both carry the session they share.
     src = _source(
         _FakeReader(
             [
-                _raw("t-1", session_ids=("s-1", "s-2"), runtime="rt-9"),
-                _raw("t-2", session_ids=("s-3", "s-4"), runtime="rt-9"),
+                _raw("t-1", session_ids=("s-1", "rt-9"), runtime="rt-9"),
+                _raw("t-2", session_ids=("s-2", "rt-9"), runtime="rt-9"),
             ]
         ),
         _cfg(rekey_sessions=True),
     )
     first, second = list(src.pull())
-    assert first.source_id == "rt-9"
-    assert first.otlp is not None
-    assert second.otlp is None
-    assert second.error is not None
-    assert "overwrite" in second.error
-    assert src.rekeyed == [("t-1", "rt-9")]
+    assert (first.source_id, first.session_id, first.error) == ("t-1", "rt-9", None)
+    assert (second.source_id, second.session_id, second.error) == ("t-2", "rt-9", None)
+    assert src.rekeyed == [("t-1", "rt-9"), ("t-2", "rt-9")]
+
+
+def test_a_trace_the_reader_could_not_read_whole_is_named_and_not_stored() -> None:
+    reason = "trace 't-1' started before the read began"
+    cut = dataclasses.replace(_raw("t-1"), incomplete=reason)
+
+    first, second = list(_source(_FakeReader([cut, _raw("t-2")])).pull())
+
+    assert (first.source_id, first.otlp, first.error) == ("t-1", None, reason)
+    assert second.otlp is not None
 
 
 def test_a_trace_missing_its_content_is_refused_not_emptied() -> None:
@@ -174,6 +184,174 @@ def test_a_trace_missing_its_content_is_refused_not_emptied() -> None:
     (pulled,) = list(_source(_FakeReader([no_content])).pull())
     assert pulled.otlp is None
     assert pulled.error is not None
+
+
+# --- a window read soon after it ends ---------------------------------------------------------
+# With the settle lag lowered, the first read comes before the window's telemetry has all landed,
+# so one read cannot tell an empty window from one whose traces are still arriving.
+
+_ENDED = datetime.fromisoformat(_PAST.end)
+
+
+class _Clock:
+    """A fake wall clock whose ``sleep`` advances time, so a re-read loop makes progress."""
+
+    def __init__(self, start: datetime) -> None:
+        self.t = start
+        self.slept: list[float] = []
+
+    def now(self) -> datetime:
+        return self.t
+
+    def sleep(self, seconds: float) -> None:
+        self.slept.append(seconds)
+        self.t += timedelta(seconds=seconds)
+
+
+class _Reads:
+    """A reader whose reads return each given result in turn, then the last one again."""
+
+    def __init__(self, *reads: list[RawTrace]) -> None:
+        self._reads = list(reads)
+        self.count = 0
+
+    def read_traces(self) -> Iterator[RawTrace]:
+        result = self._reads[min(self.count, len(self._reads) - 1)]
+        self.count += 1
+        yield from result
+
+    def read_scores(self) -> Iterator[dict]:
+        return iter(())
+
+
+def _young(lag: float = 30) -> tuple[_Clock, SettlePolicy]:
+    """A clock at the window's end plus a lowered lag, and the policy that reads on it."""
+    clock = _Clock(_ENDED + timedelta(seconds=lag))
+    return clock, SettlePolicy(lag_seconds=lag, now=clock.now, sleep=clock.sleep)
+
+
+def test_a_young_window_whose_first_read_is_empty_is_read_again_until_its_traces_arrive() -> None:
+    clock, settle = _young()
+    reader = _Reads([], [_raw("t-1")])
+
+    pulled = list(_source(reader, settle=settle).pull())
+
+    assert [p.source_id for p in pulled] == ["t-1"]
+    assert pulled[0].otlp is not None
+    # Empty, then the trace on two reads in a row, which says it has stopped arriving.
+    assert reader.count == 3
+    assert clock.slept
+
+
+def test_a_young_window_that_stays_empty_reports_no_trace_and_says_it_was_young() -> None:
+    clock, settle = _young()
+    reader = _Reads([])
+    source = _source(reader, settle=settle)
+
+    assert list(source.pull()) == []
+
+    # Read again until the window was old enough for one read to be final, then taken as final.
+    assert clock.t == _ENDED + timedelta(seconds=300)
+    note = source.young_note or ""
+    assert "first read 30s after it ended" in note
+    assert "no trace" in note
+    assert "--runtime" in note
+    # The window is final now, so the advice names no time that has already passed.
+    assert "again now" in note
+
+
+def test_the_re_reads_of_a_young_window_back_off() -> None:
+    clock, settle = _young()
+
+    list(_source(_Reads([]), settle=settle).pull())
+
+    # Each read is a billed scan: the waits double up to a minute, and end at the final age.
+    assert clock.slept == [10, 20, 40, 60, 60, 60, 20]
+
+
+def test_a_young_window_still_changing_when_its_re_reads_stop_is_stored_as_read() -> None:
+    _, settle = _young()
+
+    class _Growing(_Reads):
+        def read_traces(self) -> Iterator[RawTrace]:
+            self.count += 1
+            yield from (_raw(f"t-{n}") for n in range(self.count))
+
+    source = _source(_Growing(), settle=settle)
+    pulled = list(source.pull())
+
+    assert pulled
+    assert all(p.otlp is not None for p in pulled)
+    assert "still changing" in (source.young_note or "")
+
+
+def test_a_young_trace_whose_content_has_not_landed_is_read_again() -> None:
+    _, settle = _young()
+    without_content = RawTrace(
+        trace_id="t-1",
+        span_records=_raw("t-1").span_records,
+        log_records=[],
+        session_ids=("s-1",),
+    )
+    reader = _Reads([without_content], [_raw("t-1")])
+
+    (pulled,) = list(_source(reader, settle=settle).pull())
+
+    assert pulled.otlp is not None
+    assert reader.count == 3
+
+
+def test_a_young_trace_with_no_agent_span_yet_is_read_again() -> None:
+    _, settle = _young()
+    no_agent_yet = RawTrace(
+        trace_id="t-1",
+        span_records=[_chat_span("sp-c", "sp-1")],
+        log_records=_raw("t-1").log_records,
+        session_ids=("s-1",),
+    )
+    reader = _Reads([no_agent_yet], [_raw("t-1")])
+
+    (pulled,) = list(_source(reader, settle=settle).pull())
+
+    assert pulled.otlp is not None
+    assert reader.count == 3
+
+
+def test_a_trace_still_incomplete_when_the_re_reads_stop_is_named_and_the_rest_stored() -> None:
+    _, settle = _young()
+    # One run cut off for good: its content never arrives. The window's other run is whole.
+    without_content = RawTrace(
+        trace_id="t-1", span_records=_raw("t-1").span_records, log_records=[], session_ids=()
+    )
+
+    cut, whole = list(_source(_Reads([without_content, _raw("t-2")]), settle=settle).pull())
+
+    assert cut.source_id == "t-1"
+    assert cut.otlp is None
+    assert "'t-1' came back without its content" in (cut.error or "")
+    assert whole.otlp is not None
+
+
+def test_a_re_read_that_stops_early_names_the_time_the_window_becomes_final() -> None:
+    clock = _Clock(_ENDED + timedelta(seconds=30))
+    settle = SettlePolicy(lag_seconds=30, reread_seconds=60, now=clock.now, sleep=clock.sleep)
+    source = _source(_Reads([]), settle=settle)
+
+    list(source.pull())
+
+    final_at = _ENDED + timedelta(seconds=300)
+    assert final_at > clock.now()
+    assert f"after {final_at.isoformat()}" in (source.young_note or "")
+
+
+def test_a_window_old_enough_to_be_final_is_read_once_even_when_empty() -> None:
+    clock = _Clock(_ENDED + timedelta(seconds=301))
+    reader = _Reads([], [_raw("t-1")])
+    settle = SettlePolicy(lag_seconds=30, now=clock.now, sleep=clock.sleep)
+
+    assert list(_source(reader, settle=settle).pull()) == []
+    assert reader.count == 1
+    assert clock.slept == []
 
 
 def test_a_window_too_recent_to_settle_is_refused() -> None:

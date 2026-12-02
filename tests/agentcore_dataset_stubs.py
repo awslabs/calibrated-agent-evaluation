@@ -80,10 +80,13 @@ def close_all() -> None:
 class Account:
     """Guarded clients for one region with a stubbed control plane.
 
-    ``fail`` maps an operation name to the transport error it raises.
+    ``fail`` maps an operation name to the transport error, or the Ctrl-C, it raises. The stub
+    takes only a queued call, so queue that call's answer too; the failure comes before it.
     """
 
-    def __init__(self, *, region: str | None = REGION, fail: dict[str, Exception] | None = None):
+    def __init__(
+        self, *, region: str | None = REGION, fail: dict[str, BaseException] | None = None
+    ):
         session = boto3.Session(
             region_name=region, aws_access_key_id="testing", aws_secret_access_key="testing"
         )
@@ -119,7 +122,19 @@ class Account:
             response["nextToken"] = next_token
         return self.respond("list_datasets", response)
 
-    def existing(self, *, schema: str = PREDEFINED, dataset_id: str = DATASET_ID) -> Account:
+    def existing(
+        self,
+        *,
+        schema: str = PREDEFINED,
+        dataset_id: str = DATASET_ID,
+        status: str = "ACTIVE",
+        draft: str = "UNMODIFIED",
+        count: int = 2,
+    ) -> Account:
+        """The dataset's ``ListDatasets`` summary; ``draft`` and ``count`` describe its draft.
+
+        The defaults are a draft that matches a two-example newest version, as ``versions`` lists.
+        """
         return self.respond(
             "list_datasets",
             {
@@ -128,9 +143,10 @@ class Account:
                         "datasetArn": ARN,
                         "datasetId": dataset_id,
                         "datasetName": NAME,
-                        "status": "ACTIVE",
+                        "status": status,
+                        "draftStatus": draft,
                         "schemaType": schema,
-                        "exampleCount": 2,
+                        "exampleCount": count,
                         "createdAt": WHEN,
                         "updatedAt": WHEN,
                     }
@@ -138,12 +154,13 @@ class Account:
             },
         )
 
-    def versions(self, *numbers: int) -> Account:
+    def versions(self, *numbers: int, count: int = 2) -> Account:
+        """``ListDatasetVersions`` listing ``numbers``, each holding ``count`` examples."""
         return self.respond(
             "list_dataset_versions",
             {
                 "versions": [
-                    {"datasetVersion": str(n), "exampleCount": 2, "createdAt": WHEN}
+                    {"datasetVersion": str(n), "exampleCount": count, "createdAt": WHEN}
                     for n in numbers
                 ]
             },

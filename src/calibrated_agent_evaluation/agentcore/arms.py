@@ -33,6 +33,10 @@ from calibrated_agent_evaluation.agentcore.errors import (
     AgentCoreArmsReadChanged,
     AgentCoreMixedArm,
 )
+from calibrated_agent_evaluation.agentcore.span_groups import (
+    SHARED_SPANS_GROUP,
+    is_invocation_span,
+)
 from calibrated_agent_evaluation.normalize.otlp_json import attributes, iter_spans
 
 if TYPE_CHECKING:
@@ -59,9 +63,6 @@ ARM_ARN_ATTRIBUTE = "aws.agentcore.gateway.routing_experiment_arn"
 ARM_VARIANT_ATTRIBUTE = "aws.agentcore.gateway.routing_experiment_variant_name"
 
 _ARMS: frozenset[str] = frozenset({"C", "T1"})
-_SERVER_KINDS: frozenset[object] = frozenset({"SERVER", "SPAN_KIND_SERVER", 2})
-_INVOCATIONS_ROUTE = "/invocations"
-_SPANS_LOG_GROUP = "aws/spans"
 _GATEWAY_CAUSE = (
     "Only agents built on BedrockAgentCoreApp and invoked through a Gateway that routes the A/B "
     "test carry them"
@@ -100,9 +101,8 @@ def runtime_session_id(otlp_trace: Mapping[str, Any]) -> str | None:
     """
     found: set[str] = set()
     for span in iter_spans(dict(otlp_trace)):
-        attrs = attributes(span)
-        if span.get("kind") in _SERVER_KINDS and attrs.get("http.route") == _INVOCATIONS_ROUTE:
-            session = _session_id(attrs)
+        if is_invocation_span(span):
+            session = _session_id(attributes(span))
             if session is not None:
                 found.add(session)
     if len(found) > 1:
@@ -142,13 +142,11 @@ class KeptTrace:
 
     trace_id: str
     session_ids: tuple[str, ...]
-    rekey_target: str
     spans_total: int
     spans_stamped: int
     spans_half_stamped: int
     log_groups: tuple[str, ...] = ()
     content_missing: bool = False
-    experiment_arns: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -308,7 +306,7 @@ def _assign_one(
     }
     if len(base["otlp_trace_ids"]) > 1:
         # One delivery holding spans of several traces is several traces under one source id.
-        return _shared(source_id, "repeated-source-id", _kept_by_trace(source_id, otlp), ctx), spans
+        return _shared(source_id, _kept_by_trace(source_id, otlp), ctx), spans
 
     def refused(
         reason: str, *, arn: str | None = None, session: str | None = None
@@ -394,17 +392,11 @@ def _assign_one(
     ), spans
 
 
-def _shared(
-    source_id: str,
-    kind: Literal["repeated-source-id", "rekey-collision"],
-    traces: Sequence[KeptTrace],
-    ctx: _Context,
-) -> ArmAssignment:
+def _shared(source_id: str, traces: Sequence[KeptTrace], ctx: _Context) -> ArmAssignment:
     ids = sorted({t.trace_id for t in traces})
     error = AgentCoreArmSourceIdRepeated(
-        f"{len(ids)} traces arrived under source id {source_id!r} ({', '.join(ids)})"
-        + (", re-keyed to one runtime session" if kind == "rekey-collision" else "")
-        + "; none of them can be assigned"
+        f"{len(ids)} traces arrived under source id {source_id!r} ({', '.join(ids)}); none of "
+        "them can be assigned"
     )
     return ctx.assignment(
         source_id,
@@ -412,7 +404,7 @@ def _shared(
         otlp_trace_ids=tuple(ids),
         runtime_session_id=None,
         span_session_ids=tuple(sorted({s for t in traces for s in t.session_ids})),
-        shared_id=kind,
+        shared_id="repeated-source-id",
         experiment_arn=None,
         variant=None,
         spans_total=sum(t.spans_total for t in traces),
@@ -434,27 +426,12 @@ def _kept_by_trace(source_id: str, otlp: Mapping[str, Any] | None) -> list[KeptT
         KeptTrace(
             trace_id=trace_id,
             session_ids=tuple(sorted({s for sp in spans if (s := _session_id(sp.attrs))})),
-            rekey_target=source_id,
             spans_total=len(spans),
             spans_stamped=sum(s.stamp == "stamped" for s in spans),
             spans_half_stamped=sum(s.stamp == "half" for s in spans),
-            experiment_arns=_stamped_arns(s.attrs for s in spans),
         )
         for trace_id, spans in sorted(by_trace.items())
     ]
-
-
-def _stamped_arns(span_attrs: Iterable[Mapping[str, Any]]) -> tuple[str, ...]:
-    """The experiment ARNs on the spans that carry both arm attributes, sorted."""
-    return tuple(
-        sorted(
-            {
-                str(attrs[ARM_ARN_ATTRIBUTE])
-                for attrs in span_attrs
-                if span_stamp(attrs) == "stamped"
-            }
-        )
-    )
 
 
 def _unread_note(unread: Sequence[ArmAssignment]) -> str:
@@ -521,20 +498,24 @@ def read_arms(
     window: _Window,
     omni: bool = False,
     rekey_sessions: bool = False,
-    rekey_collisions: Callable[[], Mapping[str, Sequence[KeptTrace]]] | None = None,
     contentless: Callable[[], Mapping[str, Mapping[str, Any]]] | None = None,
     applied_bundle_attribute: str | None = None,
     applied_bundle_require: Iterable[tuple[str, str]] = (),
     bundle_versions: Mapping[str, str] | None = None,
+    groups_read: Callable[[], Sequence[str]] | None = None,
 ) -> ArmRead:
     """Read which arm of ``ab_test_arn`` each trace the source delivers ran in.
 
-    The source is pulled to the end. A source id delivered more than once, and each re-key
-    collision ``rekey_collisions`` reports, is one refused assignment. Every other trace is
-    unread (delivered as an error or a normalized trace), refused for a half-stamped span,
-    unassigned (no span carries both attributes), refused (two arms, a variant other than C or
-    T1, two runtime sessions, a failed applied-bundle condition), set aside as another
-    experiment's, or assigned. A runtime session whose traces sit in two arms is then refused.
+    The source is pulled to the end. A source id delivered more than once is one refused
+    assignment. Every other trace is unread (delivered as an error or a normalized trace),
+    refused for a half-stamped span, unassigned (no span carries both attributes), refused (two
+    arms, a variant other than C or T1, two runtime sessions, a failed applied-bundle condition),
+    set aside as another experiment's, or assigned. A runtime session whose traces sit in two arms
+    is then refused.
+
+    A source that delivered no trace at all is refused for that, naming the read path and the
+    log groups ``groups_read`` gives: the window held no run of the runtime, or the read looked
+    where its spans are not, which no build of the agent explains.
 
     Args:
         source: Any trace source; for the AgentCore ingest's, the read path and re-key setting
@@ -543,9 +524,8 @@ def read_arms(
         runtime: The runtime read, recorded with the read.
         window: The read window, with ``start`` and ``end``.
         omni: Whether the source read through Omni; recorded, not used.
-        rekey_sessions: Whether the source re-keyed mixed-session traces; recorded, not used.
-        rekey_collisions: Called once after the pull: per runtime session id, every trace that
-            re-keyed to it, as :meth:`RawTraceLog.collisions` gives them.
+        rekey_sessions: Whether the source re-keyed mixed-session traces (each still delivered
+            under its own trace id); recorded, not used.
         contentless: Called once after the pull: per trace id, the spans (as an OTLP-JSON
             document with no content) of each trace the source delivered as an error because its
             message content did not come back, as :meth:`RawTraceLog.contentless` gives them. Its
@@ -555,12 +535,15 @@ def read_arms(
         applied_bundle_attribute: A span attribute that must equal the arm's bundle version.
         applied_bundle_require: ``(key, value)`` pairs every assigned trace must carry.
         bundle_versions: Each arm's bundle version id, for ``applied_bundle_attribute``.
+        groups_read: Called once after the pull when the source delivered no trace: the log
+            groups the read read, as :meth:`RawTraceLog.groups_read` gives them.
 
     Returns:
         The read: its id, one assignment per source id, and its counts.
 
     Raises:
-        AgentCoreArmsMissing: No span is stamped, or no stamped span names the audited test.
+        AgentCoreArmsMissing: The source delivered no trace, no span is stamped, or no stamped
+            span names the audited test.
         Exception: Whatever the source raises before its first trace, unchanged.
     """
     require = dict(applied_bundle_require)
@@ -587,14 +570,16 @@ def read_arms(
     groups: dict[str, list[SourceTrace]] = {}
     for delivered in source.pull():
         groups.setdefault(delivered.source_id, []).append(delivered)
-    collisions = dict(rekey_collisions()) if rekey_collisions is not None else {}
+    if not groups:
+        raise AgentCoreArmsMissing(
+            _no_trace(runtime, window, omni, tuple(groups_read()) if groups_read else ())
+        )
     stripped = dict(contentless()) if contentless is not None else {}
 
     assignments: list[ArmAssignment] = []
     stamped_arns: set[str] = set()
     stamped_total = 0
     half_traces: list[str] = []
-    consumed: set[str] = set()
 
     def note_arns(deliveries: Iterable[SourceTrace]) -> None:
         for d in deliveries:
@@ -602,19 +587,7 @@ def read_arms(
                 if span.stamp == "stamped":
                     stamped_arns.add(str(span.attrs[ARM_ARN_ATTRIBUTE]))
 
-    for session, traces in sorted(collisions.items()):
-        assignments.append(_shared(session, "rekey-collision", traces, ctx))
-        stamped_total += sum(t.spans_stamped for t in traces)
-        # Every collided turn counts, not only the one the ingest delivered under the session.
-        stamped_arns.update(a for t in traces for a in t.experiment_arns)
-        if any(t.spans_half_stamped for t in traces):
-            half_traces.append(session)
-        note_arns(groups.get(session, []))
-        consumed.add(session)
-        consumed.update(t.trace_id for t in traces)
     for source_id in sorted(groups):
-        if source_id in consumed:
-            continue
         deliveries = groups[source_id]
         if len(deliveries) > 1:
             kept = [
@@ -623,7 +596,7 @@ def read_arms(
                 if d.otlp is not None
                 for k in _kept_by_trace(source_id, d.otlp)
             ]
-            assignments.append(_shared(source_id, "repeated-source-id", kept, ctx))
+            assignments.append(_shared(source_id, kept, ctx))
             stamped_total += sum(k.spans_stamped for k in kept)
             if any(k.spans_half_stamped for k in kept):
                 half_traces.append(source_id)
@@ -672,6 +645,33 @@ def read_arms(
     )
 
 
+def _no_trace(runtime: str, window: _Window, omni: bool, groups: tuple[str, ...]) -> str:
+    """The refusal of an arms read that got no trace at all, naming where it read."""
+    named = ", ".join(groups)
+    if omni and groups:
+        # Both read paths found none: Omni, and its count of the same window through Logs
+        # Insights. Reading again without --omni would only repeat the count.
+        read = f"CloudWatch Omni read, and its Logs Insights count of log group(s) {named},"
+        then = "or read another window; both read paths found none, so another path would not"
+    elif omni:
+        read = "CloudWatch Omni read"
+        then = (
+            "then read the window again without --omni, through Logs Insights, or read another "
+            "window"
+        )
+    else:
+        read = "Logs Insights read" + (f" of log group(s) {named}" if groups else "")
+        then = (
+            "then read the window again with --omni, through CloudWatch Omni, or read another "
+            "window"
+        )
+    return (
+        f"no trace of runtime {runtime!r} was read in window {window.start} to {window.end}: the "
+        f"{read} returned none, so no arm could be read. Check that --runtime is the agent's "
+        f"service.name (<agent>.<endpoint>) and that the agent ran in the window, {then}"
+    )
+
+
 def merge_arms_read(stored: Sequence[ArmAssignment], read: ArmRead) -> tuple[ArmAssignment, ...]:
     """The assignments of ``read`` to store, given what is already stored for its test.
 
@@ -706,9 +706,9 @@ def merge_arms_read(stored: Sequence[ArmAssignment], read: ArmRead) -> tuple[Arm
 class RawTraceLog:
     """Wraps one of the trace ingest's readers: each raw trace passes through, its counts kept.
 
-    The ingest's source drops a trace it refuses for a re-key collision, so the arm read takes what
-    it needs from here: each trace's id, session ids, re-key target and span counts, and the log
-    groups its spans name.
+    The ingest's source delivers a trace whose content did not come back as an error, without its
+    spans, so the arm read takes what it needs from here: each trace's id, session ids and span
+    counts, the spans of each such trace, and the log groups the spans name.
     """
 
     def __init__(self, reader: AgentCoreReader) -> None:
@@ -717,28 +717,45 @@ class RawTraceLog:
         self._stripped: dict[str, dict[str, Any]] = {}
 
     def read_traces(self) -> Iterator[RawTrace]:
-        """Yield the wrapped reader's traces unchanged, keeping what the arm read needs."""
+        """Yield the wrapped reader's traces unchanged, keeping what the arm read needs.
+
+        A window read soon after it ends is read more than once, so each read starts afresh and
+        what is kept is the last read's. An Omni read short of Logs Insights' count raises with
+        the traces it did read, which are kept too, since a young window's source takes them.
+        """
+        from calibrated_agent_evaluation.agentcore.errors import AgentCoreCountShortfall
+
+        self.kept = []
+        self._stripped = {}
+        try:
+            for raw in self._reader.read_traces():
+                self._note(raw)
+                yield raw
+        except AgentCoreCountShortfall as exc:
+            for raw in exc.traces:
+                self._note(raw)
+            raise
+
+    def _note(self, raw: RawTrace) -> None:
         from calibrated_agent_evaluation.agentcore.adot import adot_to_otlp
         from calibrated_agent_evaluation.agentcore.errors import AgentCoreContentMissing
 
-        for raw in self._reader.read_traces():
-            kept = self._keep(raw)
-            try:
-                adot_to_otlp(raw.span_records, raw.log_records)
-            except AgentCoreContentMissing:
-                # The ingest's source refuses this trace for its content; its spans still carry
-                # the arm stamps, so they are kept, without content, for the arm read.
-                kept = replace(kept, content_missing=True)
-                self._stripped[raw.trace_id] = {
-                    "resourceSpans": [
-                        {
-                            "resource": {"attributes": {}},
-                            "scopeSpans": [{"spans": [dict(s) for s in raw.span_records]}],
-                        }
-                    ]
-                }
-            self.kept.append(kept)
-            yield raw
+        kept = self._keep(raw)
+        try:
+            adot_to_otlp(raw.span_records, raw.log_records)
+        except AgentCoreContentMissing:
+            # The ingest's source refuses this trace for its content; its spans still carry the
+            # arm stamps, so they are kept, without content, for the arm read.
+            kept = replace(kept, content_missing=True)
+            self._stripped[raw.trace_id] = {
+                "resourceSpans": [
+                    {
+                        "resource": {"attributes": {}},
+                        "scopeSpans": [{"spans": [dict(s) for s in raw.span_records]}],
+                    }
+                ]
+            }
+        self.kept.append(kept)
 
     def read_scores(self) -> Iterator[dict[str, Any]]:
         """The wrapped reader's evaluator results, unchanged."""
@@ -747,7 +764,6 @@ class RawTraceLog:
     @staticmethod
     def _keep(raw: RawTrace) -> KeptTrace:
         stamps = [span_stamp(attributes(rec)) for rec in raw.span_records]
-        arns = _stamped_arns(attributes(rec) for rec in raw.span_records)
         groups: set[str] = set()
         for rec in raw.span_records:
             names = (attributes(rec.get("resource") or {})).get("aws.log.group.names")
@@ -758,35 +774,11 @@ class RawTraceLog:
         return KeptTrace(
             trace_id=raw.trace_id,
             session_ids=tuple(sorted(set(raw.session_ids))),
-            rekey_target=raw.runtime_session_id or raw.trace_id,
             spans_total=len(stamps),
             spans_stamped=stamps.count("stamped"),
             spans_half_stamped=stamps.count("half"),
             log_groups=tuple(sorted(groups)),
-            experiment_arns=arns,
         )
-
-    def collisions(self, rekeyed: Sequence[tuple[str, str]]) -> dict[str, tuple[KeptTrace, ...]]:
-        """Per runtime session id two or more traces re-keyed to, every trace that did.
-
-        A mixed-session trace absent from ``rekeyed`` was refused by the ingest because an earlier
-        trace already took its runtime session id; the trace the ingest delivered under that id is
-        the one ``rekeyed`` maps to it. No error text is read.
-        """
-        rekeyed_ids = {old for old, _ in rekeyed}
-        delivered_under = {new: old for old, new in rekeyed}
-        by_id = {k.trace_id: k for k in self.kept}
-        out: dict[str, list[KeptTrace]] = {}
-        for kept in self.kept:
-            if len(kept.session_ids) <= 1 or kept.trace_id in rekeyed_ids:
-                continue
-            target = kept.rekey_target
-            winner = delivered_under.get(target)
-            entry = out.setdefault(target, [])
-            if winner is not None and winner in by_id and by_id[winner] not in entry:
-                entry.append(by_id[winner])
-            entry.append(kept)
-        return {t: tuple(sorted(v, key=lambda k: k.trace_id)) for t, v in out.items()}
 
     def contentless(self, rekeyed: Sequence[tuple[str, str]] = ()) -> dict[str, dict[str, Any]]:
         """Per trace id, the spans of each trace whose message content did not come back.
@@ -803,5 +795,17 @@ class RawTraceLog:
         }
 
     def groups_read(self) -> tuple[str, ...]:
-        """``aws/spans`` and the log groups the spans read so far name, sorted."""
-        return tuple(sorted({_SPANS_LOG_GROUP, *(g for k in self.kept for g in k.log_groups)}))
+        """The log groups the read reached, sorted.
+
+        The groups the wrapped reader read (``aws/spans`` and the runtime's own group, see
+        :mod:`~calibrated_agent_evaluation.agentcore.span_groups`), with any other group the spans
+        read so far name. A reader that reports none (the Omni reader) counts as ``aws/spans``.
+        """
+        read = tuple(getattr(self._reader, "groups_read", ())) or (SHARED_SPANS_GROUP,)
+        return tuple(sorted({*read, *(g for k in self.kept for g in k.log_groups)}))
+
+    @property
+    def read_note(self) -> str | None:
+        """What the wrapped reader says about the runtime groups it found, or ``None``."""
+        note = getattr(self._reader, "read_note", None)
+        return note if isinstance(note, str) else None

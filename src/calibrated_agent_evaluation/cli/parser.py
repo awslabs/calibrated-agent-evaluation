@@ -149,10 +149,17 @@ STAGE_DESCRIPTION: dict[str, str] = {
     "--request takes the pairs from a file instead.",
 }
 _IO_HELP: dict[str, str] = {
-    "dump": "write the store's traces and labels, and the local root's records, to a directory "
-    "(--judges-only: just what another store needs to score with given judges)",
-    "load": "read a dump directory back into the store and the local root's records",
+    "dump": "write the local store's traces and labels, and the local root's records, to a "
+    "directory (--judges-only: just what another store needs to score with given judges)",
+    "load": "read a dump directory back into the local store and the local root's records",
 }
+# dump and load copy the local store only: the Langfuse store can't list everything it holds.
+_LOCAL_ONLY_BACKEND_HELP = (
+    "the trace store to copy: local only (default: local). The Langfuse store can't list every "
+    "trace and label it holds, so a dump or load with --backend langfuse is refused; a "
+    "--judges-only dump, and the load of one, copy only the local root's records, so either "
+    "backend works"
+)
 # Stages that read stored traces, and so take --trace. probe reads an endpoint and improve reads a
 # request file, so the flag would be accepted and ignored there.
 _TRACE_SCOPED = frozenset({"define", "generate", "label", "cluster", "judge", "score", "run"})
@@ -243,22 +250,29 @@ def build_parser() -> argparse.ArgumentParser:
         # The global options are accepted after the subcommand too
         # (`calibrated-agent-evaluation label --backend langfuse`), so a command copied from help or
         # docs works in either position.
-        _add_global_options(sub, top_level=False)
+        _add_global_options(
+            sub,
+            top_level=False,
+            backend_help=_LOCAL_ONLY_BACKEND_HELP if command.name in IO_STAGES else None,
+        )
     return parser
 
 
-def _add_global_options(parser: argparse.ArgumentParser, *, top_level: bool) -> None:
+def _add_global_options(
+    parser: argparse.ArgumentParser, *, top_level: bool, backend_help: str | None = None
+) -> None:
     """``--backend``, ``--root`` and ``--explain``, on the top-level parser and on every subcommand.
 
     A subcommand's copy defaults to ``SUPPRESS``: argparse copies a subparser's defaults over the
     parent namespace, so a real default there would silently reset a value given before the
-    subcommand.
+    subcommand. ``backend_help`` replaces ``--backend``'s help for a command that takes only some
+    backends.
     """
     parser.add_argument(
         "--backend",
         choices=("local", "langfuse"),
         default="local" if top_level else argparse.SUPPRESS,
-        help="trace-store backend (default: local, offline)",
+        help=backend_help or "trace-store backend (default: local, offline)",
     )
     parser.add_argument(
         "--root",

@@ -347,6 +347,10 @@ def _verify_frame_propagation(traces: list[Trace], inputs: list[SynthInput]) -> 
             )
 
 
-def _call(end: Callable[[str], object], conversation_id: str) -> None:
-    """Run a conversation's end hook; what it returns (a session stop's result) is not needed."""
-    end(conversation_id)
+def _call(end: Callable[[str], object], conversation_id: str) -> object:
+    """Run a conversation's end hook and return what it returns.
+
+    The Runtime executor's hook returns how the session's stop ended, which a failed
+    conversation's error reports.
+    """
+    return end(conversation_id)

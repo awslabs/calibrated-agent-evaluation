@@ -58,10 +58,26 @@ def test_calibrated_agent_evaluation_ingest_dry_run_writes_nothing(
     out = capsys.readouterr().out
     assert code == 0
     assert "would ingest" in out
-    # nothing persisted: a fresh backend over the same store finds no traces
-    from calibrated_agent_evaluation.backends.local import LocalBackend
+    # Checked on disk before any backend is opened, since opening one creates the store file.
+    assert not (tmp_path / ".calibrated-agent-evaluation").exists()
 
-    assert LocalBackend(root=str(tmp_path / ".calibrated-agent-evaluation")).query() == []
+
+def test_a_dry_run_over_an_existing_store_reports_collisions_and_writes_nothing(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """A dry run reads a store that exists, so it still reports what a real run would refuse."""
+    monkeypatch.chdir(tmp_path)
+    source = _RAW / "strands" / "CLM-4471.otlp.json"
+    assert main(["ingest", str(source)]) == 0
+    store = tmp_path / ".calibrated-agent-evaluation" / "store.sqlite3"
+    before = store.read_bytes()
+    capsys.readouterr()
+
+    code = main(["ingest", "--dry-run", str(source)])
+
+    assert code == 0
+    assert "would ingest" in capsys.readouterr().out
+    assert store.read_bytes() == before
 
 
 # --- a degraded trace is visible in the header and refusable -----------------

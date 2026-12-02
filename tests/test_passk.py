@@ -67,3 +67,20 @@ def test_pass_at_k_refuses_no_tasks_and_an_empty_task() -> None:
         pass_at_k([], k=1)
     with pytest.raises(ScorerError):
         pass_at_k([[]], k=1)
+
+
+@pytest.mark.parametrize("resamples", [0, -5])
+def test_pass_at_k_refuses_zero_resamples(resamples: int) -> None:
+    """The bootstrap needs at least one replicate; fewer is refused naming the argument, not an
+    IndexError from an empty replicate list."""
+    with pytest.raises(ScorerError, match=f"resamples={resamples}"):
+        pass_at_k([[True, False]], k=1, resamples=resamples)
+
+
+@pytest.mark.parametrize("resamples", [2.5, 100.0, "100", True])
+def test_pass_at_k_refuses_resamples_that_are_not_a_whole_number(resamples: object) -> None:
+    """A count of replicates that is not an int is refused naming the argument, not a TypeError
+    from the bootstrap's loop."""
+    with pytest.raises(ScorerError, match=r"resamples=.* must be a whole number") as refused:
+        pass_at_k([[True, False]], k=1, resamples=resamples)  # type: ignore[arg-type]
+    assert repr(resamples) in str(refused.value)

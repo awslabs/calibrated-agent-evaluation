@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import copy
+import os
 from collections.abc import Callable, Sequence
 from types import TracebackType
 from typing import Any, Self
@@ -22,20 +23,26 @@ from botocore.exceptions import (
     TokenRetrievalError,
 )
 
-from calibrated_agent_evaluation.agentcore.errors import (
-    AgentCoreError,
-    AwsCredentialsMissing,
-    WrongAwsIdentity,
+from calibrated_agent_evaluation.agentcore.aws_messages import (
+    expired_credentials,
+    missing_profile,
+    no_credentials,
+    profile_variable,
 )
+from calibrated_agent_evaluation.agentcore.errors import AgentCoreError, WrongAwsIdentity
 from calibrated_agent_evaluation.agentcore.guards import BilledCallBudget
 
 __all__ = [
     "DEFAULT_CLIENT_CONFIG",
+    "GLOBAL_STS_REGION",
     "AwsClients",
     "BeforeCallHandler",
     "caller_is_role",
     "require_role",
 ]
+
+GLOBAL_STS_REGION = "aws-global"
+"""The region botocore resolves to the global STS endpoint, ``sts.amazonaws.com``."""
 
 # Explicit, so a dead endpoint fails in seconds and a botocore default change can't lengthen it.
 DEFAULT_CLIENT_CONFIG = Config(
@@ -95,14 +102,20 @@ class AwsClients:
     ) -> AwsClients:
         """Clients for a named profile (or the default credential chain) in ``region``.
 
-        Without ``region``, the profile's configured region is used.
+        Without ``region``, the profile's configured region is used. Without ``profile``,
+        botocore reads one from ``AWS_PROFILE`` (or ``AWS_DEFAULT_PROFILE``).
+
+        Raises:
+            AwsCredentialsMissing: The profile isn't in the AWS config; the message names it and
+                where its name came from (``--profile`` or the variable).
+            AgentCoreError: The profile can't be opened.
         """
         try:
             session = boto3.Session(profile_name=profile, region_name=region)
         except ProfileNotFound as exc:
-            raise AwsCredentialsMissing(
-                f"AWS profile {profile!r} doesn't exist; set AWS_PROFILE or pass --profile"
-            ) from exc
+            name = str(exc.kwargs.get("profile") or profile)
+            source = "--profile" if profile is not None else profile_variable(name, os.environ)
+            raise missing_profile(name, source) from exc
         except BotoCoreError as exc:
             raise AgentCoreError(f"could not open AWS profile {profile!r}: {exc}") from exc
         return cls(session, handlers=handlers, config=config)
@@ -179,16 +192,20 @@ class AwsClients:
         self._clients[key] = built
         return built
 
-    def caller_identity(self) -> str:
-        """The caller's ARN, which also proves credentials resolve before any other call."""
+    def caller_identity(self, *, region: str | None = None) -> str:
+        """The caller's ARN, which also proves credentials resolve before any other call.
+
+        Args:
+            region: Ask STS in this region instead of this set's, such as
+                :data:`GLOBAL_STS_REGION` for the global endpoint, which answers whatever regions
+                the account has enabled.
+        """
         try:
-            identity = self.client("sts").get_caller_identity()  # pyright: ignore[reportAttributeAccessIssue]
+            identity = self.client("sts", region=region).get_caller_identity()  # pyright: ignore[reportAttributeAccessIssue]
         except NoCredentialsError as exc:
-            raise AwsCredentialsMissing(
-                "no AWS credentials found; set AWS_PROFILE or pass --profile"
-            ) from exc
+            raise no_credentials() from exc
         except (SSOError, TokenRetrievalError) as exc:
-            raise AwsCredentialsMissing(_REFRESH.format(exc=exc)) from exc
+            raise expired_credentials(exc) from exc
         except BotoCoreError as exc:
             raise AgentCoreError(f"could not confirm the AWS identity: {exc}") from exc
         except ClientError as exc:
@@ -197,7 +214,7 @@ class AwsClients:
             # `calibrated-agent-evaluation doctor --agentcore`.
             code = str(exc.response.get("Error", {}).get("Code", ""))
             if code in _EXPIRED_OR_INVALID:
-                raise AwsCredentialsMissing(_REFRESH.format(exc=exc)) from exc
+                raise expired_credentials(exc) from exc
             raise AgentCoreError(f"could not confirm the AWS identity: {exc}") from exc
         return str(identity["Arn"])
 
@@ -209,10 +226,6 @@ _EXPIRED_OR_INVALID = frozenset(
         "InvalidClientTokenId",
         "UnrecognizedClientException",
     }
-)
-_REFRESH = (
-    "the AWS credentials are expired or invalid ({exc}); refresh them (for an SSO profile, "
-    "`aws sso login --profile <name>`) and run again"
 )
 
 

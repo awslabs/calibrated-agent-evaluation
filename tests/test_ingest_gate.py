@@ -18,6 +18,8 @@ from calibrated_agent_evaluation.ingest import (
     IngestResult,
     contentless_node_count,
     run_ingest,
+    source_agent_content_span_count,
+    source_agent_span_count,
     source_content_span_count,
     source_signals,
     verify_no_silent_loss,
@@ -110,6 +112,31 @@ def test_refuses_when_source_has_tool_spans_but_trace_recovered_none() -> None:
     trace = _trace(tool_calls=[])
     with pytest.raises(IngestError, match="0 tool calls"):
         verify_no_silent_loss(source_tool_span_count=3, dup_span_names=[], trace=trace)
+
+
+def test_a_tool_loss_with_no_agent_span_in_the_source_names_the_missing_agent_spans() -> None:
+    """Tool spans with no agent span to hang them on is a cut-off run, not an adapter mismatch."""
+    trace = _trace(tool_calls=[])
+    with pytest.raises(IngestError) as refused:
+        verify_no_silent_loss(
+            source_tool_span_count=3, dup_span_names=[], trace=trace, source_agent_spans=0
+        )
+    reason = str(refused.value)
+    assert "no agent span" in reason
+    assert "cut off" in reason
+    assert "adapter/parent-linking mismatch" not in reason
+
+
+def test_source_agent_span_count_counts_agent_spans_not_tools_or_chats() -> None:
+    otlp = _otlp(
+        [
+            _span("a", "invoke_agent", agent="orchestrator"),
+            _span("b", "execute_tool", tool="lookup"),
+            _span("c", "chat"),
+        ]
+    )
+    assert source_agent_span_count(otlp) == 1
+    assert source_agent_span_count(_otlp([_span("b", "execute_tool", tool="lookup")])) == 0
 
 
 def test_allows_genuine_zero_tool_agent() -> None:
@@ -280,6 +307,87 @@ def test_source_content_span_count_reads_registered_vendor_placements() -> None:
     )
 
     assert source_content_span_count(_otlp([traceloop])) == 1
+
+
+# --- the agent's own messages ----------------------------------------------------------
+# Tool arguments are content too, so a trace whose every agent message was lost while its tools kept
+# their arguments passed the content gate as `owned`, with an empty input and output on the trace.
+
+
+def _strands_run(agent_messages: str | None) -> dict[str, Any]:
+    """A Strands-scoped run: one agent, and one tool whose arguments ride a legacy event."""
+    agent = _span("a", "invoke_agent", agent="orderbot")
+    if agent_messages is not None:
+        _with_attr(agent, "gen_ai.input.messages", agent_messages)
+    tool = _span("t", "execute_tool", tool="lookup_order")
+    tool["parentSpanId"] = "a"
+    tool["events"] = [
+        {
+            "name": "gen_ai.tool.message",
+            "attributes": [{"key": "content", "value": {"stringValue": '{"order_id": "Q-1"}'}}],
+        }
+    ]
+    return {
+        "resourceSpans": [
+            {
+                "scopeSpans": [
+                    {"scope": {"name": "strands.telemetry.tracer"}, "spans": [agent, tool]}
+                ]
+            }
+        ]
+    }
+
+
+# The message carries its text in neither the OTel `parts` nor the Converse `content` blocks.
+_UNREAD_SHAPE = '[{"role": "user", "text": "Where is my order Q-1?"}]'
+
+
+def test_source_agent_content_span_count_counts_agent_spans_that_carry_messages() -> None:
+    assert source_agent_content_span_count(_strands_run(_UNREAD_SHAPE)) == 1
+    assert source_agent_content_span_count(_strands_run(None)) == 0
+    # The tool's arguments are content, but not the agent's.
+    assert source_content_span_count(_strands_run(None)) == 1
+
+
+def test_losing_every_agent_message_is_not_ok_because_tools_kept_args(tmp_path: Path) -> None:
+    path = tmp_path / "run.otlp.json"
+    path.write_text(json.dumps(_strands_run(_UNREAD_SHAPE)), encoding="utf-8")
+    backend = _FakeBackend()
+
+    (result,) = run_ingest([path], backend=backend).results
+
+    assert result.status == "refused"
+    assert "agent input or output" in (result.reason or "")
+    assert backend.stored == {}
+
+
+def test_a_pulled_trace_that_lost_every_agent_message_is_refused_too() -> None:
+    """The gate is shared: a foreign trace pulled from a source takes the same refusal."""
+    from calibrated_agent_evaluation.backends.base import SourceTrace
+    from calibrated_agent_evaluation.ingest import ingest_langfuse
+
+    class _Pulled:
+        def pull(self) -> Any:
+            yield SourceTrace(source_id="t-1", otlp=_strands_run(_UNREAD_SHAPE))
+
+    backend = _FakeBackend()
+    (result,) = ingest_langfuse(_Pulled(), backend=backend).results  # type: ignore[arg-type]
+
+    assert result.status == "refused"
+    assert "agent input or output" in (result.reason or "")
+    assert backend.stored == {}
+
+
+def test_a_run_whose_agent_spans_carried_no_messages_still_ingests_on_its_tools(
+    tmp_path: Path,
+) -> None:
+    """Nothing was there to lose, so tool content alone is a faithful record of this source."""
+    path = tmp_path / "run.otlp.json"
+    path.write_text(json.dumps(_strands_run(None)), encoding="utf-8")
+
+    (result,) = run_ingest([path], backend=_FakeBackend()).results
+
+    assert result.status == "ingested", result.reason
 
 
 def test_contentless_messages_source_degrades_rather_than_refusing() -> None:

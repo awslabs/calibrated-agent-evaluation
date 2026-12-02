@@ -46,6 +46,7 @@ __all__ = [
     "installed_detector",
     "parse_categories",
     "template_provenance",
+    "verified_detector",
 ]
 
 TEMPLATE_VERSION = "v0"
@@ -202,6 +203,15 @@ def installed_detector() -> str:
         return f"{_DETECTOR_DISTRIBUTION} {version(_DETECTOR_DISTRIBUTION)}"
     except PackageNotFoundError:
         return f"{_DETECTOR_DISTRIBUTION} (its version is not recorded)"
+
+
+def verified_detector() -> str:
+    """The detector package release the adapter was checked against, named as in a message.
+
+    Returns:
+        ``"strands-agents-evals <version>"``.
+    """
+    return f"{_DETECTOR_DISTRIBUTION} {_VERIFIED_VERSION}"
 
 
 def _provenance_of(template: ModuleType) -> TemplateProvenance:

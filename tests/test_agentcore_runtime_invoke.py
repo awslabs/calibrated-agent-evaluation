@@ -310,7 +310,7 @@ def test_preflight_resolves_version_authorizer_and_protocol_before_the_first_inv
     with _executor(clients, tmp_path) as executor:
         [trace] = executor.run(_task())
 
-    assert trace.output == {"text": _ANSWER}
+    assert trace.output == {"answer": _ANSWER}
     assert [call.operation for call in clients.calls] == [
         "GetAgentRuntimeEndpoint",
         "GetAgentRuntime",
@@ -356,7 +356,7 @@ def test_a_refused_preflight_is_checked_again_on_the_next_task(
             executor.run(_task())
         [trace] = executor.run(_task())
 
-    assert trace.output == {"text": _ANSWER}
+    assert trace.output == {"answer": _ANSWER}
     assert len(clients.calls_to("GetAgentRuntimeEndpoint")) == 2
     assert len(clients.calls_to("InvokeAgentRuntime")) == 1
     refused, succeeded = executor.run_records
@@ -1076,7 +1076,7 @@ def test_a_conflict_then_success_returns_a_trace_after_two_attempts(
     with _executor(clients, tmp_path, sleep=sleeps.append) as executor:
         [trace] = executor.run(_task())
 
-    assert trace.output == {"text": _ANSWER}
+    assert trace.output == {"answer": _ANSWER}
     first, second = clients.calls_to("InvokeAgentRuntime")
     assert first.params["runtimeSessionId"] == second.params["runtimeSessionId"]
     [record] = executor.run_records
