@@ -59,6 +59,8 @@ def test_a_successful_response_maps_to_a_clean_result() -> None:
     assert result.exit_code == 0
     assert result.stdout == "hi"
     assert result.timed_out is False
+    # The managed session runs under the service's own CPU and memory limits, always applied.
+    assert result.limits_applied is True
 
 
 def test_an_error_response_with_exit_zero_is_forced_to_fail() -> None:
@@ -82,6 +84,43 @@ def test_the_verdict_matches_the_local_sandbox_for_the_fixture() -> None:
         CodeInterpreterSandbox(region="us-west-2", execute=lambda *_: _ok_response())
     ).score(output, oracle, trace_id="p")
     assert local.outcome == agent.outcome == "PASS"
+
+
+def _runs_the_harness_locally(code: str, language: str, clear: bool) -> dict:
+    """A fake service that executes the program it is sent, as the real one would.
+
+    The canned ``_ok_response`` says PASS to any harness, so a test built on it can't tell a
+    scorer that works from one that scores everything PASS. This runs the harness the scorer
+    sent through the local sandbox and returns what it printed in the service's response shape.
+    """
+    result = LocalSubprocessSandbox().run_code(code, language=language, timeout_s=30)
+    return _ok_response(stdout=result.stdout, exit_code=result.exit_code)
+
+
+_RIGHT = "def add(a, b):\n    return a + b\n"
+_WRONG = "def add(a, b):\n    return a - b\n"
+_CASES = {
+    "right": (_RIGHT, "PASS"),
+    "wrong": (_WRONG, "FAIL"),
+    "forces_exit_zero": ("import os\nos._exit(0)\n" + _WRONG, "FAIL"),
+    "rebinds_exec": ("import builtins\nbuiltins.exec = lambda *a, **k: None\n" + _WRONG, "FAIL"),
+    "exits_in_an_atexit_hook": (
+        "import atexit, os\natexit.register(os._exit, 0)\n" + _WRONG,
+        "FAIL",
+    ),
+}
+
+
+@pytest.mark.parametrize(("code", "expected"), _CASES.values(), ids=_CASES.keys())
+def test_the_verdict_matches_the_local_sandbox_for_good_bad_and_forcing_candidates(
+    code: str, expected: str
+) -> None:
+    output, oracle = {"code": code}, {"tests": "assert add(2, 3) == 5\n"}
+    local = CodeExecutionScorer(LocalSubprocessSandbox()).score(output, oracle, trace_id="p")
+    agent = CodeExecutionScorer(
+        CodeInterpreterSandbox(region="us-west-2", execute=_runs_the_harness_locally)
+    ).score(output, oracle, trace_id="p")
+    assert local.outcome == agent.outcome == expected
 
 
 def test_a_zero_budget_refuses_before_any_call_is_sent() -> None:

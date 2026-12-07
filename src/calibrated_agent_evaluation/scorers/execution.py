@@ -10,9 +10,10 @@ result sets; SQL always runs locally and takes no sandbox (there is no remote-SQ
 
 Both implement the existing ``Scorer`` protocol (``lane=CI_GATE``, a ``Label`` with ``kind="code"``,
 a binary outcome and a non-empty critique) with no change to it. An *infrastructure* failure
-(sandbox cannot start, backend unreachable) is re-wrapped as ``ScorerError`` and no Label is
-returned; a program that runs and fails its tests, or a candidate query that errors, is a normal
-FAIL verdict.
+(sandbox or test runner cannot start, backend unreachable) is re-wrapped as ``ScorerError`` and no
+Label is returned; an output with nothing to run (no candidate, or code that is not Python) raises
+the ``ScorerInputError`` subclass, so a caller can leave that one trace unscored; a program that
+runs and fails its tests, or a candidate query that errors, is a normal FAIL verdict.
 """
 
 from __future__ import annotations
@@ -33,8 +34,13 @@ from calibrated_agent_evaluation.execute.sandbox import (
     SandboxBackend,
 )
 from calibrated_agent_evaluation.schema.types import Label, Outcome
+from calibrated_agent_evaluation.scorers._candidate import (
+    code_candidate,
+    no_candidate,
+    sql_candidate,
+)
 from calibrated_agent_evaluation.scorers.base import ScorerLane
-from calibrated_agent_evaluation.scorers.errors import ScorerError
+from calibrated_agent_evaluation.scorers.errors import ScorerError, ScorerInputError
 
 _DEFAULT_TIMEOUT_S = 30.0
 _DEFAULT_SQL_TIMEOUT_S = 10.0
@@ -54,27 +60,48 @@ _TIMEOUT_GRACE_S = 5.0
 # FAILs.
 _RESULT_MARKER = "__CALIBRATED_AGENT_EVALUATION_EXEC_RESULT__ "
 
-# The runner (run as a CHILD process by the harness below). Before it touches the candidate it
-# reads the tests and a fresh per-run nonce from stdin, so a candidate cannot rewrite the tests and
-# never sees the nonce on disk. It then imports the candidate under a non-``__main__`` name from its
-# own file (so an ``if __name__ == "__main__"`` block never fires and a leading ``from __future__``
-# import stays valid), runs the tests in the candidate's namespace, captures the candidate's output
-# into a bounded tail, and prints ONE nonce-tagged result record to its real stdout. The harness
-# trusts only that record; a missing or extra record, or an early exit, is a FAIL.
+# The runner (run as a CHILD process by the harness below). Before any candidate code runs it
+# binds every function it needs afterwards (``exec``, ``os.read``, ``json.dumps``, ...), so a
+# candidate that rebinds a builtin or patches a module changes nothing the runner uses. It also
+# moves stdin to a private descriptor and points descriptor 0 at /dev/null, and reads nothing from
+# it yet: the tests and the per-run nonce are still in that pipe, so the candidate's code has
+# neither in memory to rewrite or read. It imports the candidate under a non-``__main__`` name from
+# its own file (so an ``if __name__ == "__main__"`` block never fires and a leading
+# ``from __future__`` import stays valid), and captures the candidate's output into a bounded
+# tail. Only then does it read the tests and the nonce, compile the tests and run them in the
+# candidate's namespace, and write ONE nonce-tagged record to a private copy of its stdout. The
+# record starts with a one-letter verdict (``P`` or ``F``) that the runner picks by its own control
+# flow and never passes through a JSON encoder, followed by the details (error, test line, output
+# tail) encoded for the harness. The harness trusts only that record; a missing or extra record,
+# or an early exit, is a FAIL.
 #
 # This raises the bar; it is not a proof. The tests share the candidate's interpreter, so a
-# candidate can in principle reach into the runner (frames, ``gc``, patched builtins or ``__eq__``)
-# and subvert them, on either backend. The AgentCore sandbox protects the host and its credentials
-# from untrusted model output; it does not make the verdict unforgeable. The runner is a fresh
-# interpreter, so it applies the network block itself: a block in the harness would not reach it.
+# candidate that reaches into the runner (frame inspection, ``gc``, a trace hook, scanning
+# descriptors for the one the nonce waits on, or an object whose ``__eq__`` always answers
+# True) can in principle still subvert them, on either backend. The AgentCore sandbox protects
+# the host and its credentials from untrusted model output; it does not make the verdict
+# unforgeable. The runner is a fresh interpreter, so it applies the network block itself: a block
+# in the harness would not reach it.
 _RUNNER_SRC = (
     NETWORK_BLOCK_SOURCE
     + r"""
-import io, json, os, runpy, sys, traceback
+import base64, io, json, os, runpy, sys, traceback
 
 sys.path.insert(0, os.getcwd())
 
+# Bound before any candidate code runs: what the runner calls after it is these references, not the
+# names a candidate may have rebound by then.
+_exec, _compile = exec, compile
+_read, _write, _dup, _dup2, _open, _close = (
+    os.read, os.write, os.dup, os.dup2, os.open, os.close
+)
+_dumps, _b64encode = json.dumps, base64.b64encode
+_format_exc, _extract_tb = traceback.format_exc, traceback.extract_tb
+_run_path = runpy.run_path
+_BaseException = BaseException
+
 _LIMIT = 8000
+_TESTS_FILE = "_calibrated_agent_evaluation_tests.py"
 
 
 class _Tail(io.TextIOBase):
@@ -89,29 +116,97 @@ class _Tail(io.TextIOBase):
         return self._buf
 
 
+def _read_line(fd):
+    out = b""
+    while True:
+        byte = _read(fd, 1)
+        if not byte or byte == b"\n":
+            return out
+        out += byte
+
+
+def _read_exact(fd, size):
+    out = b""
+    while len(out) < size:
+        chunk = _read(fd, size - len(out))
+        if not chunk:
+            raise EOFError("the harness closed the runner's input before sending the tests")
+        out += chunk
+    return out
+
+
+def _failing_test_line(lines, tb):
+    # The innermost frame in the tests is the failing test; its source is not on disk, so the
+    # traceback can't show it. Cite it from the oracle text, numbered as the user wrote it.
+    lineno = None
+    for frame in _extract_tb(tb):
+        if frame.filename == _TESTS_FILE:
+            lineno = frame.lineno
+    if not lineno or lineno > len(lines):
+        return None
+    return "test line %d: %s" % (lineno, lines[lineno - 1].strip()[:200])
+
+
 def _main():
-    payload = json.loads(sys.stdin.buffer.read().decode("utf-8"))
-    nonce, tests = payload["nonce"], payload["tests"]
-    del payload
-    dumps = json.dumps
+    # The harness sends the tests' byte length, the tests, then the nonce line. None of it is read
+    # until the candidate has been imported: the pipe is moved to a private descriptor and
+    # descriptor 0 pointed at /dev/null, so while the candidate's code runs neither the tests
+    # nor the nonce is in this process's memory.
+    inbox = _dup(0)
+    null_in = _open(os.devnull, os.O_RDONLY)
+    _dup2(null_in, 0)
+    _close(null_in)
+    # The record leaves on a private copy of the result pipe, which a program the candidate runs
+    # does not inherit (os.dup's copy is closed on exec). The candidate's descriptors 1 and 2 point
+    # at /dev/null, so a process it leaves running holds nothing the harness reads, and what it
+    # writes there is dropped rather than buffered.
+    out_fd = _dup(1)
+    sink = _open(os.devnull, os.O_WRONLY)
+    _dup2(sink, 1)
+    _dup2(sink, 2)
+    _close(sink)
     real_out, real_err = sys.stdout, sys.stderr
     cap = _Tail()
-    passed, err = False, None
+    passed, err, test_line, ns = False, None, None, None
     sys.stdout = sys.stderr = cap
     try:
-        ns = runpy.run_path(
-            "_calibrated_agent_evaluation_solution.py",
-            run_name="_calibrated_agent_evaluation_candidate",
-        )
-        exec(compile(tests, "_calibrated_agent_evaluation_tests.py", "exec"), ns)
-        passed = True
-    except BaseException:
-        err = traceback.format_exc()
+        try:
+            ns = _run_path(
+                "_calibrated_agent_evaluation_solution.py",
+                run_name="_calibrated_agent_evaluation_candidate",
+            )
+        except _BaseException:
+            err = _format_exc()
+        # The candidate is imported. Only now are the tests and the nonce read, and the tests are
+        # compiled before they run, with the references bound above.
+        tests = _read_exact(inbox, int(_read_line(inbox))).decode("utf-8")
+        nonce = _read_line(inbox).decode("ascii", "replace")
+        lines = tuple(tests.splitlines())
+        code = _compile(tests, _TESTS_FILE, "exec")
+        del tests
+        # Set here, not before the import: the verdict is decided by the tests returning.
+        passed = False
+        if ns is not None:
+            try:
+                _exec(code, ns)
+                passed = True
+            except _BaseException:
+                err = _format_exc()
+                test_line = _failing_test_line(lines, sys.exc_info()[2])
     finally:
         sys.stdout, sys.stderr = real_out, real_err
-    record = dumps({"passed": passed, "error": err, "tail": cap.value()})
-    real_out.write(nonce + " " + record + "\n")
-    real_out.flush()
+    if not nonce:
+        # Something else read the nonce first: report nothing, so the harness sees a runner that
+        # ended without a record.
+        return
+    details = _dumps({"error": err, "test_line": test_line, "tail": cap.value()})
+    verdict = "P" if passed else "F"
+    packed = _b64encode(details.encode("utf-8")).decode("ascii")
+    # A descriptor and os.write, not a file object a candidate could have swapped for one that
+    # rewrites the line it is handed.
+    line = (nonce + " " + verdict + " " + packed + "\n").encode("ascii")
+    while line:
+        line = line[_write(out_fd, line):]
 
 
 _main()
@@ -124,40 +219,104 @@ _main()
 # delivered reliably (the managed Code Interpreter drops a kernel's stdout when it dies on a hard
 # ``os._exit``, which an in-process watchdog would have required). The nonce is generated here at
 # run time and handed to the runner over stdin only, never written to a file.
+#
+# The runner leads a session and process group of its own. The harness waits for the runner to
+# exit, never for its output pipe to close (a forked copy of the runner holds that pipe too), then
+# kills the whole group, so nothing the candidate started outlives scoring. A process that moved
+# itself into a new session of its own escapes the group kill; closing that gap takes an OS-level
+# boundary such as a cgroup. A runner that cannot be started is reported as a harness error, which
+# the scorer raises as an infrastructure failure: the candidate never ran, so there is no verdict.
 _HARNESS_TEMPLATE = r"""
-import base64, json, secrets, subprocess, sys
+import base64, json, os, secrets, signal, subprocess, sys, threading
 
 _MARKER = @@MARKER@@
 _TIMEOUT = @@TIMEOUT@@
-_TESTS = base64.b64decode(@@TESTS_B64@@).decode("utf-8")
-for _name, _b64 in (
-    ("_calibrated_agent_evaluation_solution.py", @@CODE_B64@@),
-    ("_calibrated_agent_evaluation_runner.py", @@RUNNER_B64@@),
-):
-    with open(_name, "w", encoding="utf-8") as _f:
-        _f.write(base64.b64decode(_b64).decode("utf-8"))
+# Once the runner's group is killed, how long its output may take to finish arriving. The record
+# was written before the runner exited; only a process that left the group can hold the pipe open.
+_DRAIN_S = 2.0
+_TESTS_BYTES = base64.b64decode(@@TESTS_B64@@)
+
+
+def _read_all(fd, chunks):
+    while True:
+        chunk = os.read(fd, 65536)
+        if not chunk:
+            return
+        chunks.append(chunk)
+
+
+def _kill_group(proc):
+    # The group outlives its reaped leader while any member lives, and its id is not reused until
+    # then, so this reaches what the candidate left behind and nothing else.
+    try:
+        os.killpg(proc.pid, signal.SIGKILL)
+    except ProcessLookupError:
+        pass  # nothing of the group is left
+    except (AttributeError, OSError):
+        # No process groups on this platform, or the group can't be signalled: end the runner.
+        if proc.poll() is None:
+            proc.kill()
+
 
 _nonce = secrets.token_hex(16)
 _timed_out = False
-_stdout = b""
+_start_error = None
+_chunks = []
 try:
-    _stdout = subprocess.run(
+    for _name, _b64 in (
+        ("_calibrated_agent_evaluation_solution.py", @@CODE_B64@@),
+        ("_calibrated_agent_evaluation_runner.py", @@RUNNER_B64@@),
+    ):
+        with open(_name, "w", encoding="utf-8") as _f:
+            _f.write(base64.b64decode(_b64).decode("utf-8"))
+    _runner = subprocess.Popen(
         [sys.executable, "-I", "_calibrated_agent_evaluation_runner.py"],
-        input=json.dumps({"nonce": _nonce, "tests": _TESTS}).encode("utf-8"),
-        timeout=_TIMEOUT,
-        capture_output=True,
-    ).stdout
-except subprocess.TimeoutExpired:
-    _timed_out = True
-except Exception:
-    pass
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.DEVNULL,
+        start_new_session=True,
+    )
+except Exception as _exc:
+    _start_error = "%s: %s" % (type(_exc).__name__, _exc)
 
-_result = {"passed": False, "error": None, "tail": "", "timed_out": _timed_out}
-if not _timed_out:
+if _start_error is None:
+    _reader = threading.Thread(
+        target=_read_all, args=(_runner.stdout.fileno(), _chunks), daemon=True
+    )
+    _reader.start()
+    # A runner that ended before reading its input reports no record, which reads as a FAIL below.
+    try:
+        _runner.stdin.write(
+            str(len(_TESTS_BYTES)).encode("ascii")
+            + b"\n"
+            + _TESTS_BYTES
+            + _nonce.encode("ascii")
+            + b"\n"
+        )
+    except BrokenPipeError:
+        pass
+    try:
+        _runner.stdin.close()
+    except BrokenPipeError:
+        pass
+    try:
+        _runner.wait(timeout=_TIMEOUT)
+    except subprocess.TimeoutExpired:
+        _timed_out = True
+    _kill_group(_runner)
+    _runner.wait()
+    if not _timed_out:
+        _reader.join(_DRAIN_S)
+
+_result = {
+    "passed": False, "error": None, "test_line": None, "tail": "", "timed_out": _timed_out,
+    "harness_error": _start_error,
+}
+if _start_error is None and not _timed_out:
     _tag = _nonce + " "
     _records = [
         _line[len(_tag):]
-        for _line in _stdout.decode("utf-8", "replace").splitlines()
+        for _line in b"".join(list(_chunks)).decode("utf-8", "replace").splitlines()
         if _line.startswith(_tag)
     ]
     if not _records:
@@ -166,13 +325,21 @@ if not _timed_out:
     elif len(_records) > 1:
         _result["error"] = "the runner reported more than one result; refusing to trust any"
     else:
-        try:
-            _inner = json.loads(_records[0])
-            _result["passed"] = _inner.get("passed") is True
-            _result["error"] = _inner.get("error")
-            _result["tail"] = _inner.get("tail", "")
-        except (ValueError, AttributeError):
+        _status, _, _details = _records[0].partition(" ")
+        if _status not in ("P", "F"):
             _result["error"] = "the runner's result record was malformed"
+        else:
+            # The verdict is the status letter alone; the details only explain a FAIL, so a
+            # record whose details can't be read still has its verdict.
+            _result["passed"] = _status == "P"
+            try:
+                _inner = json.loads(base64.b64decode(_details).decode("utf-8"))
+                _result["error"] = _inner.get("error")
+                _result["test_line"] = _inner.get("test_line")
+                _result["tail"] = _inner.get("tail", "")
+            except (ValueError, AttributeError):
+                if not _result["passed"]:
+                    _result["error"] = "the runner reported a failure with unreadable details"
 
 sys.stdout.write(_MARKER + json.dumps(_result) + "\n")
 sys.stdout.flush()
@@ -218,12 +385,15 @@ def _parse_result_marker(stdout: str) -> dict[str, Any] | None:
 class CodeExecutionScorer:
     """Score an output's code by executing the task's tests against it in a sandbox.
 
-    The candidate code is the trace's output (``output["code"]``, ``output["language"]`` defaulting
-    to ``"python"``). The tests are the oracle and come from ``expected`` (``expected["tests"]`` --
-    from ``--expected``), not from the output: the thing under test must not supply the assertions
-    it is graded by. The scorer wraps both in a harness (see ``_HARNESS_TEMPLATE``) and runs it
-    through the sandbox, so the program is identical on the local and AgentCore backends. The
-    verdict is read from the harness's result marker, never from the process exit code.
+    The candidate code comes from the trace's output: ``output["code"]`` (in
+    ``output["language"]``, default ``"python"``), or the agent's reply under ``answer`` or
+    ``text`` when it is a JSON object carrying ``code``, holds a ```` ```json ```` block with one,
+    or holds a ```` ```python ```` block (the last one counts; see ``_candidate``). The tests are
+    the oracle and come from ``expected`` (``expected["tests"]`` -- from ``--expected``), not from
+    the output: the thing under test must not supply the assertions it is graded by. The scorer
+    wraps both in a harness (see ``_HARNESS_TEMPLATE``) and runs it through the sandbox, so the
+    program is identical on the local and AgentCore backends. The verdict is read from the
+    harness's result marker, never from the process exit code.
 
     The tests run in the same interpreter as the candidate, so a determined candidate can in
     principle subvert them (see ``_RUNNER_SRC``). The harness closes the cheap forgeries: the tests
@@ -251,19 +421,21 @@ class CodeExecutionScorer:
         """Run the oracle tests against the output's code and return a PASS/FAIL Label.
 
         Raises:
-            ScorerError: the output lacks a string ``code``, the language is not Python, the
-                expected value does not carry the string ``tests`` oracle, or the sandbox could not
-                run the program (an infrastructure failure, not a test failure).
+            ScorerInputError: the output carries no code, or its code is not Python: this trace's
+                content cannot be scored, and other traces can be.
+            ScorerError: the expected value does not carry the string ``tests`` oracle, or the
+                sandbox could not run the program or start its test runner (an infrastructure
+                failure, not a test failure).
         """
-        code = output.get("code")
-        if not isinstance(code, str):
-            raise ScorerError(
-                f"CodeExecutionScorer needs the output to carry a string 'code' (got keys "
-                f"{sorted(output)})"
-            )
-        language = output.get("language", "python")
+        found = code_candidate(output)
+        if found is None:
+            raise ScorerInputError(no_candidate("CodeExecutionScorer", output, "code", "python"))
+        code, language = found
         if language != "python":
-            raise ScorerError(f"the code scorer runs Python only in v1, got language={language!r}")
+            raise ScorerInputError(
+                f"the code scorer runs Python only in v1, got language={language!r}; score only "
+                "traces whose code is Python"
+            )
         tests = expected.get("tests") if isinstance(expected, dict) else None
         if not isinstance(tests, str):
             raise ScorerError(
@@ -292,11 +464,23 @@ class CodeExecutionScorer:
             return _label(
                 trace_id, "FAIL", f"code execution ended before the tests completed: {tail}"
             )
+        harness_error = marker.get("harness_error")
+        if harness_error:
+            # The candidate never ran, so a FAIL would blame it for a broken sandbox.
+            raise ScorerError(
+                f"code execution could not be run: the harness could not start the test runner "
+                f"({harness_error}), so the candidate never ran and gets no verdict. Check that "
+                "the sandbox's Python can write its working directory and start a child process, "
+                "then score again"
+            )
         if marker.get("timed_out"):
             return _label(trace_id, "FAIL", self._timeout_critique())
         if marker.get("passed"):
             return _label(trace_id, "PASS", "code execution: all tests passed")
         tail = _last_line(marker.get("error")) or "tests failed"
+        test_line = marker.get("test_line")
+        if isinstance(test_line, str) and test_line:
+            tail = f"{tail} at {test_line}"
         return _label(trace_id, "FAIL", f"code execution: tests failed: {tail}")
 
     def _timeout_critique(self) -> str:
@@ -306,7 +490,9 @@ class CodeExecutionScorer:
 class SqlExecutionScorer:
     """Score a candidate SQL query by executing it against a seeded SQLite database.
 
-    ``output`` carries ``{"sql": <candidate>}``; ``expected`` carries
+    ``output`` carries the candidate as ``{"sql": <candidate>}``, or as the agent's reply under
+    ``answer`` or ``text`` when it is a JSON object carrying ``sql``, holds a ```` ```json ````
+    block with one, or holds a ```` ```sql ```` block (the last one counts); ``expected`` carries
     ``{"sql": <gold>, "schema_sql": <DDL>, "seed_sql": <inserts>}``. PASS iff the candidate's result
     set equals the gold's. Comparison is order-insensitive unless the gold query has an ``ORDER BY``
     (then row order must match too). SQL runs locally on stdlib ``sqlite3`` regardless of any code
@@ -340,17 +526,19 @@ class SqlExecutionScorer:
         """Execute the candidate and gold queries and compare result sets.
 
         Raises:
-            ScorerError: inputs are missing, or the GOLD query errors (a broken oracle, not a
-                candidate failure).
+            ScorerInputError: the output carries no query: this trace's content cannot be scored,
+                and other traces can be.
+            ScorerError: the expected value is missing, or the GOLD query errors (a broken oracle,
+                not a candidate failure).
         """
         if expected is None:
             raise ScorerError("SqlExecutionScorer requires an expected value with the gold query")
-        candidate = output.get("sql")
-        gold = expected.get("sql")
+        candidate = sql_candidate(output)
+        if candidate is None:
+            raise ScorerInputError(no_candidate("SqlExecutionScorer", output, "sql", "sql"))
+        gold = _sql_of(expected, "expected value")
         schema_sql = expected.get("schema_sql", "")
         seed_sql = expected.get("seed_sql", "")
-        if not isinstance(candidate, str) or not isinstance(gold, str):
-            raise ScorerError("SqlExecutionScorer needs a string 'sql' in both output and expected")
 
         with closing(sqlite3.connect(":memory:")) as conn:
             try:
@@ -424,6 +612,17 @@ class SqlExecutionScorer:
         if len(rows) > self._max_rows:
             raise _SqlLimitExceeded(f"returned more than {self._max_rows} rows, the row cap")
         return rows
+
+
+def _sql_of(side: dict[str, Any], name: str) -> str:
+    """The string ``sql`` one side carries, or a refusal naming the side and the keys it has."""
+    sql = side.get("sql")
+    if not isinstance(sql, str):
+        raise ScorerError(
+            f"SqlExecutionScorer needs a string 'sql' in the {name} (got keys {sorted(side)}); "
+            "the output carries the candidate query and --expected carries the gold query"
+        )
+    return sql
 
 
 class _SqlLimitExceeded(Exception):
