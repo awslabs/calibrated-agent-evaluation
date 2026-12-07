@@ -13,6 +13,11 @@ boundary turns into exit 1.
 ``dump --judges-only --judge FILE`` writes only what a fresh store needs to admit and score with
 those judges (:mod:`calibrated_agent_evaluation.cli.judgekit`), and ``load`` restores such a dump by
 its manifest.
+
+A whole-store dump or load works on the local store only: the Langfuse store can't list every
+trace and label it holds, so ``--backend langfuse`` is refused before the store is opened, naming
+what to do instead. A judges-only dump and its load touch only the local root's records, so they
+take either backend.
 """
 
 from __future__ import annotations
@@ -62,6 +67,14 @@ def dump_handler(args: argparse.Namespace) -> StageOutcome:
             "--judge selects judges for a judges-only dump; add --judges-only, or leave --judge "
             "out to dump the whole store"
         )
+    _refuse_langfuse(
+        args,
+        "calibrated-agent-evaluation dump copies the local store only: the Langfuse store can't "
+        "list every trace and label it holds, so a dump of it would not be whole, and nothing was "
+        "written. Drop --backend langfuse to dump the local store; to dump traces kept in "
+        "Langfuse, copy them into a local store first with `calibrated-agent-evaluation ingest "
+        "--from-langfuse PROJECT`",
+    )
     counts: dict[str, int] = {}
     with _resolve(args) as backend:
         # The records go in before the manifest, so it seals them with the artifacts.
@@ -92,6 +105,13 @@ def load_handler(args: argparse.Namespace) -> StageOutcome:
 
     if is_judge_kit(Path(args.directory)):
         return _load_judges(args)
+    _refuse_langfuse(
+        args,
+        "calibrated-agent-evaluation load fills the local store only: dump and load are a round "
+        "trip, and the Langfuse store can't list every trace and label it holds, so what was "
+        "loaded into it could not be dumped back, and nothing was loaded. Drop --backend "
+        f"langfuse to load {args.directory} into the local store",
+    )
     with _resolve(args) as backend:
         # The manifest is checked, then the records read and checked, before the backend loads, so
         # any refusal persists nothing.
@@ -166,6 +186,16 @@ def _record_note(counts: dict[str, int], *, verb: str = "") -> str:
     """``records: 2 calibration, 1 run`` or ``no records``."""
     shown = [f"{n} {verb + ' ' if verb else ''}{kind}" for kind, n in counts.items() if n]
     return f"records: {', '.join(shown)}" if shown else "no records"
+
+
+def _refuse_langfuse(args: argparse.Namespace, message: str) -> None:
+    """Refuse a whole-store dump or load on the Langfuse backend, before the backend is opened.
+
+    Raises:
+        UsageError: ``--backend langfuse`` was given; ``message`` says why and what to do.
+    """
+    if getattr(args, "backend", "local") == "langfuse":
+        raise UsageError(message)
 
 
 @contextmanager
