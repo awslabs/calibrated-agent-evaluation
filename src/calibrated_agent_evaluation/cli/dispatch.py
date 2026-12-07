@@ -18,6 +18,11 @@ exit code:
   * **3**: ``calibrated-agent-evaluation run --fail-on-drift`` found input drift or a stale judge
     while the gate itself passed (or was not asked to fail the process). A failing gate under
     ``--ci`` stays **1**.
+  * **130**: Ctrl-C (SIGINT) stopped the command, the code a shell gives a process SIGINT ends:
+    one line on stderr says the command was interrupted, and, when the stopped work says so
+    (:class:`~calibrated_agent_evaluation.schema.errors.Interrupted`), what it left behind and how
+    to finish; no traceback. A stage that handles Ctrl-C itself (``probe``'s interactive setup)
+    keeps its own refusal.
 
 Handlers are looked up in :data:`_HANDLERS`. Each reuses its feature module; a
 handler that a stage hasn't wired yet raises a typed ``CliError`` (still exit 1, still no
@@ -54,6 +59,7 @@ EXIT_OK = 0
 EXIT_DOMAIN_ERROR = 1
 EXIT_USAGE = 2
 EXIT_DRIFT = 3
+EXIT_INTERRUPTED = 130
 
 
 @dataclass(frozen=True)
@@ -148,6 +154,11 @@ def main(argv: Sequence[str] | None = None) -> int:
             raise
         presenter.error(command, missing)
         return EXIT_DOMAIN_ERROR
+    except KeyboardInterrupt as exc:
+        # Ctrl-C, for every command: one line, no traceback. Whatever the stage cleans up on the
+        # way out (stopping an AgentCore session, closing clients) has already run.
+        presenter.interrupted(command, exc)
+        return EXIT_INTERRUPTED
 
     presenter.outcome(command, outcome, ok=outcome.exit_code == EXIT_OK)
     return outcome.exit_code

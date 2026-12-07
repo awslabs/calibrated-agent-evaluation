@@ -272,15 +272,19 @@ import sys
 sys.path.insert(0, sys.argv[1])
 from _helpers import load_corpus_trace
 from calibrated_agent_evaluation.agentcore.detectors.session import session_json, trace_to_session
-for trace_id in ("ORD-1001", "CLM-4471"):
+for trace_id in sys.argv[2:]:
     sys.stdout.buffer.write(session_json(trace_to_session(load_corpus_trace(trace_id))).encode())
     sys.stdout.buffer.write(b"\\n")
 """
 
 
+# ORD-1002 holds a whole-number float (amount_usd 149.0), which the session keeps as written.
+_SESSION_TRACE_IDS = ("ORD-1001", "ORD-1002", "CLM-4471")
+
+
 def _sessions_printed_under_hash_seed(seed: str) -> bytes:
     done = subprocess.run(
-        [sys.executable, "-c", _PRINT_SESSIONS, str(TESTS_DIR)],
+        [sys.executable, "-c", _PRINT_SESSIONS, str(TESTS_DIR), *_SESSION_TRACE_IDS],
         env={**os.environ, "PYTHONHASHSEED": seed},
         capture_output=True,
         check=True,
@@ -291,7 +295,7 @@ def _sessions_printed_under_hash_seed(seed: str) -> bytes:
 def test_a_converted_session_serializes_the_same_in_every_process() -> None:
     in_process = b"".join(
         session_json(trace_to_session(load_corpus_trace(trace_id))).encode() + b"\n"
-        for trace_id in ("ORD-1001", "CLM-4471")
+        for trace_id in _SESSION_TRACE_IDS
     )
 
     seed_one = _sessions_printed_under_hash_seed("1")
@@ -406,6 +410,28 @@ def test_a_span_payload_that_is_not_json_is_refused_with_the_span_named(
     assert isinstance(refused.__cause__, TypeError)
 
 
+@pytest.mark.parametrize("number", [float("nan"), float("inf"), float("-inf")])
+@pytest.mark.parametrize(
+    ("span", "field"),
+    [
+        (lambda n: {"input": {"score": n}}, "input"),
+        (lambda n: {"output": {"score": n}}, "output"),
+        (lambda n: {"tool_calls": [make_tool_call(args={"limit": n})]}, "tool call 0 arguments"),
+        (lambda n: {"tool_calls": [make_tool_call(result={"total": n})]}, "tool call 0 result"),
+    ],
+    ids=["input", "output", "tool arguments", "tool result"],
+)
+def test_a_nan_or_infinity_payload_is_refused_naming_the_span_and_field(
+    span: Any, field: str, number: float
+) -> None:
+    # Python's json writes these as the bare tokens NaN and Infinity, which are not JSON.
+    refused = _refusal(_span(**span(number)))
+
+    expected = f"trace run-a: span 'run-a/root' cannot be converted: its {field} is not JSON"
+    assert str(refused).startswith(expected)
+    assert isinstance(refused.__cause__, ValueError)
+
+
 def test_a_span_the_detectors_span_types_refuse_is_refused_with_the_span_named() -> None:
     # A trace built in code can skip validation, so a tool name that is not text reaches the
     # detector's span types, which refuse it.
@@ -499,3 +525,18 @@ def test_bad_span_times_and_colliding_tool_ids_are_refused() -> None:
         spans=[_span("X", tool_calls=[]), _span("X#tool0", seq=1, parent="X", tool_calls=[])],
     )
     assert list(trace_to_session(apart).locations) == ["X", "X#tool0"]
+
+
+def test_two_spans_with_one_span_id_are_refused_naming_the_id() -> None:
+    # A detection names its location by span id, so the second span would take the first one's
+    # place in the location map and a failure found in either would point at the same span.
+    first = _span("run-a/step")
+    second = _span("run-a/step", seq=1, agent="helper", tool_calls=[])
+
+    refused = _refusal(first, second)
+
+    assert str(refused) == (
+        "trace run-a: two spans have the span id 'run-a/step', and a detection names its "
+        "location by span id, so a failure found in either would point at the same span; give "
+        "each span its own id"
+    )

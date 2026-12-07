@@ -17,8 +17,9 @@ The live tests of the runtime executor and the runtime probe adapter (``test_run
 also read these variables, and are skipped, naming the unset ones, without them. The runtime ARN
 is account specific, so it is never written in the repository:
 
-- ``CALIBRATED_AGENT_EVALUATION_AGENTCORE_RUNTIME_ARN``: the SigV4 test runtime; its ``DEFAULT``
-  endpoint is invoked;
+- ``CALIBRATED_AGENT_EVALUATION_AGENTCORE_RUNTIME_ARN``: the SigV4 test runtime; its endpoint is
+  invoked;
+- ``CALIBRATED_AGENT_EVALUATION_AGENTCORE_ENDPOINT``: that endpoint (``DEFAULT`` when unset);
 - ``CALIBRATED_AGENT_EVALUATION_AGENTCORE_PAYLOAD_FORMAT``: the named payload format that runtime
   reads;
 - ``CALIBRATED_AGENT_EVALUATION_AGENTCORE_QUESTION``: the question to send it;

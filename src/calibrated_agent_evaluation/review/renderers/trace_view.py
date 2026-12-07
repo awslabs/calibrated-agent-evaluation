@@ -40,6 +40,7 @@ from fasthtml.common import (
 
 from calibrated_agent_evaluation.review.prefill import Suggestion
 from calibrated_agent_evaluation.review.record import CodebookMode
+from calibrated_agent_evaluation.review.renderers.turns import span_labels
 from calibrated_agent_evaluation.review.session import LabeledEntry
 from calibrated_agent_evaluation.schema import Label as LabelRecord
 from calibrated_agent_evaluation.schema import Trace
@@ -62,10 +63,17 @@ def _suggestion_banner(suggestion: Suggestion) -> Any:
 
 def _span_select(name: str, trace: Trace, chosen: str) -> Any:
     # A closed choice, not free text: a mistyped span id became a phantom per-agent failure mode in
-    # the CI gate's ModeKey. The server re-checks membership on submit.
+    # the CI gate's ModeKey. The server re-checks membership on submit. Each choice reads as the
+    # span tree names that span, with its id on hover.
+    labels = span_labels(trace)
     options = [Option("(none)", value="", selected=not chosen)]
     options += [
-        Option(span.span_id, value=span.span_id, selected=span.span_id == chosen)
+        Option(
+            labels[span.span_id],
+            value=span.span_id,
+            selected=span.span_id == chosen,
+            title=span.span_id,
+        )
         for span in trace.spans
     ]
     return Select(*options, id=name, name=name)
@@ -291,6 +299,15 @@ def hotkey_legend() -> Any:
         cls="hd-legend",
         hidden=True,
     )
+
+
+def saved_notice(label: LabelRecord, defect: LabelRecord | None, trace: Trace) -> Any:
+    """The confirmation that a verdict (and its span-level FAIL, if any) is in the store."""
+    text = f"Saved {label.outcome} for trace {label.trace_id}"
+    if defect is not None and defect.span_id is not None:
+        span = span_labels(trace).get(defect.span_id, defect.span_id)
+        text += f", with a span-level FAIL on {span}"
+    return Div(f"{text}.", cls="hd-saved", role="status")
 
 
 def completion_view(summary: dict[str, float | int]) -> Any:

@@ -19,6 +19,8 @@ from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, TextIO
 
+from calibrated_agent_evaluation._errors import Interrupted
+
 if TYPE_CHECKING:
     from calibrated_agent_evaluation.cli.dispatch import StageOutcome
 
@@ -83,8 +85,14 @@ class Presenter:
         typed = f"{type(exc).__name__}: {exc}"
         explainer = self._explainer_for(exc)
         if explainer is None:
-            shown = typed if self.explain else str(exc)
+            # The CLI's own refusal is the user-facing sentence, and its class says nothing a
+            # bug report needs; what it wraps does, so --explain names that instead.
+            cli_refusal = _is_cli_refusal(exc)
+            shown = typed if self.explain and not cli_refusal else str(exc)
             print(f"calibrated-agent-evaluation {command}: {shown}", file=self.err)
+            cause = exc.__cause__
+            if self.explain and cli_refusal and cause is not None:
+                print(f"(from {type(cause).__name__})", file=self.err)
             return
         plain = explainer(exc)
         print(f"calibrated-agent-evaluation {command}: {plain.headline}", file=self.err)
@@ -96,9 +104,31 @@ class Presenter:
         else:
             print("(Run with --explain for the details.)", file=self.err)
 
+    def interrupted(self, command: str, exc: KeyboardInterrupt) -> None:
+        """Print the one line a command stopped by Ctrl-C ends with.
+
+        The line says the command was interrupted; when the interrupt is an
+        :class:`~calibrated_agent_evaluation.schema.errors.Interrupted`, it goes on with what the
+        stopped work left behind and how to finish it.
+
+        Args:
+            command: The subcommand that was interrupted.
+            exc: The interrupt.
+        """
+        line = f"calibrated-agent-evaluation {command}: interrupted (Ctrl-C) before it finished"
+        left = str(exc) if isinstance(exc, Interrupted) else ""
+        print(f"{line}; {left}" if left else f"{line}.", file=self.err)
+
     def _explainer_for(self, exc: BaseException) -> ErrorExplainer | None:
         for cls in type(exc).__mro__:
             found = self.explainers.get(cls.__name__)
             if found is not None:
                 return found
         return None
+
+
+def _is_cli_refusal(exc: BaseException) -> bool:
+    """Whether ``exc`` is the CLI's own refusal (a ``CliError``), its text the whole message."""
+    from calibrated_agent_evaluation.cli.errors import CliError
+
+    return isinstance(exc, CliError)

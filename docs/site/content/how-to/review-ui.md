@@ -68,7 +68,8 @@ window, critique box first:
 3. Press <kbd>Ctrl</kbd>+<kbd>Enter</kbd> (<kbd>Cmd</kbd>+<kbd>Enter</kbd> on macOS) to submit
    from inside the box, or <kbd>Esc</kbd> to leave the box and then <kbd>1</kbd> for PASS or
    <kbd>2</kbd> for FAIL.
-4. The next trace appears at once and the label is written in the background. If the write
+4. The next trace appears at once and the label is written in the background. When the write
+   lands, a line above the next trace says so (`Saved FAIL for trace ORD-1001.`). If the write
    fails, the page stays on the trace and shows the server's response.
 
 A FAIL needs a critique. Pressing <kbd>2</kbd> with the box empty moves the cursor into it, with
@@ -79,6 +80,14 @@ critique "Reviewed: outcome PASS, no defect observed."
 For a multi-agent trace the form also asks, for a FAIL, which span caused the failure and which
 span it showed up in (see [Evaluate a multi-agent crew](evaluate-a-crew.md)). Every trace has an
 optional field for the correct output as JSON, for an objective FAIL.
+
+A simulated conversation (from `calibrated-agent-evaluation generate --multi-turn`) shows its
+transcript as a dialogue: each message under its turn and speaker, `Turn 2 · Customer` or
+`Turn 2 · Agent`, with the rest of the trace's input below it. The trace's output is the agent's
+last reply, so the page shows it once, in the dialogue, and lists below it only what else the
+output holds. Its span tree has one or more
+spans per agent turn, and the span tree and the span fields of the form name each span the same
+way, by turn and agent (`turn 2 · orderbot`), so the span you pick is the one you read.
 
 Every label goes into the store with `kind="human"` and your `rater_id`, and the time you spent on
 the trace goes to `review-sessions.jsonl` under the root:

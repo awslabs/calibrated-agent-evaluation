@@ -164,16 +164,20 @@ def test_the_agentcore_probe_without_policy_cases_is_unchanged(
     assert "--policy-cases" not in err
 
 
-def test_the_plan_states_the_wait_and_its_bound(
+def test_the_plan_states_the_wait_and_the_confirming_read_after_it(
     tmp_path: Path, no_aws: None, capsys: pytest.CaptureFixture[str]
 ) -> None:
     assert _policy(tmp_path, "--authorized") == EXIT_DOMAIN_ERROR
     err = " ".join(capsys.readouterr().err.split())
     assert (
         "After the last trial they are read every 10 s until, for each trial, the span index "
-        "holds every span the log store has on two reads in a row, for at most 390 s (300 s plus "
-        "10 s per trial); a trial whose spans are still arriving then refuses the battery"
+        "holds every span the log store has on two reads in a row, for about 390 s (300 s plus "
+        "10 s per trial), plus one confirming read; a trial whose spans are still arriving then "
+        "refuses the battery"
     ) in err
+    # The read can run past the bound (a read in progress finishes, and a confirming read
+    # follows), so the plan does not promise a ceiling.
+    assert "at most 390 s" not in err
 
 
 def test_each_case_prints_its_case_and_counts_lines_with_their_upper_bounds() -> None:

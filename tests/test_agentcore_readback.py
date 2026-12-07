@@ -158,7 +158,9 @@ def _judge() -> Any:
     return judge_from_evaluator("refunds", _DOC)
 
 
-def _record(*, excluded: tuple[str, ...] = (), filtered: bool = False) -> OnlineEvaluationRecord:
+def _record(
+    *, excluded: tuple[str, ...] = (), filtered: bool = False, log_group: str | None = None
+) -> OnlineEvaluationRecord:
     judge = _judge()
     return OnlineEvaluationRecord(
         config_id=_CONFIG_ID,
@@ -179,6 +181,7 @@ def _record(*, excluded: tuple[str, ...] = (), filtered: bool = False) -> Online
         session_timeout_minutes=2,
         created_at=_SINCE,
         filtered=filtered,
+        log_group=log_group,
     )
 
 
@@ -307,6 +310,20 @@ def test_calibration_and_bias_sessions_are_skipped_and_the_rest_are_stored_as_ju
     assert label.failure_mode == _MODE
     assert backend.get_scores(_T1) == [label]
     assert backend.get_scores(_T2) == []
+
+
+def test_a_window_read_again_counts_each_held_back_trace_once() -> None:
+    # A window read soon after it ends is read more than once; the counts are the last read's.
+    from calibrated_agent_evaluation.agentcore.readback import _SessionRecorder
+
+    recorder = _SessionRecorder(_Reader([_raw(_T1, "c1"), _raw(_T2, "s-agent")]), {"c1"})
+    kept: list[RawTrace] = []
+    for _ in range(3):
+        kept = list(recorder.read_traces())
+
+    assert [raw.trace_id for raw in kept] == [_T2]
+    assert recorder.held_back == 1
+    assert set(recorder.sessions) == {_T2}
 
 
 def test_the_stored_verdicts_are_the_ones_publish_accepts(tmp_path: Path) -> None:
@@ -517,3 +534,171 @@ def test_a_store_that_shows_written_traces_only_later_still_reads_them_all_back(
         (_T1, "FAIL"),
         (_T2, "PASS"),
     ]
+
+
+# --- results whose trace this read did not pull ------------------------------------------------
+
+
+def test_a_result_whose_trace_the_reader_did_not_return_is_counted_as_never_read(
+    tmp_path: Path,
+) -> None:
+    # Not "outside the window": the result names a session in it, and the reader never returned
+    # its trace, which is what a read of the wrong log group or read path looks like.
+    report, _ = _read(
+        tmp_path, [_raw(_T1, "s-read")], [_result(_T1, "s-read"), _result(_T2, "s-unread")]
+    )
+
+    assert report.never_read == 1
+    assert report.refused_traces == 0
+    assert report.traces_read == 1
+    assert not report.read_nothing
+    assert [label.trace_id for label in report.stored] == [_T1]
+
+
+def test_a_result_whose_trace_the_ingest_refused_is_counted_as_refused(tmp_path: Path) -> None:
+    from dataclasses import replace
+
+    cut_off = replace(_raw(_T2, "s-cut"), incomplete="its root span was not read")
+
+    report, _ = _read(
+        tmp_path, [_raw(_T1, "s-read"), cut_off], [_result(_T1, "s-read"), _result(_T2, "s-cut")]
+    )
+
+    assert report.refused_traces == 1
+    assert report.never_read == 0
+    assert [label.trace_id for label in report.stored] == [_T1]
+
+
+def test_results_for_sessions_the_trace_read_never_saw_are_reported_as_a_read_of_nothing(
+    tmp_path: Path,
+) -> None:
+    report, _ = _read(tmp_path, [], [_result(_T1, "s-1"), _result(_T2, "s-2", "PASS")])
+
+    assert report.traces_read == 0
+    assert report.never_read == 2
+    assert report.read_nothing
+    assert report.reader == "Logs Insights"
+    assert report.stored == ()
+
+
+def test_a_window_with_no_trace_and_no_result_is_not_a_read_of_nothing(tmp_path: Path) -> None:
+    report, _ = _read(tmp_path, [], [])
+
+    assert report.never_read == 0
+    assert not report.read_nothing
+
+
+# --- the real Logs Insights reader, over the runtime's own group -------------------------------
+
+_SERVICE = "calibrated_agent_evaluation_orderbot.DEFAULT"
+_RUNTIME_GROUP = (
+    "/aws/bedrock-agentcore/runtimes/calibrated_agent_evaluation_orderbot-AbCdEf1234-DEFAULT"
+)
+
+
+def _stored_spans(raw: RawTrace) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """``raw``'s spans and content records as CloudWatch stores them, each naming its trace."""
+    spans = [
+        {**span, "resource": {"attributes": {"service.name": _SERVICE}}}
+        for span in raw.span_records
+    ]
+    content = [{**record, "traceId": raw.trace_id} for record in raw.log_records]
+    return spans, content
+
+
+def _group_rows(records: list[dict[str, Any]], stream: str | None) -> list[list[dict[str, str]]]:
+    """Logs Insights rows of ``records``, each with the ``@logStream`` a runtime's group serves."""
+    rows = []
+    for i, record in enumerate(records):
+        row = [
+            {"field": "@message", "value": json.dumps(record)},
+            {"field": "@ptr", "value": f"{stream}-{i}"},
+        ]
+        if stream is not None:
+            row.append({"field": "@logStream", "value": stream})
+        rows.append(row)
+    return rows
+
+
+def _query(logs: Stubber, group: str, rows: list[list[dict[str, str]]], query_id: str) -> None:
+    """Queue one Logs Insights query of ``group``, answered with ``rows``."""
+    logs.add_response(
+        "start_query",
+        {"queryId": query_id},
+        {"logGroupName": group, "startTime": ANY, "endTime": ANY, "queryString": ANY},
+    )
+    logs.add_response(
+        "get_query_results",
+        {"status": "Complete", "results": rows, "statistics": {"recordsMatched": len(rows)}},
+        {"queryId": query_id},
+    )
+
+
+def _read_through_logs_insights(
+    tmp_path: Path, layout: str, *, record: OnlineEvaluationRecord, discover: bool = False
+) -> Any:
+    """One read-back of one scored session through the real Logs Insights reader."""
+    import boto3
+
+    from calibrated_agent_evaluation.agentcore.readback import read_back
+    from calibrated_agent_evaluation.agentcore.session import AwsClients
+
+    spans, content = _stored_spans(_raw(_T1, "s-live"))
+    # A split runtime's spans are in aws/spans; a unified one's in its own group's spans stream.
+    # Its content is in its own group's otel-rt-logs stream either way.
+    shared = _group_rows(spans, None) if layout == "split" else []
+    own = _group_rows(content, "otel-rt-logs")
+    if layout == "unified":
+        own = _group_rows(spans, "spans") + own
+    clients = AwsClients(
+        boto3.Session(
+            region_name="us-east-1", aws_access_key_id="testing", aws_secret_access_key="testing"
+        )
+    )
+    with Stubber(clients.client("logs")) as logs:
+        if discover:
+            logs.add_response(
+                "describe_log_groups",
+                {"logGroups": [{"logGroupName": _RUNTIME_GROUP}]},
+                {
+                    "logGroupNamePrefix": (
+                        "/aws/bedrock-agentcore/runtimes/calibrated_agent_evaluation_orderbot-"
+                    )
+                },
+            )
+        _query(logs, "aws/spans", shared, "q-shared")
+        _query(logs, _RUNTIME_GROUP, own, "q-own")
+        _query(logs, _RESULTS_GROUP, _rows([_result(_T1, "s-live")]), "q-results")
+        report = read_back(
+            record,
+            _read_judges(),
+            clients=clients,
+            backend=LocalBackend(root=str(tmp_path / "store")),
+            since=_SINCE,
+            until=_UNTIL,
+            settle=SettlePolicy(lag_seconds=0),
+            clock=lambda: _NOW,
+        )
+        logs.assert_no_pending_responses()
+    return report
+
+
+@pytest.mark.parametrize("layout", ["split", "unified"])
+def test_the_logs_insights_reader_reads_the_agents_traces_from_the_recorded_group(
+    tmp_path: Path, layout: str
+) -> None:
+    report = _read_through_logs_insights(tmp_path, layout, record=_record(log_group=_RUNTIME_GROUP))
+
+    assert [t.trace_id for t in report.traces] == [_T1]
+    assert [(label.trace_id, label.outcome) for label in report.stored] == [(_T1, "FAIL")]
+    assert report.groups_read == ("aws/spans", _RUNTIME_GROUP)
+    assert report.never_read == 0
+
+
+def test_a_record_written_before_its_log_group_was_recorded_finds_the_group_by_listing(
+    tmp_path: Path,
+) -> None:
+    report = _read_through_logs_insights(tmp_path, "unified", record=_record(), discover=True)
+
+    assert [(label.trace_id, label.outcome) for label in report.stored] == [(_T1, "FAIL")]
+    assert report.groups_read == ("aws/spans", _RUNTIME_GROUP)

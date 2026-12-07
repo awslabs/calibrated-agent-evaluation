@@ -60,6 +60,11 @@ class CodeInterpreterSandbox:
     execution/response failure surfaces as
     :class:`~calibrated_agent_evaluation.execute.errors.SandboxError` (the seam's contract, which
     the execution scorer re-wraps into ``ScorerError``).
+
+    ``cassette=`` records and replays the calls for a library caller that keeps its own recording.
+    The repository commits no Code Interpreter recording, and
+    ``calibrated-agent-evaluation score --sandbox agentcore`` builds this sandbox with no cassette,
+    so the CLI run has no offline replay: every scored trace is a live call.
     """
 
     def __init__(

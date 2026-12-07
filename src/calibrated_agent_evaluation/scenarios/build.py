@@ -8,7 +8,8 @@ span-level FAIL describes one step and can sit under a trace-level PASS. A trace
 scenario when every rater's newest trace-level label on it is FAIL. Its expected answer is the
 ``expected`` each rater's newest FAIL label that records one gives, as
 ``calibrated-agent-evaluation score`` resolves it; traces whose raters disagree on the outcome or
-record different expected outputs are left out and named.
+record different expected outputs are left out and named. When nothing qualifies, every trace in
+scope is named with why it is no agreed FAIL (no human label, PASS, or another failure mode).
 
 The answer key supplies what labels don't hold: per failure mode, the expected tool order and
 plain-language assertions. A scenario gets the ordered union of its modes' assertions and the one
@@ -37,18 +38,27 @@ from calibrated_agent_evaluation.schema.types import Label, Trace
 
 __all__ = [
     "CONFLICTING_EXPECTED",
+    "LABELED_PASSING",
+    "NO_FAILURE_MODE",
+    "NO_HUMAN_LABEL",
     "NO_INPUT",
+    "OTHER_FAILURE_MODE",
     "RATERS_DISAGREE",
     "BuildResult",
     "build_slice",
     "expected_text",
     "failure_modes_in_scope",
+    "left_out_of_key",
     "starter_key",
 ]
 
 RATERS_DISAGREE = "their raters disagree on PASS or FAIL (adjudicate them first)"
 CONFLICTING_EXPECTED = "their raters recorded different expected outputs (adjudicate them first)"
 NO_INPUT = "they have no input to replay"
+NO_HUMAN_LABEL = "they have no trace-level human label"
+LABELED_PASSING = "their raters' newest trace-level labels are PASS"
+OTHER_FAILURE_MODE = "no FAIL label on them names that failure mode"
+NO_FAILURE_MODE = "their FAIL labels name no failure mode"
 
 
 def expected_text(expected: dict[str, Any]) -> str:
@@ -58,11 +68,17 @@ def expected_text(expected: dict[str, Any]) -> str:
 
 @dataclass(frozen=True)
 class BuildResult:
-    """The built slice (``None`` when no trace qualified) and what was left out, by reason."""
+    """The built slice (``None`` when no trace qualified) and what was left out, by reason.
+
+    ``left_out`` holds the traces a slice would have taken but for a conflict or a missing input.
+    ``passed_over`` holds the traces in scope that are no agreed FAIL at all (no trace-level human
+    label, PASS, or another failure mode), which a refusal names when nothing was built.
+    """
 
     slice: DatasetSlice | None
     left_out: dict[str, list[str]] = field(default_factory=dict)
     unused_modes: list[str] = field(default_factory=list)
+    passed_over: dict[str, list[str]] = field(default_factory=dict)
 
     @property
     def n_scenarios(self) -> int:
@@ -82,9 +98,20 @@ def failure_modes_in_scope(
 ) -> list[str]:
     """The failure modes, in first-seen order, on the traces that every rater labeled FAIL."""
     modes: dict[str, None] = {}
-    for failure in _failures(traces, labels, failure_mode, left_out={}):
+    for failure in _failures(traces, labels, failure_mode, left_out={}, passed_over={}):
         modes.update(dict.fromkeys(failure.modes))
     return list(modes)
+
+
+def left_out_of_key(
+    traces: Sequence[Trace], labels: Mapping[str, Sequence[Label]], failure_mode: str | None = None
+) -> dict[str, list[str]]:
+    """Every trace in scope that adds no failure mode to a starter key, by reason."""
+    left_out: dict[str, list[str]] = {}
+    for failure in _failures(traces, labels, failure_mode, left_out, left_out):
+        if not failure.modes:
+            left_out.setdefault(NO_FAILURE_MODE, []).append(failure.trace.trace_id)
+    return left_out
 
 
 def starter_key(
@@ -115,9 +142,10 @@ def build_slice(
             "widen the scope"
         )
     left_out: dict[str, list[str]] = {}
+    passed_over: dict[str, list[str]] = {}
     scenarios: list[Scenario] = []
     ambiguous: dict[str, list[str]] = {}
-    for failure in _failures(traces, labels, failure_mode, left_out):
+    for failure in _failures(traces, labels, failure_mode, left_out, passed_over):
         trace = failure.trace
         # The same rule as `calibrated-agent-evaluation score`: each rater's newest label that
         # records an expected.
@@ -164,7 +192,7 @@ def build_slice(
     # Sorted, so the same store content builds the same slice whatever order a backend reads in.
     scenarios.sort(key=lambda s: s.scenario_id)
     built = DatasetSlice(form="predefined", scenarios=scenarios) if scenarios else None
-    return BuildResult(slice=built, left_out=left_out, unused_modes=unused)
+    return BuildResult(slice=built, left_out=left_out, unused_modes=unused, passed_over=passed_over)
 
 
 def _failures(
@@ -172,8 +200,13 @@ def _failures(
     labels: Mapping[str, Sequence[Label]],
     failure_mode: str | None,
     left_out: dict[str, list[str]],
+    passed_over: dict[str, list[str]],
 ) -> list[_Failure]:
-    """The traces every rater's newest trace-level human label marks FAIL, with their modes."""
+    """The traces every rater's newest trace-level human label marks FAIL, with their modes.
+
+    A trace whose raters disagree goes in ``left_out``; one that is no FAIL, or no FAIL with
+    ``failure_mode``, goes in ``passed_over``; both by reason.
+    """
     found: list[_Failure] = []
     for trace in traces:
         newest = newest_per_rater(
@@ -183,11 +216,15 @@ def _failures(
         if outcomes != {"FAIL"}:
             if outcomes == {"PASS", "FAIL"}:
                 left_out.setdefault(RATERS_DISAGREE, []).append(trace.trace_id)
+            else:
+                reason = LABELED_PASSING if outcomes else NO_HUMAN_LABEL
+                passed_over.setdefault(reason, []).append(trace.trace_id)
             continue
         considered = [
             lb for lb in newest.values() if failure_mode is None or lb.failure_mode == failure_mode
         ]
         if not considered:
+            passed_over.setdefault(OTHER_FAILURE_MODE, []).append(trace.trace_id)
             continue
         modes = list(dict.fromkeys(lb.failure_mode for lb in considered if lb.failure_mode))
         wanted = {lb.failure_mode for lb in considered}

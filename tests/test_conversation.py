@@ -9,6 +9,7 @@ from typing import Any
 
 import pytest
 
+from calibrated_agent_evaluation.normalize.content import as_object
 from calibrated_agent_evaluation.schema.types import Span, Trace
 from calibrated_agent_evaluation.synth.conversation import (
     ConversationTurn,
@@ -187,7 +188,7 @@ def test_a_conversation_becomes_one_trace_with_every_turns_spans() -> None:
     assert trace.input["stop_reason"] == "goal_completed"
     assert trace.input["turns"] == 2
     assert trace.input["dataset"] == {"dataset_id": "orderbot_sim-abc", "version": "2"}
-    assert trace.output == {"text": run.transcript[-1]["text"]}
+    assert trace.output == {"answer": run.transcript[-1]["text"]}
     assert [s.span_id for s in trace.spans] == ["t1:root", "t1:policy", "t2:root", "t2:policy"]
     seqs = [s.seq for s in trace.spans]
     assert seqs == sorted(seqs)
@@ -270,7 +271,41 @@ def test_a_users_goodbye_as_it_stops_is_kept_with_no_agent_turn_after_it() -> No
     trace = _assemble(run)
     assert trace.input["turns"] == 1
     # The trace's output is the agent's last reply, not the customer's goodbye.
-    assert trace.output == {"text": run.transcript[1]["text"]}
+    assert trace.output == {"answer": run.transcript[1]["text"]}
+
+
+def test_a_last_reply_that_is_a_json_object_is_stored_as_that_object() -> None:
+    reply = '{"refund": "denied", "reason": "outside the 30-day window"}'
+
+    def agent(turn: ConversationTurn, history: list[dict[str, Any]]) -> Trace:
+        trace = SpanAgent()(turn, history)
+        # An executor stores the reply as the shared normalizer decodes it.
+        return trace.model_copy(update={"output": as_object(reply)})
+
+    user = ScriptedUser([UserTurn(message=None, stop=True)])
+    run = _run(user, agent)
+    trace = _assemble(run)
+
+    # The user and the transcript get the reply as JSON with its keys; the output is the object.
+    assert user.heard == [reply]
+    assert run.transcript[1]["text"] == reply
+    assert trace.output == {"refund": "denied", "reason": "outside the 30-day window"}
+    assert trace.output == as_object(reply)
+
+
+def test_a_reply_that_is_prose_reaches_the_user_and_the_transcript_as_written() -> None:
+    reply = "Sorry, that order is outside the 30-day window."
+
+    def agent(turn: ConversationTurn, history: list[dict[str, Any]]) -> Trace:
+        trace = SpanAgent()(turn, history)
+        return trace.model_copy(update={"output": as_object(reply)})
+
+    user = ScriptedUser([UserTurn(message=None, stop=True)])
+    run = _run(user, agent)
+
+    assert user.heard == [reply]
+    assert run.transcript[1]["text"] == reply
+    assert _assemble(run).output == {"answer": reply}
 
 
 def test_a_failing_end_hook_does_not_hide_the_conversations_own_failure(
@@ -285,6 +320,33 @@ def test_a_failing_end_hook_does_not_hide_the_conversations_own_failure(
     notes = getattr(failed.value, "__notes__", [])
     assert any("StopRuntimeSession timed out" in note for note in notes)
     assert "StopRuntimeSession timed out" in caplog.text
+
+
+@pytest.mark.parametrize(
+    ("stop", "said"),
+    [
+        ("stopped", "The conversation's runtime session was stopped."),
+        ("already_gone", "The conversation's runtime session had already ended"),
+        ("failed", "Stopping the conversation's runtime session failed, so it may stay billed"),
+    ],
+)
+def test_a_failed_conversations_error_says_how_its_runtime_session_was_stopped(
+    stop: str, said: str
+) -> None:
+    with pytest.raises(ConversationError, match="InvokeAgentRuntime returned 500") as failed:
+        _run(ScriptedUser([]), SpanAgent(fail_on=2), on_end=lambda: stop)
+    message = str(failed.value)
+    assert message.startswith("agent run failed on turn 2 of conversation 'ORD-1001-sim'")
+    assert said in message
+    assert (failed.value.side, failed.value.turn) == ("agent", 2)
+
+
+def test_a_failed_conversation_with_no_session_to_stop_adds_nothing_to_its_error() -> None:
+    # The Runtime executor's hook returns None when no session was open, as in a replay.
+    with pytest.raises(ConversationError) as failed:
+        _run(ScriptedUser([]), SpanAgent(fail_on=2), on_end=lambda: None)
+    assert "runtime session" not in str(failed.value)
+    assert getattr(failed.value, "__notes__", []) == []
 
 
 def test_a_failing_end_hook_after_a_finished_conversation_keeps_the_conversation() -> None:

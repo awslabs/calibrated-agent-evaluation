@@ -138,13 +138,22 @@ This route has no interactive setup: on a terminal too, a missing `--runtime-arn
 by name, and so are `--battery` and its options, since the battery runs only against an
 `--endpoint`. `CALIBRATED_AGENT_EVALUATION_CASSETTE_MODE=replay` is refused too: a probe keeps no cassette to replay.
 
-Each prompt runs in a new runtime session, which is stopped once the reply is read. The probe reads
-the reply and never the agent's spans, so each reply is stored as a probed trace with no spans, the
-kind an HTTP probe stores. A trace is named after its run, `probe-<fingerprint>-<W3C trace ID>`, so
-probing the same runtime again adds traces next to the earlier ones instead of replacing them.
+Each prompt runs in a new runtime session. Stopping the session ends the runtime before its
+exporter has sent the spans it still holds, the run's root span among them, so after the reply the
+probe reads the run's trace from the log store of `aws/spans` and the endpoint's own log group with
+`FilterLogEvents`, every 5 seconds for about 60, and stops the session once the root span is
+there: the span whose parent is the one the probe's `traceparent` names, which is the
+`/invocations` span, or the agent's own span on a runtime without HTTP server instrumentation. A
+session it stops without seeing the root span, at that deadline or because the log store
+can't be read, is recorded as one whose spans may be incomplete, and the summary counts those
+runs. A prompt that got no reply is stopped at once. The probe stores the reply and never the
+agent's spans, so each reply is stored as a probed trace with no spans, the kind an HTTP probe
+stores. A trace is named after its run, `probe-<fingerprint>-<W3C trace ID>`, so probing the same
+runtime again adds traces next to the earlier ones instead of replacing them.
 
 Every prompt's run, failed or not, adds a record to the run manifest: the session ID, the runtime
-version, the qualifier, the timing and how the session was stopped. The manifest is the pair
+version, the qualifier, the timing, how the session was stopped and, when it was stopped before
+the run's root span was seen, why its spans may be incomplete. The manifest is the pair
 `agentcore_run_record.json` and `agentcore_run_record.csv` under `<root>/records/agentcore/`, the
 same one `calibrated-agent-evaluation generate --executor agentcore` writes to, and the probe prints
 its path.
@@ -231,11 +240,15 @@ engine. Without `--yes`, the battery prints its plan and stops before any AWS re
 
 </div>
 
-With `--yes`, each trial is one billed invocation, through the same SigV4 path as `--prompt`.
+With `--yes`, each trial is one billed invocation, through the same SigV4 path as `--prompt`, and
+its session is stopped once its root span is in the log store, as above.
 After the last trial, the decisions are read from CloudWatch Logs `aws/spans` by each trial's
 trace ID, once the span index holds every span the log store has for that trial on two reads in a
-row. The plan prints the bound on that wait: 300 s plus 10 s per trial. The role needs
-`logs:StartQuery`, `logs:GetQueryResults` and `logs:FilterLogEvents` on `aws/spans`. Each case
+row. The plan prints how long that wait lasts: about 300 s plus 10 s per trial, plus one
+confirming read, since a read under way at that point finishes and a trial whose last read matched
+is read once more. The role needs
+`logs:StartQuery`, `logs:GetQueryResults` and `logs:FilterLogEvents` on `aws/spans`, and
+`logs:FilterLogEvents` on the endpoint's own log group for the wait before each stop. Each case
 then gets a line like:
 
 ```text

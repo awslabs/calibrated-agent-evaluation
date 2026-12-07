@@ -17,11 +17,18 @@ import tempfile
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Literal, NoReturn
+from typing import Any, Literal, NoReturn, cast
 
 from calibrated_agent_evaluation._install import install_hint
 from calibrated_agent_evaluation._model import replace
-from calibrated_agent_evaluation.backends.base import SourceTrace, TraceSource, TraceStoreBackend
+from calibrated_agent_evaluation.backends.base import (
+    LabelScan,
+    SkippedLabel,
+    SourceTrace,
+    TraceSource,
+    TraceStoreBackend,
+    scan_labels,
+)
 from calibrated_agent_evaluation.ingest.detect import detect_dataset, detect_source, wire_trace_id
 from calibrated_agent_evaluation.ingest.errors import IngestAbortedError, IngestError
 from calibrated_agent_evaluation.ingest.sample import SampleRecord, draw_sample
@@ -32,6 +39,7 @@ from calibrated_agent_evaluation.normalize import (
     OTelSpans,
     Recovery,
     StrandsSession,
+    agent_boundaries,
     content_placements,
     normalize_all,
     normalize_with_recovery,
@@ -57,7 +65,8 @@ from calibrated_agent_evaluation.normalize.sources import (
     ParquetDataset,
 )
 from calibrated_agent_evaluation.schema.errors import BackendError, TraceNotFoundError
-from calibrated_agent_evaluation.schema.types import Frame, Ownership, Trace
+from calibrated_agent_evaluation.schema.serde import label_identity
+from calibrated_agent_evaluation.schema.types import Frame, Label, Ownership, Trace
 
 # ingested (persisted a faithful Trace. skipped) unparseable / no adapter.
 # refused; the no-silent-loss gate fired. Only "ingested" is a clean pass.
@@ -86,6 +95,10 @@ class IngestResult:
     # since a trace missing one of its calls is not a record of what the agent did; with
     # `allow_partial_tools` the trace ingests and this count is how the loss stays visible.
     unrecovered_tool_spans: int = 0
+    # Set by an ingest that copies each trace's labels from its source (`ingest_langfuse` with
+    # `copy_labels`): the labels it wrote for this trace, and those the destination already held.
+    labels_copied: int = 0
+    labels_held: int = 0
 
 
 @dataclass(frozen=True)
@@ -96,17 +109,25 @@ class IngestReport:
     dry_run: bool = False
     # Set only by a sampled ingest (`--sample`); the reproducible evidence for the draw.
     sample: SampleRecord | None = None
+    # Whether the ingest copies each ingested trace's labels from its source (a dry run of one
+    # reads and writes none).
+    copy_labels: bool = False
+    # The source labels an ingest that copies them left out, each with the trace it was read for
+    # and why, such as a Langfuse score whose envelope can't be read.
+    labels_not_copied: tuple[SkippedLabel, ...] = ()
 
     @property
     def exit_code(self) -> int:
-        """0 iff every source ingested (or this was a ``--dry-run`` preview); else 1.
+        """0 iff every source ingested with every label it copies (or this was a dry run); else 1.
 
         A dry run writes nothing and is a preview, so it never fails the process; a real run
-        exits non-zero if any source was skipped or refused; never a silent exit-zero on a drop.
+        exits non-zero if any source was skipped or refused, or any of its labels was not copied;
+        never a silent exit-zero on a drop.
         """
         if self.dry_run:
             return 0
-        return 0 if all(r.status == "ingested" for r in self.results) else 1
+        whole = all(r.status == "ingested" for r in self.results) and not self.labels_not_copied
+        return 0 if whole else 1
 
     @property
     def ingested(self) -> int:
@@ -133,6 +154,16 @@ class IngestReport:
         on the per-source lines and in a ``logger.warning`` nobody reading the report sees.
         """
         return sum(1 for r in self.results if r.status == "ingested" and r.ownership == "probed")
+
+    @property
+    def labels_copied(self) -> int:
+        """How many labels the ingest copied from its source beside the traces."""
+        return sum(r.labels_copied for r in self.results)
+
+    @property
+    def labels_held(self) -> int:
+        """How many of the source's labels the destination already held, so were not written."""
+        return sum(r.labels_held for r in self.results)
 
 
 def source_signals(otlp: dict[str, Any]) -> tuple[int, list[str]]:
@@ -227,8 +258,38 @@ def duplicate_span_error(dup_span_names: list[str]) -> IngestError:
     )
 
 
-def tool_loss_error(source_tool_span_count: int) -> IngestError:
-    """Build the refusal for tool spans present in the source but none recovered."""
+def source_agent_span_count(otlp: dict[str, Any]) -> int:
+    """Count the source's agent spans: ``invoke_agent``, or a span a convention marks as an agent.
+
+    Computed on the source, like :func:`source_signals`, so a tool loss can be told apart: tools
+    with no agent span at all to belong to is a run whose agent spans never arrived, not tools the
+    adapter failed to link to an agent that is there.
+    """
+    return sum(
+        1
+        for span in iter_spans(otlp)
+        if attributes(span).get(ATTR_OP) == "invoke_agent"
+        or agent_boundaries.boundary_name(span) is not None
+    )
+
+
+def tool_loss_error(
+    source_tool_span_count: int, *, agent_spans_missing: bool = False
+) -> IngestError:
+    """Build the refusal for tool spans present in the source but none recovered.
+
+    With ``agent_spans_missing`` the source carried no agent span at all, so the refusal names
+    that cause rather than an adapter mismatch.
+    """
+    if agent_spans_missing:
+        return IngestError(
+            f"source carried {source_tool_span_count} tool-execution span(s) but no agent span "
+            "for them to belong to, so the normalized trace recovered 0 tool calls; the run's "
+            "agent spans are missing, which is what a run cut off before its last spans were "
+            "exported looks like (a session stopped right after the reply, or a read that ended "
+            "before the run did). Refusing rather than persisting an incomplete trace; read or "
+            "capture the run again once all its spans have landed"
+        )
     return IngestError(
         f"source carried {source_tool_span_count} tool-execution span(s) but the normalized "
         "trace recovered 0 tool calls; an adapter/parent-linking mismatch (use the Strands "
@@ -289,6 +350,22 @@ def content_loss_error(source_content_span_count: int) -> IngestError:
         "normalized trace recovered none; the content is in a placement the adapter did not "
         "read (legacy span events vs latest-convention attributes); refusing rather than "
         "persisting a correctly-shaped trace with every step empty"
+    )
+
+
+def agent_content_loss_error(source_agent_content_span_count: int) -> IngestError:
+    """Build the refusal for agent messages present on the source but none recovered.
+
+    The part of a content loss :func:`content_loss_error` cannot see once tools kept their
+    arguments: the trace has content, but none of it is what the agent was asked or answered.
+    """
+    return IngestError(
+        f"source carried agent input or output on {source_agent_content_span_count} "
+        "invoke_agent span(s) but the normalized trace recovered no agent input or output, only "
+        "tool content; the agent's messages are in a shape or placement the adapter did not read, "
+        "and tool arguments alone are not a record of what the agent was asked or answered. "
+        "Refusing rather than persisting the run with its conversation empty; report the message "
+        "shape as an adapter gap"
     )
 
 
@@ -355,6 +432,35 @@ _CONTENT_ROLES: tuple[content_placements.ContentRole, ...] = (
 )
 
 
+def source_agent_content_span_count(otlp: dict[str, Any]) -> int:
+    """Count the source's ``invoke_agent`` spans that carry the agent's own input or output.
+
+    The agent half of :func:`source_content_span_count`: a span counts when it carries a value on
+    a registered agent input/output placement, or an agent message event (a user message, an
+    assistant message, a choice, or the inference-details event). Tool arguments and results are
+    left out, so a trace that lost every agent message while its tools kept their arguments can be
+    told from one whose agent spans never carried a message.
+    """
+    keys = tuple(
+        dict.fromkeys(
+            key for role in _AGENT_CONTENT_ROLES for key in content_placements.placement_keys(role)
+        )
+    )
+    events = (EVENT_USER_MESSAGE, EVENT_ASSISTANT_MESSAGE, EVENT_CHOICE, EVENT_INFERENCE_DETAILS)
+    return sum(
+        1
+        for span in iter_spans(otlp)
+        if attributes(span).get(ATTR_OP) == "invoke_agent"
+        and (
+            any(_has_payload(latest_content(span, key)) for key in keys)
+            or any(event for name in events for event in event_attributes(span, name))
+        )
+    )
+
+
+_AGENT_CONTENT_ROLES: tuple[content_placements.ContentRole, ...] = ("agent_input", "agent_output")
+
+
 def _has_payload(value: Any) -> bool:
     """Whether an attribute value holds content, reading a JSON string as the value it encodes."""
     if isinstance(value, str):
@@ -395,6 +501,8 @@ def verify_no_silent_loss(
     *,
     source_content_spans: int = 0,
     recovery: Recovery | None = None,
+    source_agent_spans: int | None = None,
+    source_agent_content_spans: int = 0,
 ) -> None:
     """Refuse a trace that would silently lose data; no-op on a faithful one.
 
@@ -425,6 +533,16 @@ def verify_no_silent_loss(
     refuse); and the finished Trace cannot tell them apart, because both look identical once the
     spans are gone. Without ``recovery`` the gate falls back to the post-collapse count, which is
     the conservative reading for a caller that did not measure.
+
+    ``source_agent_spans`` is the source's agent-span count (:func:`source_agent_span_count`),
+    ``None`` when the caller did not measure it. A tool loss whose source has no agent span at all
+    is refused as a run whose agent spans are missing, not as an adapter mismatch.
+
+    ``source_agent_content_spans`` (:func:`source_agent_content_span_count`) gates the agent's own
+    messages on their own, for an ``owned`` trace: tool arguments are content, so a trace that lost
+    every agent message while its tools kept their arguments clears the content gate. When the
+    source's agent spans carried input or output and no normalized span came back with either, the
+    trace is refused. It defaults to 0 (off), like ``source_content_spans``.
     """
     if dup_span_names:
         raise duplicate_span_error(dup_span_names)
@@ -434,9 +552,15 @@ def verify_no_silent_loss(
         else sum(len(span.tool_calls) for span in trace.spans)
     )
     if source_tool_span_count > 0 and recovered == 0:
-        raise tool_loss_error(source_tool_span_count)
+        raise tool_loss_error(source_tool_span_count, agent_spans_missing=source_agent_spans == 0)
     if source_content_spans > 0 and not _recovered_any_content(trace, source_content_spans):
         raise content_loss_error(source_content_spans)
+    if (
+        source_agent_content_spans > 0
+        and trace.ownership == "owned"
+        and not any(span.input or span.output for span in trace.spans)
+    ):
+        raise agent_content_loss_error(source_agent_content_spans)
 
 
 def _recovered_any_content(trace: Trace, source_content_spans: int) -> bool:
@@ -598,6 +722,8 @@ def _ingest_path(
 
     tool_spans = 0
     content_spans = 0
+    agent_spans: int | None = None
+    agent_content_spans = 0
     dup_names: list[str] = []
     if isinstance(descriptor, OTelSpans | StrandsSession):
         try:
@@ -617,6 +743,8 @@ def _ingest_path(
             trace_ids = source_trace_ids(loaded)
             tool_spans, dup_names = source_signals(loaded)
             content_spans = source_content_span_count(loaded)
+            agent_spans = source_agent_span_count(loaded)
+            agent_content_spans = source_agent_content_span_count(loaded)
         except _UNHANDLED_CONTENT as exc:
             reason = unreadable_source_error(exc)
             return [IngestResult(source=src, status="skipped", adapter=adapter, reason=reason)]
@@ -648,6 +776,8 @@ def _ingest_path(
             recovery,
             tool_spans=tool_spans if source_tools is None else source_tools,
             content_spans=content_spans,
+            agent_spans=agent_spans,
+            agent_content_spans=agent_content_spans,
             backend=backend,
             dry_run=dry_run,
             require_owned=require_owned,
@@ -742,6 +872,8 @@ def _ingest_dataset(
                     recovery,
                     tool_spans=tool_spans,
                     content_spans=source_content_span_count(otlp),
+                    agent_spans=source_agent_span_count(otlp),
+                    agent_content_spans=source_agent_content_span_count(otlp),
                     backend=backend,
                     dry_run=dry_run,
                     require_owned=require_owned,
@@ -800,6 +932,8 @@ def _gate_and_persist(
     allow_partial_tools: bool = False,
     stamp_frame: Frame | None = None,
     session_id: str | None = None,
+    agent_spans: int | None = None,
+    agent_content_spans: int = 0,
 ) -> IngestResult:
     """Run the gates on one normalized trace and persist it unless refused or a dry run.
 
@@ -819,7 +953,13 @@ def _gate_and_persist(
         # linking failure. Per trace, not per source: one bad sample in an eval must not discard
         # the good ones, and each gets its own reported reason.
         verify_no_silent_loss(
-            tool_spans, [], trace, source_content_spans=content_spans, recovery=recovery
+            tool_spans,
+            [],
+            trace,
+            source_content_spans=content_spans,
+            recovery=recovery,
+            source_agent_spans=agent_spans,
+            source_agent_content_spans=agent_content_spans,
         )
     except IngestError as exc:
         return IngestResult(
@@ -1162,6 +1302,7 @@ def ingest_langfuse(
     source_label: str = "langfuse",
     source_kind: str = "langfuse",
     frame: Frame | None = None,
+    copy_labels: bool = False,
 ) -> IngestReport:
     """Pull every trace from a Langfuse source into the destination backend.
 
@@ -1191,6 +1332,16 @@ def ingest_langfuse(
     sample of the agent's traffic); a sample is always ``production-representative``, so ``frame``
     is refused together with ``sample_size``.
 
+    ``copy_labels`` copies each ingested trace's labels too: the source's labels for the trace
+    (:func:`~calibrated_agent_evaluation.backends.base.scan_labels`), every trace's read before
+    anything is written, then each written once, beside the stored trace its ``trace_id`` names,
+    unless the destination already holds a label of the same identity
+    (:func:`~calibrated_agent_evaluation.schema.serde.label_identity`), so a re-run adds none
+    twice. A label the source holds but can't read, such as a Langfuse score whose envelope is
+    damaged, and one that names none of the traces its source trace was stored as, are left out
+    and named on the report's ``labels_not_copied``, and the traces and the other labels are still
+    ingested. A refused or skipped trace's labels are not copied, and a dry run reads none.
+
     The source's listing raises ``BackendError`` before any trace is yielded when it is
     unreachable, so nothing is reported ingested. Vendor-free here: this speaks the
     backend protocols and plain OTLP-JSON dicts, never a Langfuse type.
@@ -1199,6 +1350,11 @@ def ingest_langfuse(
         raise IngestError(
             "a sampled ingest is always production-representative, so it takes no frame; pass "
             "either the sample size or the frame"
+        )
+    if copy_labels and not isinstance(source, TraceStoreBackend):
+        raise IngestError(
+            f"the {source_kind} source can't read labels, so they can't be copied; ingest "
+            "without copying labels"
         )
     pulled: Iterable[SourceTrace]
     if isinstance(source, TraceSource):
@@ -1231,32 +1387,48 @@ def ingest_langfuse(
         drawn = draw_sample(list(keyed), size=sample_size, seed=sample_seed)
         items = [keyed[key] for key in drawn]
         stamp_frame = "production-representative"
+    labels_of = (
+        _source_labels(cast("TraceStoreBackend", source), items, source_kind)
+        if copy_labels and not dry_run
+        else None
+    )
     claimed: dict[str, str] = {}
     results: list[IngestResult] = []
+    not_copied: list[SkippedLabel] = []
     with tempfile.TemporaryDirectory(prefix="calibrated-agent-evaluation-langfuse-") as tmp:
         for index, item in enumerate(items):
             label = f"{source_kind}:{item.source_id}"
             try:
-                results.extend(
-                    _ingest_pulled(
-                        item,
-                        label,
-                        Path(tmp) / f"{index}.otlp.json",
-                        backend=backend,
-                        dry_run=dry_run,
-                        require_owned=require_owned,
-                        claimed=claimed,
-                        overwrite=overwrite,
-                        allow_partial_tools=allow_partial_tools,
-                        stamp_frame=stamp_frame,
-                        source_kind=source_kind,
-                    )
+                written = _ingest_pulled(
+                    item,
+                    label,
+                    Path(tmp) / f"{index}.otlp.json",
+                    backend=backend,
+                    dry_run=dry_run,
+                    require_owned=require_owned,
+                    claimed=claimed,
+                    overwrite=overwrite,
+                    allow_partial_tools=allow_partial_tools,
+                    stamp_frame=stamp_frame,
+                    source_kind=source_kind,
                 )
+                # In the results before its labels are written, so a store that fails on a label
+                # is reported with this trace among the ones it already holds.
+                results.extend(written)
+                scan = labels_of.get(_item_key(item)) if labels_of is not None else None
+                if scan is not None:
+                    not_copied.extend(scan.skipped)
+                    # Once per item, however many traces it came in as, each label beside its own.
+                    counted, unmatched = _copy_labels(written, scan.labels, backend)
+                    results[len(results) - len(written) :] = counted
+                    not_copied.extend(unmatched)
             except BackendError as exc:
                 _raise_aborted(label, results, exc)
     return IngestReport(
         results=results,
         dry_run=dry_run,
+        copy_labels=copy_labels,
+        labels_not_copied=tuple(not_copied),
         sample=_sample_record(
             sample_id,
             source=source_label,
@@ -1280,6 +1452,92 @@ def _item_in_cell(item: SourceTrace, cell: dict[str, str]) -> bool:
     if item.trace is None:
         return False
     return all(item.trace.taxonomy_cell.get(key) == value for key, value in cell.items())
+
+
+def _source_labels(
+    source: TraceStoreBackend, items: list[SourceTrace], source_kind: str
+) -> dict[str, LabelScan]:
+    """Every pulled trace's labels in the source, read before anything is written.
+
+    A label the source holds but can't read is on its scan's ``skipped``, so the rest are copied;
+    only a read of the source that fails refuses the ingest.
+
+    Raises:
+        BackendError: A trace's labels can't be read; nothing has been written.
+    """
+    labels: dict[str, LabelScan] = {}
+    for item in items:
+        if item.trace is None and item.otlp is None:
+            continue  # skipped: there is no trace to copy labels beside
+        key = _item_key(item)
+        try:
+            labels[key] = scan_labels(source, key)
+        except BackendError as exc:
+            raise BackendError(
+                f"reading the labels of {source_kind} trace {key!r} failed, so nothing was "
+                f"ingested: {exc}. Check that the source is reachable and run the ingest again"
+            ) from exc
+    return labels
+
+
+def _copy_labels(
+    results: list[IngestResult], labels: list[Label], backend: TraceStoreBackend
+) -> tuple[list[IngestResult], list[SkippedLabel]]:
+    """Write one pulled item's source labels the destination lacks, each beside its own trace.
+
+    ``results`` are the item's: one per trace it came in as. Each label goes with the trace its
+    ``trace_id`` names and is counted on that trace's result, once. A label naming a trace that was
+    refused stays in the source with it, as the refusal says. When some trace of the item was
+    stored, a label naming none of its traces is returned, not copied, so the summary names it;
+    written as it is, it would label a trace the store does not hold.
+    """
+    if not labels or not any(r.status == "ingested" for r in results):
+        return results, []
+    # An ingested result first, so a trace id also on a refused repeat names the stored trace.
+    at_of: dict[str, int] = {}
+    for at in sorted(range(len(results)), key=lambda i: results[i].status != "ingested"):
+        trace_id = results[at].trace_id
+        if trace_id is not None:
+            at_of.setdefault(trace_id, at)
+    stored = sorted(r.trace_id for r in results if r.status == "ingested" and r.trace_id)
+    copied = [0] * len(results)
+    already = [0] * len(results)
+    unmatched: list[SkippedLabel] = []
+    held: dict[str, set[str]] = {}
+    for label in labels:
+        at = at_of.get(label.trace_id)
+        if at is None:
+            unmatched.append(
+                SkippedLabel(
+                    trace_id=label.trace_id,
+                    reason=(
+                        f"the label names trace {label.trace_id!r}, which is none of the traces "
+                        f"{results[0].source} was stored as ({', '.join(stored)}), so it was not "
+                        "copied; label the stored trace it is about"
+                    ),
+                )
+            )
+            continue
+        if results[at].status != "ingested":
+            continue
+        known = held.get(label.trace_id)
+        if known is None:
+            known = {label_identity(existing) for existing in backend.get_scores(label.trace_id)}
+            held[label.trace_id] = known
+        identity = label_identity(label)
+        if identity in known:
+            already[at] += 1
+            continue
+        backend.put_score(label)
+        known.add(identity)
+        copied[at] += 1
+    counted = [
+        replace(result, labels_copied=copied[at], labels_held=already[at])
+        if copied[at] or already[at]
+        else result
+        for at, result in enumerate(results)
+    ]
+    return counted, unmatched
 
 
 def _ingest_pulled(

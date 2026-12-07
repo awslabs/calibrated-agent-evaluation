@@ -16,11 +16,23 @@ import pytest
 
 pytest.importorskip("boto3")
 
-from botocore.exceptions import EndpointConnectionError
+from botocore.exceptions import (
+    ConnectTimeoutError,
+    CredentialRetrievalError,
+    EndpointConnectionError,
+    NoCredentialsError,
+    ParamValidationError,
+    PartialCredentialsError,
+    ReadTimeoutError,
+)
 from botocore.stub import Stubber
 
 from calibrated_agent_evaluation.agentcore.audit_types import dump_abtest_claims
-from calibrated_agent_evaluation.agentcore.errors import AgentCoreError, ReadOnlyViolation
+from calibrated_agent_evaluation.agentcore.errors import (
+    AgentCoreError,
+    AwsCredentialsMissing,
+    ReadOnlyViolation,
+)
 from calibrated_agent_evaluation.agentcore.optimization import (
     AUDIT_READ_OPERATIONS,
     INGEST_READ_OPERATIONS,
@@ -258,19 +270,87 @@ def test_a_failed_read_is_a_typed_error_and_writes_nothing(clients: AwsClients, 
     assert refused.value.__cause__ is not None
 
 
-def test_a_connection_failure_is_a_typed_error(
-    clients: AwsClients, monkeypatch: pytest.MonkeyPatch
+_ENDPOINT = "https://bedrock-agentcore.example"
+
+
+@pytest.mark.parametrize(
+    ("error", "said"),
+    [
+        (
+            EndpointConnectionError(endpoint_url=_ENDPOINT),
+            f'Could not connect to the endpoint URL: "{_ENDPOINT}"',
+        ),
+        (
+            ConnectTimeoutError(endpoint_url=_ENDPOINT),
+            f'Connect timeout on endpoint URL: "{_ENDPOINT}"',
+        ),
+        (ReadTimeoutError(endpoint_url=_ENDPOINT), f'Read timeout on endpoint URL: "{_ENDPOINT}"'),
+    ],
+    ids=["endpoint", "connect-timeout", "read-timeout"],
+)
+def test_a_connection_failure_names_the_sdks_reason_and_says_to_check_the_network(
+    clients: AwsClients, monkeypatch: pytest.MonkeyPatch, error: Exception, said: str
 ) -> None:
     def fail(**_kwargs: Any) -> Any:
-        raise EndpointConnectionError(endpoint_url="https://bedrock-agentcore.example")
+        raise error
 
     monkeypatch.setattr(clients.client("bedrock-agentcore"), "get_ab_test", fail)
 
     with pytest.raises(AgentCoreError) as refused:
         read_ab_test(clients, "fixture-abtest-stopped")
 
-    assert "GetABTest" in str(refused.value)
-    assert isinstance(refused.value.__cause__, EndpointConnectionError)
+    message = str(refused.value)
+    assert message.startswith("GetABTest for 'fixture-abtest-stopped' could not reach AgentCore")
+    assert f"{type(error).__name__}: {said}" in message
+    assert "check the network and the region" in message
+    assert refused.value.__cause__ is error
+
+
+def test_any_other_sdk_failure_names_the_error_and_its_own_message(
+    clients: AwsClients, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def fail(**_kwargs: Any) -> Any:
+        raise ParamValidationError(report="Invalid length for parameter abTestId")
+
+    monkeypatch.setattr(clients.client("bedrock-agentcore"), "get_ab_test", fail)
+
+    with pytest.raises(AgentCoreError) as refused:
+        read_ab_test(clients, "fixture-abtest-stopped")
+
+    message = str(refused.value)
+    assert message.startswith("GetABTest failed for 'fixture-abtest-stopped': ParamValidationError")
+    assert "Invalid length for parameter abTestId" in message
+
+
+@pytest.mark.parametrize(
+    "error",
+    [
+        NoCredentialsError(),
+        PartialCredentialsError(provider="env", cred_var="AWS_SECRET_ACCESS_KEY"),
+        CredentialRetrievalError(provider="custom-process", error_msg="the process exited 1"),
+    ],
+    ids=["none", "partial", "retrieval"],
+)
+def test_an_audit_read_with_no_usable_credentials_says_none_were_found_and_how_to_give_them(
+    clients: AwsClients, monkeypatch: pytest.MonkeyPatch, error: Exception
+) -> None:
+    def fail(**_kwargs: Any) -> Any:
+        raise error
+
+    monkeypatch.setattr(clients.client("bedrock-agentcore"), "get_ab_test", fail)
+
+    with pytest.raises(AgentCoreError) as refused:
+        read_ab_test(clients, "fixture-abtest-stopped")
+
+    message = str(refused.value)
+    assert "GetABTest" in message
+    assert "fixture-abtest-stopped" in message
+    assert "no AWS credentials were found" in message
+    assert "AWS_PROFILE" in message
+    assert "--profile" in message
+    assert type(error).__name__ not in message
+    assert isinstance(refused.value, AwsCredentialsMissing)
+    assert refused.value.__cause__ is error
 
 
 def test_no_prompt_text_reaches_a_stored_record(clients: AwsClients, tmp_path: Path) -> None:
@@ -350,7 +430,7 @@ def _send_or_refuse(clients: AwsClients, service: str, operation: str) -> list[s
         ("bedrock-agentcore", "ListABTests"),
         ("bedrock-agentcore-control", "UpdateConfigurationBundle"),
         ("bedrock-agentcore-control", "ListConfigurationBundleVersions"),
-        ("logs", "DescribeLogGroups"),
+        ("logs", "DeleteLogGroup"),
         ("xray", "GetTraceSummaries"),
     ],
 )
@@ -367,7 +447,7 @@ def test_audit_clients_refuse_every_call_outside_the_four_reads_before_sending_i
     ("service", "operation"),
     sorted(AUDIT_READ_OPERATIONS | INGEST_READ_OPERATIONS),
 )
-def test_the_audit_reads_and_f029s_trace_reads_pass_the_guard(
+def test_the_audit_reads_and_the_ingests_trace_reads_pass_the_guard(
     clients: AwsClients, service: str, operation: str
 ) -> None:
     assert _send_or_refuse(clients, service, operation) == [operation]
@@ -390,11 +470,12 @@ def _omni_round(stub: Stubber, rows: list[dict[str, Any]]) -> None:
 def test_audit_clients_let_the_omni_trace_reader_finish_and_stop_its_session(
     clients: AwsClients,
 ) -> None:
+    from _arms_fixture import stub_omni_counts
     from calibrated_agent_evaluation.agentcore.readers import OmniReader
     from calibrated_agent_evaluation.agentcore.sources import AgentCoreSourceConfig, TimeWindow
 
     config = AgentCoreSourceConfig(
-        runtime="fixture-runtime",
+        runtime="fixture-runtime.DEFAULT",
         window=TimeWindow(start="2026-10-28T19:00:00+00:00", end="2026-10-28T20:00:00+00:00"),
         omni=True,
     )
@@ -402,13 +483,22 @@ def test_audit_clients_let_the_omni_trace_reader_finish_and_stop_its_session(
     span = {"traceId": "t-1", "spanId": "sp-1", "session_id": "s-1", "@message": json.dumps({})}
     _omni_round(stub, [span])
     _omni_round(stub, [])
+    # The read's trace count is checked against Logs Insights, through the guard too.
+    counts = Stubber(clients.client("logs"))
+    held = {
+        "traceId": "t-1",
+        "spanId": "sp-1",
+        "resource": {"attributes": {"service.name": "fixture-runtime.DEFAULT"}},
+    }
+    stub_omni_counts(counts, [held])
 
-    with stub:
+    with stub, counts:
         traces = list(OmniReader(clients, config).read_traces())
 
     assert [t.trace_id for t in traces] == ["t-1"]
     # Both session stops were consumed: a guard without the stop would leave a response queued.
     stub.assert_no_pending_responses()
+    counts.assert_no_pending_responses()
 
 
 # --- recommendations ------------------------------------------------------------------------

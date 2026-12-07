@@ -30,6 +30,7 @@ __all__ = [
     "LOCAL_ROOT_ENV",
     "backend_from_args",
     "backend_from_flag",
+    "check_backend",
     "explicit_local_root",
     "langfuse_credentials",
     "langfuse_from_args",
@@ -123,16 +124,43 @@ def backend_from_flag(flag: str, *, local_root: str | Path | None = None) -> Tra
 
 def _langfuse_backend() -> TraceStoreBackend:
     """Construct the Langfuse backend from env creds; typed refusal if the extra/env is missing."""
+    host, public_key, secret_key = _langfuse_settings()
+    from calibrated_agent_evaluation.backends import LangfuseBackend
+
+    return LangfuseBackend.from_credentials(host=host, public_key=public_key, secret_key=secret_key)
+
+
+def _langfuse_settings() -> tuple[str, str, str]:
+    """``(host, public_key, secret_key)`` for the Langfuse trace store, read without connecting.
+
+    Raises:
+        CliError: The ``[langfuse]`` extra is not installed, or a ``LANGFUSE_*`` key is unset.
+    """
     probe = probe_extra("langfuse")
     if not probe.available:
         raise CliError(f"the langfuse backend needs the optional extra: {probe.install_hint}")
-    from calibrated_agent_evaluation.backends import LangfuseBackend
-
     host, public_key = _langfuse_identity()
     secret_key = os.environ.get("LANGFUSE_SECRET_KEY")
     if not secret_key:
         raise CliError(_MISSING_KEYS)
-    return LangfuseBackend.from_credentials(host=host, public_key=public_key, secret_key=secret_key)
+    return host, public_key, secret_key
+
+
+def check_backend(args: argparse.Namespace) -> None:
+    """Refuse a ``--backend`` that cannot be opened as configured, without opening it.
+
+    For a stage that does slow or billed work, and stores it, before it reads the trace store: the
+    refusal comes before that work instead of after it.
+
+    Raises:
+        CliError: ``--backend langfuse`` without the ``[langfuse]`` extra or a ``LANGFUSE_*`` key.
+        UsageError: ``--backend`` names no backend.
+    """
+    flag = getattr(args, "backend", "local")
+    if flag == "langfuse":
+        _langfuse_settings()
+    elif flag != "local":
+        raise UsageError(f"unknown --backend {flag!r} (expected 'local' or 'langfuse')")
 
 
 # The docs page, not the checkout's docker/langfuse/.env.example: an installed package has no

@@ -18,11 +18,12 @@ import boto3
 from botocore.exceptions import EndpointConnectionError, ReadTimeoutError, UnknownEndpointError
 from botocore.stub import Stubber
 
-from calibrated_agent_evaluation.agentcore import AwsClients
+from calibrated_agent_evaluation.agentcore import AgentCoreError, AwsClients
 from calibrated_agent_evaluation.agentcore.doctor import (
     DEFAULT_CHECKS,
     CheckResult,
     ContentExtractionCheck,
+    DoctorReport,
     DoctorTarget,
     IndexingCheck,
     OmniDomainCheck,
@@ -81,6 +82,10 @@ def _domain(name: str = "nl-sql-agent", status: str = "ACTIVE") -> dict[str, Any
     }
 
 
+def _group(endpoint: str = "DEFAULT", runtime_id: str = _RUNTIME_ID) -> str:
+    return f"/aws/bedrock-agentcore/runtimes/{runtime_id}-{endpoint}"
+
+
 def _indexing(percent: float) -> dict[str, Any]:
     return {
         "IndexingRules": [
@@ -130,9 +135,17 @@ class Account:
         return self
 
     def healthy(
-        self, *, runtime_pages: int = 1, domain_pages: int = 1, span_pages: int = 1
+        self,
+        *,
+        runtime_pages: int = 1,
+        domain_pages: int = 1,
+        span_pages: int = 1,
+        layout: str = "split",
+        region_call: bool = True,
+        omni_listed: bool = True,
     ) -> Account:
-        self.respond("bedrock-agentcore-control", "list_evaluators", {"evaluators": []})
+        if region_call:
+            self.respond("bedrock-agentcore-control", "list_evaluators", {"evaluators": []})
         self.respond(
             "xray",
             "get_trace_segment_destination",
@@ -149,24 +162,19 @@ class Account:
             "nextToken",
         )
         self._runtime_listing(runtime_pages)
-        self.respond(
-            "logs",
-            "describe_log_groups",
-            {
-                "logGroups": [
-                    {"logGroupName": f"/aws/bedrock-agentcore/runtimes/{_RUNTIME_ID}-DEFAULT"}
-                ]
-            },
-        )
-        self._paged(
-            "cloudwatchomni",
-            "list_domains",
-            "items",
-            _domain(),
-            _domain("other"),
-            domain_pages,
-            "nextToken",
-        )
+        self.endpoint_groups({"DEFAULT": layout})
+        if omni_listed:
+            self._paged(
+                "cloudwatchomni",
+                "list_domains",
+                "items",
+                _domain(),
+                _domain("other"),
+                domain_pages,
+                "nextToken",
+            )
+        else:
+            self.respond("cloudwatchomni", "list_domains", {"items": []})
         self._runtime_listing(runtime_pages)
         self.respond(
             "bedrock-agentcore-control",
@@ -174,6 +182,41 @@ class Account:
             _runtime_detail({"AWS_GENAI_CONTENT_EXTRACTION_OPT_OUT": "true"}),
         )
         return self
+
+    def endpoint_groups(
+        self,
+        layouts: dict[str, str],
+        *,
+        endpoint: str = "DEFAULT",
+        found: tuple[str, ...] | None = None,
+    ) -> None:
+        """The runtime's log group listings, and the ``spans`` stream probe of ``endpoint``'s.
+
+        ``layouts`` maps each endpoint that has run to ``split`` or ``unified``; a unified
+        endpoint's group holds a ``spans`` stream. ``found`` is what the ingest's lookup by
+        service name lists (the runtime's group for ``endpoint`` by default); an endpoint with
+        no group, or a lookup that lists others only, ends the check before the stream probe.
+        """
+        group = _group(endpoint)
+        self.respond(
+            "logs",
+            "describe_log_groups",
+            {"logGroups": [{"logGroupName": _group(e)} for e in sorted(layouts)]},
+        )
+        if endpoint not in layouts:
+            return
+        listed = (group,) if found is None else found
+        self.respond(
+            "logs", "describe_log_groups", {"logGroups": [{"logGroupName": g} for g in listed]}
+        )
+        if group not in listed:
+            return
+        unified = layouts[endpoint] == "unified"
+        self.stub("logs").add_response(
+            "describe_log_streams",
+            {"logStreams": [{"logStreamName": "spans"}] if unified else []},
+            {"logGroupName": group, "logStreamNamePrefix": "spans"},
+        )
 
     def _runtime_listing(self, pages: int) -> None:
         self._paged(
@@ -213,8 +256,16 @@ def _by_name(report: Any) -> dict[str, CheckResult]:
     return {r.name: r for r in report.results}
 
 
-def test_a_healthy_account_passes_all_seven_checks_with_what_was_observed() -> None:
-    report = Account().healthy().run(_target())
+_LANDS_IN = {
+    "split": "endpoint DEFAULT's spans land in aws/spans",
+    "unified": f"endpoint DEFAULT's spans land in the spans stream of {_group()}",
+}
+
+
+@pytest.mark.parametrize("layout", ["split", "unified"])
+def test_a_healthy_account_passes_all_seven_checks_with_what_was_observed(layout: str) -> None:
+    account = Account().healthy(layout=layout)
+    report = account.run(_target())
 
     results = _by_name(report)
     assert report.ok
@@ -229,9 +280,113 @@ def test_a_healthy_account_passes_all_seven_checks_with_what_was_observed() -> N
     ]
     assert results["transaction_search"].observed == "Destination=CloudWatchLogs Status=ACTIVE"
     assert "100.0%" in results["indexing"].observed
-    assert _RUNTIME_ID in results["runtime_log_group"].observed
+    # Ready means the ingest reads this endpoint: its group is the one found, and where its spans
+    # land is named, in either layout.
+    assert _LANDS_IN[layout] in results["runtime_log_group"].observed
+    assert f"the ingest reads aws/spans and {_group()}" in results["runtime_log_group"].observed
     assert results["content_extraction"].observed == "AWS_GENAI_CONTENT_EXTRACTION_OPT_OUT=true"
     assert report.identity.endswith("assumed-role/calibrated-agent-evaluation-live/s")
+    account.stub("logs").assert_no_pending_responses()
+
+
+def test_a_runtime_with_split_and_unified_endpoints_is_checked_for_the_endpoint_named() -> None:
+    account = Account()
+    account.respond(
+        "bedrock-agentcore-control",
+        "list_agent_runtimes",
+        {"agentRuntimes": [_runtime_summary()]},
+    )
+    account.endpoint_groups({"DEFAULT": "split", "live": "unified"}, endpoint="live")
+
+    (result,) = account.run(_target(endpoint="live"), checks=(RuntimeLogGroupCheck(),)).results
+
+    assert result.status == "pass", result
+    assert result.finding == (
+        f"endpoint live's spans land in the spans stream of {_group('live')} (unified telemetry)"
+    )
+    account.stub("logs").assert_no_pending_responses()
+
+
+def test_an_endpoint_that_has_not_run_fails_naming_the_endpoints_that_have() -> None:
+    account = Account()
+    account.respond(
+        "bedrock-agentcore-control",
+        "list_agent_runtimes",
+        {"agentRuntimes": [_runtime_summary()]},
+    )
+    account.endpoint_groups({"DEFAULT": "unified"}, endpoint="live")
+
+    (result,) = account.run(_target(endpoint="live"), checks=(RuntimeLogGroupCheck(),)).results
+
+    assert result.status == "fail"
+    assert f"no log group {_group('live')} for endpoint live" in result.observed
+    assert "the endpoints with a group are DEFAULT" in result.observed
+    assert result.next_step is not None
+    assert "invoke endpoint live once" in result.next_step
+
+
+def test_a_recreated_runtimes_old_group_is_named_as_read_and_the_endpoint_is_ready() -> None:
+    # A runtime deleted and created again under the same name leaves its old group behind; the
+    # ingest reads every group of the name, so the endpoint is ready, and the old group is named,
+    # with nothing to remove.
+    old = _group(runtime_id="nl_sql_agent-ZzZzZz9876")
+    account = Account()
+    account.respond(
+        "bedrock-agentcore-control",
+        "list_agent_runtimes",
+        {"agentRuntimes": [_runtime_summary()]},
+    )
+    account.endpoint_groups({"DEFAULT": "unified"}, found=(_group(), old))
+
+    (result,) = account.run(_target(), checks=(RuntimeLogGroupCheck(),)).results
+
+    assert result.status == "pass", result
+    assert result.finding is not None
+    assert old in result.finding
+    assert f"the ingest reads aws/spans and {_group()}" in result.finding
+    assert "remove" not in result.finding + result.observed
+    account.stub("logs").assert_no_pending_responses()
+
+
+def test_a_lookup_that_lists_only_another_runtimes_group_names_each_group() -> None:
+    other = _group(runtime_id="nl_sql_agent-ZzZzZz9876")
+    account = Account()
+    account.respond(
+        "bedrock-agentcore-control",
+        "list_agent_runtimes",
+        {"agentRuntimes": [_runtime_summary()]},
+    )
+    account.endpoint_groups({"DEFAULT": "unified"}, found=(other,))
+
+    (result,) = account.run(_target(), checks=(RuntimeLogGroupCheck(),)).results
+
+    assert result.status == "fail"
+    assert other in result.observed
+    assert _group() in result.observed
+    assert result.next_step is not None
+    assert "remove" not in result.next_step
+
+
+def test_a_denied_stream_probe_is_unknown_naming_the_action() -> None:
+    account = Account()
+    account.respond(
+        "bedrock-agentcore-control",
+        "list_agent_runtimes",
+        {"agentRuntimes": [_runtime_summary()]},
+    )
+    account.respond("logs", "describe_log_groups", {"logGroups": [{"logGroupName": _group()}]})
+    account.respond("logs", "describe_log_groups", {"logGroups": [{"logGroupName": _group()}]})
+    account.fail("logs", "describe_log_streams", "AccessDeniedException")
+
+    (result,) = account.run(_target(), checks=(RuntimeLogGroupCheck(),)).results
+
+    assert result.status == "unknown"
+    assert result.next_step == "grant logs:DescribeLogStreams"
+
+
+def test_a_target_endpoint_that_is_not_an_endpoint_name_is_refused() -> None:
+    with pytest.raises(CalibratedAgentEvaluationDataError, match="not an AgentCore endpoint name"):
+        _target(endpoint="live/../x")
 
 
 def test_targets_on_the_second_page_of_a_listing_are_found() -> None:
@@ -286,6 +441,161 @@ def test_network_and_throttling_failures_are_unknown_and_the_other_checks_still_
         assert results[name].next_step
     for name in ("region", "transaction_search", "content_extraction"):
         assert results[name].status == "pass", results[name]
+
+
+def test_after_the_region_check_fails_the_agentcore_checks_say_agentcore_is_not_offered_there() -> (
+    None
+):
+    # AgentCore has no endpoint in the region, and its services' hosts don't answer there either.
+    unreachable = {
+        op: EndpointConnectionError(endpoint_url=f"https://{op.lower()}.{_REGION}.amazonaws.com")
+        for op in ("ListAgentRuntimes", "GetAgentRuntime", "ListDomains")
+    }
+    account = Account(
+        raises={
+            "ListEvaluators": UnknownEndpointError(service_name="x", region_name=_REGION),
+            **unreachable,
+        }
+    )
+    account.respond(
+        "xray",
+        "get_trace_segment_destination",
+        {"Destination": "CloudWatchLogs", "Status": "ACTIVE"},
+    )
+    account.respond("xray", "get_indexing_rules", _indexing(100.0))
+    account.respond("logs", "describe_log_groups", {"logGroups": [{"logGroupName": "aws/spans"}]})
+
+    results = _by_name(account.run(_target()))
+
+    assert results["region"].status == "fail"
+    for name in ("transaction_search", "indexing", "span_log_group"):
+        assert results[name].status == "pass", results[name]
+    for name in ("runtime_log_group", "omni_domain", "content_extraction"):
+        result = results[name]
+        assert result.status == "unknown", result
+        assert f"AgentCore isn't offered in {_REGION}" in result.observed
+        assert result.next_step is not None
+        assert f"AgentCore isn't offered in {_REGION}" in result.next_step
+        assert "--region" in result.next_step
+        assert "network" not in result.next_step
+
+
+_GLOBAL_ARN = "arn:aws:sts::000000000000:assumed-role/calibrated-agent-evaluation-live/g"
+
+
+def _sts_refuses_in_the_region(account: Account, code: str, *, globally: bool) -> Account:
+    """STS in the target region refuses with ``code``; the global endpoint does too, or answers."""
+    from calibrated_agent_evaluation.agentcore.session import GLOBAL_STS_REGION
+
+    account.stubs["sts"] = Stubber(account.clients.client("sts"))
+    account.fail("sts", "get_caller_identity", code)
+    worldwide = Stubber(account.clients.client("sts", region=GLOBAL_STS_REGION))
+    if globally:
+        worldwide.add_client_error(
+            "get_caller_identity", service_error_code=code, http_status_code=403
+        )
+    else:
+        worldwide.add_response(
+            "get_caller_identity",
+            {"UserId": "AROA:g", "Account": "000000000000", "Arn": _GLOBAL_ARN},
+        )
+    account.stubs["sts-global"] = worldwide
+    return account
+
+
+def test_a_disabled_opt_in_region_fails_the_region_check_not_the_credentials() -> None:
+    # STS in an opt-in region the account has not enabled refuses credentials that work: seen
+    # live as "no AWS credentials", with no check run.
+    account = _sts_refuses_in_the_region(Account(), "InvalidClientTokenId", globally=False)
+
+    report = account.run(_target())
+
+    results = _by_name(report)
+    assert report.identity == _GLOBAL_ARN
+    assert results["region"].status == "fail"
+    assert f"{_REGION} is not enabled for this account" in results["region"].observed
+    assert results["region"].next_step is not None
+    assert "--region" in results["region"].next_step
+    # Every other check would be refused the same way, so none is run.
+    for name, result in results.items():
+        if name != "region":
+            assert result.status == "unknown", result
+            assert f"{_REGION} isn't enabled for this account" in result.observed
+    for stub in account.stubs.values():
+        stub.assert_no_pending_responses()
+
+
+def test_credentials_both_sts_endpoints_refuse_are_reported_as_the_credentials() -> None:
+    from calibrated_agent_evaluation.agentcore.errors import AwsCredentialsMissing
+
+    account = _sts_refuses_in_the_region(Account(), "InvalidClientTokenId", globally=True)
+
+    with pytest.raises(AwsCredentialsMissing, match="expired or invalid"):
+        account.run(_target())
+
+
+@pytest.mark.parametrize(
+    ("code", "error"),
+    [("ExpiredToken", "expired or invalid"), ("Throttling", "could not confirm the AWS identity")],
+)
+def test_a_regional_sts_failure_that_is_not_a_disabled_region_is_not_retried_globally(
+    code: str, error: str
+) -> None:
+    # An expired token, or STS throttling in the region, says nothing about the region being
+    # enabled: the global endpoint is not asked, and the regional failure is the one reported.
+    account = _sts_refuses_in_the_region(Account(), code, globally=False)
+
+    with pytest.raises(AgentCoreError, match=error):
+        account.run(_target())
+
+    with pytest.raises(AssertionError):  # the global answer queued was never asked for
+        account.stubs["sts-global"].assert_no_pending_responses()
+
+
+def test_sts_deactivated_in_the_region_gets_its_own_message_and_the_other_checks_run() -> None:
+    account = _sts_refuses_in_the_region(Account(), "RegionDisabledException", globally=False)
+    account.healthy(region_call=False)
+
+    report = account.run(_target())
+
+    results = _by_name(report)
+    assert report.identity == _GLOBAL_ARN
+    assert results["region"].status == "fail"
+    assert results["region"].next_step is not None
+    assert f"STS is deactivated for {_REGION} in this account's settings" in (
+        results["region"].next_step
+    )
+    assert "isn't enabled" not in results["region"].next_step
+    # Only STS is off in the region, so the rest are checked as ever.
+    assert all(r.status == "pass" for name, r in results.items() if name != "region"), results
+    for stub in account.stubs.values():
+        stub.assert_no_pending_responses()
+
+
+def test_a_disabled_region_is_named_in_the_plain_output_not_missing_credentials(
+    monkeypatch: pytest.MonkeyPatch, capsys: Any
+) -> None:
+    account = _sts_refuses_in_the_region(Account(), "InvalidClientTokenId", globally=False)
+
+    code, out = _cli(account, monkeypatch, capsys)
+
+    assert code == 1
+    assert f"[fail] region: {_REGION} isn't enabled for this account" in out.err
+    assert "No AWS credentials" not in out.err
+
+
+def test_an_expired_token_is_not_called_missing_credentials_in_the_plain_message(
+    monkeypatch: pytest.MonkeyPatch, capsys: Any
+) -> None:
+    monkeypatch.delenv("CALIBRATED_AGENT_EVALUATION_EXPLAIN", raising=False)
+    account = _sts_refuses_in_the_region(Account(), "ExpiredToken", globally=True)
+
+    code, out = _cli(account, monkeypatch, capsys)
+
+    assert code == 1
+    assert "expired or invalid" in out.err
+    assert "No AWS credentials were found" not in out.err
+    assert "aws sso login" in out.err
 
 
 class _FakeEndpointClient:
@@ -430,6 +740,75 @@ def test_an_unknown_runtime_name_fails_the_runtime_checks() -> None:
 
     assert result.status == "fail"
     assert "nl_sql_agent" in result.observed
+    assert "name, id or ARN" in result.observed
+
+
+def test_a_runtime_arn_given_to_runtime_finds_the_runtime() -> None:
+    account = Account()
+    account.respond(
+        "bedrock-agentcore-control",
+        "list_agent_runtimes",
+        {"agentRuntimes": [_runtime_summary("other", "other-0000000001"), _runtime_summary()]},
+    )
+    account.respond(
+        "bedrock-agentcore-control",
+        "get_agent_runtime",
+        _runtime_detail({"AWS_GENAI_CONTENT_EXTRACTION_OPT_OUT": "true"}),
+    )
+
+    (result,) = account.run(
+        _target(runtime_name=_runtime_summary()["agentRuntimeArn"]),
+        checks=(ContentExtractionCheck(),),
+    ).results
+
+    assert result.status == "pass", result
+    account.stub("bedrock-agentcore-control").assert_no_pending_responses()
+
+
+def test_a_runtime_arn_of_another_region_says_to_pass_its_region() -> None:
+    arn = f"arn:aws:bedrock-agentcore:eu-west-1:000000000000:runtime/{_RUNTIME_ID}"
+    account = Account()
+
+    (result,) = account.run(_target(runtime_name=arn), checks=(ContentExtractionCheck(),)).results
+
+    # The ARN names a runtime of another region; the region read is not searched for it.
+    assert result.status == "fail", result
+    assert result.next_step == "pass --region eu-west-1, the runtime ARN's region"
+    account.stub("bedrock-agentcore-control").assert_no_pending_responses()
+
+
+def test_a_runtime_arn_of_another_account_is_not_matched_by_its_id() -> None:
+    arn = f"arn:aws:bedrock-agentcore:{_REGION}:999999999999:runtime/{_RUNTIME_ID}"
+    account = Account()
+    account.respond(
+        "bedrock-agentcore-control", "list_agent_runtimes", {"agentRuntimes": [_runtime_summary()]}
+    )
+
+    (result,) = account.run(_target(runtime_name=arn), checks=(ContentExtractionCheck(),)).results
+
+    assert result.status == "fail", result
+    assert "name, id or ARN" in result.observed
+
+
+def test_a_runtime_id_given_to_runtime_finds_the_runtime() -> None:
+    account = Account()
+    account.respond(
+        "bedrock-agentcore-control",
+        "list_agent_runtimes",
+        {"agentRuntimes": [_runtime_summary("other", "other-0000000001"), _runtime_summary()]},
+    )
+    account.respond(
+        "bedrock-agentcore-control",
+        "get_agent_runtime",
+        _runtime_detail({"AWS_GENAI_CONTENT_EXTRACTION_OPT_OUT": "true"}),
+    )
+
+    (result,) = account.run(
+        _target(runtime_name=_RUNTIME_ID), checks=(ContentExtractionCheck(),)
+    ).results
+
+    assert result.status == "pass", result
+    account.stub("bedrock-agentcore-control").assert_no_pending_responses()
 
 
 def test_a_missing_span_log_group_fails_with_a_next_step() -> None:
@@ -443,14 +822,30 @@ def test_a_missing_span_log_group_fails_with_a_next_step() -> None:
     assert result.next_step
 
 
-def test_an_inactive_or_missing_omni_domain_fails() -> None:
-    def omni(items: list[dict[str, Any]]) -> CheckResult:
-        account = Account().respond("cloudwatchomni", "list_domains", {"items": items})
-        (result,) = account.run(_target(), checks=(OmniDomainCheck(),)).results
-        return result
+def _omni(items: list[dict[str, Any]], **target: Any) -> CheckResult:
+    account = Account().respond("cloudwatchomni", "list_domains", {"items": items})
+    (result,) = account.run(_target(**target), checks=(OmniDomainCheck(),)).results
+    account.stub("cloudwatchomni").assert_no_pending_responses()
+    return result
 
-    assert omni([_domain()]).status == "pass"
-    assert omni([_domain("other")]).status == "fail"
+
+def test_an_inactive_or_missing_omni_domain_fails() -> None:
+    assert _omni([_domain()]).status == "pass"
+    assert _omni([_domain("other")]).status == "fail"
+    assert _omni([_domain(status="CREATING")]).status == "fail"
+
+
+@pytest.mark.parametrize("named", ["nl-sql-agent", None])
+def test_an_empty_omni_domain_listing_is_unknown_not_a_failure(named: str | None) -> None:
+    # Seen live: ListDomains answered an empty list (HTTP 200) in an account where Omni reads
+    # worked, since they read the default telemetry and name no domain. Telling the two apart
+    # would take a billed query, which the doctor never makes.
+    result = _omni([], omni_domain=named)
+
+    assert result.status == "unknown"
+    assert result.observed == f"no Omni domain listed in {_REGION}; Omni reads may still work"
+    assert result.next_step is not None
+    assert "no Omni domain listed; Omni reads may still work" in result.next_step
 
 
 def test_a_non_pass_result_without_a_next_step_is_rejected() -> None:
@@ -489,6 +884,97 @@ def test_the_cli_exits_zero_when_every_check_passes(
     assert "[pass] indexing" in out.out
 
 
+def test_an_informational_unknown_alone_leaves_the_exit_zero_and_says_so(
+    monkeypatch: pytest.MonkeyPatch, capsys: Any
+) -> None:
+    # An empty Omni domain listing could not decide whether Omni reads work and found nothing
+    # wrong, so it gates nothing: doctor still exits 0, and the summary names it.
+    code, out = _cli(Account().healthy(omni_listed=False), monkeypatch, capsys)
+
+    assert code == 0, out.err
+    assert "[unknown] omni_domain: no Omni domain listed" in out.out
+    assert "6/7 checks passed, and 1 could not decide but need nothing (omni_domain)" in out.out
+
+
+def test_a_denied_unknown_still_fails_the_report_beside_an_informational_one() -> None:
+    informational = CheckResult(
+        name="omni_domain",
+        status="unknown",
+        observed="none listed",
+        next_step="try",
+        informational=True,
+    )
+    denied = CheckResult(
+        name="indexing",
+        status="unknown",
+        observed="denied",
+        next_step="grant xray:GetIndexingRules",
+    )
+    report = DoctorReport(target=_target(), identity="arn", results=(informational,))
+    assert report.ok
+    assert not DoctorReport(target=_target(), identity="arn", results=(informational, denied)).ok
+
+
+def test_only_an_unknown_result_can_be_informational() -> None:
+    with pytest.raises(CalibratedAgentEvaluationDataError, match="only an unknown result"):
+        CheckResult(
+            name="indexing", status="fail", observed="1%", next_step="x", informational=True
+        )
+
+
+@pytest.mark.parametrize("layout", ["split", "unified"])
+def test_doctor_names_where_the_endpoints_spans_land(
+    monkeypatch: pytest.MonkeyPatch, capsys: Any, layout: str
+) -> None:
+    code, out = _cli(Account().healthy(layout=layout), monkeypatch, capsys)
+
+    assert code == 0
+    (line,) = [ln for ln in out.out.splitlines() if ln.startswith("[pass] runtime_log_group")]
+    assert line.startswith(f"[pass] runtime_log_group: {_LANDS_IN[layout]}")
+
+
+def test_the_cli_checks_the_endpoint_named(monkeypatch: pytest.MonkeyPatch, capsys: Any) -> None:
+    account = Account()
+    account.respond("bedrock-agentcore-control", "list_evaluators", {"evaluators": []})
+    account.respond(
+        "xray",
+        "get_trace_segment_destination",
+        {"Destination": "CloudWatchLogs", "Status": "ACTIVE"},
+    )
+    account.respond("xray", "get_indexing_rules", _indexing(100.0))
+    account.respond("logs", "describe_log_groups", {"logGroups": [{"logGroupName": "aws/spans"}]})
+    account.respond(
+        "bedrock-agentcore-control", "list_agent_runtimes", {"agentRuntimes": [_runtime_summary()]}
+    )
+    account.endpoint_groups({"DEFAULT": "split", "live": "unified"}, endpoint="live")
+
+    _code, out = _cli(account, monkeypatch, capsys, "--endpoint", "live")
+
+    assert (
+        f"endpoint live's spans land in the spans stream of {_group('live')}" in out.out + out.err
+    )
+    account.stub("logs").assert_no_pending_responses()
+
+
+def test_an_endpoint_flag_that_is_not_an_endpoint_name_is_a_usage_error(
+    monkeypatch: pytest.MonkeyPatch, capsys: Any
+) -> None:
+    from calibrated_agent_evaluation.cli.dispatch import EXIT_USAGE
+
+    code, out = _cli(Account(), monkeypatch, capsys, "--endpoint", "live/x")
+
+    assert code == EXIT_USAGE
+    assert "--endpoint 'live/x' is not an AgentCore endpoint name" in out.err
+
+
+def test_the_endpoint_flag_without_agentcore_is_refused(capsys: Any) -> None:
+    from calibrated_agent_evaluation.cli import main
+    from calibrated_agent_evaluation.cli.dispatch import EXIT_USAGE
+
+    assert main(["doctor", "--endpoint", "live"]) == EXIT_USAGE
+    assert "--endpoint" in capsys.readouterr().err
+
+
 def _one_fail_one_unknown() -> Account:
     account = Account()
     account.respond("bedrock-agentcore-control", "list_evaluators", {"evaluators": []})
@@ -502,11 +988,7 @@ def _one_fail_one_unknown() -> Account:
     account.respond(
         "bedrock-agentcore-control", "list_agent_runtimes", {"agentRuntimes": [_runtime_summary()]}
     )
-    account.respond(
-        "logs",
-        "describe_log_groups",
-        {"logGroups": [{"logGroupName": f"/aws/bedrock-agentcore/runtimes/{_RUNTIME_ID}-DEFAULT"}]},
-    )
+    account.endpoint_groups({"DEFAULT": "split"})
     account.respond("cloudwatchomni", "list_domains", {"items": [_domain()]})
     account.respond(
         "bedrock-agentcore-control", "list_agent_runtimes", {"agentRuntimes": [_runtime_summary()]}

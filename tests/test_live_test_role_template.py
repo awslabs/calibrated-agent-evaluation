@@ -118,6 +118,11 @@ _LIVE_ONLINE_CONFIG_ARN = _AGENTCORE + "online-evaluation-config/calibrated_agen
 _LIVE_RESULTS_GROUP_ARN = (
     _LOG_GROUP + "/aws/bedrock-agentcore/evaluations/results/calibrated_agent_evaluation_live_*"
 )
+# Batch evaluations write their results to groups AgentCore names under batch-evaluations/results/
+# (default, or one per job), so only that prefix can name them; `ingest --with-scores` reads them.
+_BATCH_RESULTS_GROUP_ARN = (
+    _LOG_GROUP + "/aws/bedrock-agentcore/evaluations/batch-evaluations/results/*"
+)
 _LIVE_PREFIXES = frozenset(
     {
         _LIVE_DATASET_ARN,
@@ -125,6 +130,8 @@ _LIVE_PREFIXES = frozenset(
         _LIVE_ONLINE_CONFIG_ARN,
         _LIVE_RESULTS_GROUP_ARN,
         _LIVE_RESULTS_GROUP_ARN + ":*",
+        _BATCH_RESULTS_GROUP_ARN,
+        _BATCH_RESULTS_GROUP_ARN + ":*",
     }
 )
 
@@ -355,8 +362,8 @@ def test_dataset_statement_names_actions_without_wildcards() -> None:
 def test_logs_reads_reach_only_the_spans_group_the_endpoints_group_and_live_result_groups(
     action: str,
 ) -> None:
-    """The Logs reads reach aws/spans, the endpoint's group and calibrated_agent_evaluation_live_*
-    result groups only."""
+    """The Logs reads reach aws/spans, the endpoint's group, calibrated_agent_evaluation_live_*
+    result groups and the batch-evaluation result groups that `ingest --with-scores` reads."""
     assert _granted_resources(_template(), action) == {
         _SPANS_GROUP_ARN,
         _SPANS_GROUP_ARN + ":*",
@@ -364,11 +371,13 @@ def test_logs_reads_reach_only_the_spans_group_the_endpoints_group_and_live_resu
         _RUNTIME_GROUP_ARN + ":*",
         _LIVE_RESULTS_GROUP_ARN,
         _LIVE_RESULTS_GROUP_ARN + ":*",
+        _BATCH_RESULTS_GROUP_ARN,
+        _BATCH_RESULTS_GROUP_ARN + ":*",
     }
 
 
 def test_the_only_logs_actions_granted_are_reads() -> None:
-    """The span reader's three reads and the doctor's group listing: no write, no StopQuery."""
+    """The span reader's three reads and the doctor's two listings: no write, no StopQuery."""
     granted = {
         action
         for statement in _statements(_template())
@@ -379,10 +388,27 @@ def test_the_only_logs_actions_granted_are_reads() -> None:
 
     assert granted == {
         "logs:DescribeLogGroups",
+        "logs:DescribeLogStreams",
         "logs:FilterLogEvents",
         "logs:GetQueryResults",
         "logs:StartQuery",
     }
+
+
+def test_the_doctors_stream_listing_is_granted_on_the_named_endpoints_group_alone() -> None:
+    """``doctor --agentcore`` lists that group's streams to say where the endpoint's spans land."""
+    from calibrated_agent_evaluation.agentcore.doctor import DEFAULT_CHECKS
+
+    assert ("logs", "DescribeLogStreams") in {op for c in DEFAULT_CHECKS for op in c.operations}
+    resources = [
+        resource
+        for statement in _statements(_template())
+        if statement.get("Effect") == "Allow"
+        and "logs:DescribeLogStreams" in _as_list(statement["Action"])
+        for resource in _as_list(statement["Resource"])
+    ]
+
+    assert sorted(r["!Sub"] for r in resources) == [_RUNTIME_GROUP_ARN, _RUNTIME_GROUP_ARN + ":*"]
 
 
 @pytest.mark.parametrize(
@@ -420,10 +446,14 @@ def test_a_logs_query_on_star_is_flagged() -> None:
 
 
 @pytest.mark.parametrize("where", ["stack", "role"])
-def test_the_descriptions_name_the_log_group_reads_and_that_aws_spans_holds_every_runtimes_spans(
+def test_the_descriptions_name_the_log_group_reads_and_where_a_runtimes_spans_land(
     where: str,
 ) -> None:
-    """The stack and role descriptions, which console and IAM viewers see, state the Logs grant."""
+    """The stack and role descriptions, which console and IAM viewers see, state the Logs grant.
+
+    A runtime's spans are in aws/spans on split telemetry and in its endpoint's own group on
+    unified, so neither group is said to hold every runtime's spans.
+    """
     template = _template()
     description = (
         template["Description"]
@@ -441,8 +471,10 @@ def test_the_descriptions_name_the_log_group_reads_and_that_aws_spans_holds_ever
     assert group_reads
     assert sorted(a for a in group_reads if a not in description) == []
     assert "aws/spans" in description
-    assert "every runtime's spans" in description
+    assert "every runtime's spans" not in description
     assert "endpoint's own log group" in description
+    assert "unified telemetry" in description
+    assert "batch-evaluation result groups" in description
 
 
 _OMNI_QUERY_ACTIONS = {
@@ -662,3 +694,87 @@ def test_the_audit_statements_add_no_list_write_or_trace_read() -> None:
     assert not any(
         a.split(":")[1].startswith(("List", "Create", "Update", "Delete", "Start")) for a in granted
     )
+
+
+# --- what CloudFormation and IAM accept -----------------------------------------------------------
+
+# CloudFormation refuses a template whose Description is over 1,024 bytes, or a template body sent
+# inline (`--template-body`) over 51,200 bytes; IAM refuses a role Description over 1,000
+# characters.
+_STACK_DESCRIPTION_BYTES = 1024
+_TEMPLATE_BODY_BYTES = 51_200
+_ROLE_DESCRIPTION_CHARACTERS = 1000
+_INFRA_TEMPLATES = sorted(_TEMPLATE.parent.glob("*.yaml"))
+
+
+def _length_violations(body: str) -> list[str]:
+    """Every limit the template ``body`` is over: its size, its Description, a role Description."""
+    problems: list[str] = []
+    size = len(body.encode("utf-8"))
+    if size > _TEMPLATE_BODY_BYTES:
+        problems.append(f"template body: {size} bytes, over {_TEMPLATE_BODY_BYTES}")
+    template = yaml.load(body, Loader=_CfnLoader)
+    described = len(str(template.get("Description", "")).encode("utf-8"))
+    if described > _STACK_DESCRIPTION_BYTES:
+        problems.append(f"Description: {described} bytes, over {_STACK_DESCRIPTION_BYTES}")
+    for name, resource in (template.get("Resources") or {}).items():
+        if resource.get("Type") != "AWS::IAM::Role":
+            continue
+        role = (resource.get("Properties") or {}).get("Description")
+        if isinstance(role, str) and len(role) > _ROLE_DESCRIPTION_CHARACTERS:
+            problems.append(
+                f"{name} Description: {len(role)} characters, over {_ROLE_DESCRIPTION_CHARACTERS}"
+            )
+    return problems
+
+
+def test_every_template_under_infra_fits_cloudformations_size_limits() -> None:
+    assert _INFRA_TEMPLATES
+    found = {path.name: _length_violations(path.read_text()) for path in _INFRA_TEMPLATES}
+    assert found == {path.name: [] for path in _INFRA_TEMPLATES}
+
+
+@pytest.mark.parametrize(
+    ("where", "limit"),
+    [("stack", _STACK_DESCRIPTION_BYTES), ("role", _ROLE_DESCRIPTION_CHARACTERS)],
+)
+def test_the_stack_and_role_descriptions_stay_within_their_length_limits(
+    where: str, limit: int
+) -> None:
+    """Each phrase the descriptions must hold adds length; together they must still deploy."""
+    template = _template()
+    description = (
+        template["Description"]
+        if where == "stack"
+        else template["Resources"]["LiveTestRole"]["Properties"]["Description"]
+    )
+    assert len(description.encode("utf-8")) <= limit
+
+
+def _long_stack_description(template: dict[str, Any]) -> None:
+    template["Description"] = "x" * (_STACK_DESCRIPTION_BYTES + 1)
+
+
+def _long_role_description(template: dict[str, Any]) -> None:
+    properties = template["Resources"]["LiveTestRole"]["Properties"]
+    properties["Description"] = "x" * (_ROLE_DESCRIPTION_CHARACTERS + 1)
+
+
+def _long_body(template: dict[str, Any]) -> None:
+    template.setdefault("Metadata", {})["Padding"] = "x" * _TEMPLATE_BODY_BYTES
+
+
+@pytest.mark.parametrize(
+    ("change", "flagged"),
+    [
+        (_long_stack_description, "Description: 1025 bytes, over 1024"),
+        (_long_role_description, "LiveTestRole Description: 1001 characters, over 1000"),
+        (_long_body, "template body: "),
+    ],
+    ids=["stack-description", "role-description", "body"],
+)
+def test_a_template_over_a_length_limit_is_flagged(change: Any, flagged: str) -> None:
+    template = _template()
+    change(template)
+    [problem] = _length_violations(yaml.safe_dump(template, sort_keys=False))
+    assert problem.startswith(flagged)

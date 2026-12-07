@@ -34,7 +34,10 @@ See [Route your agent through Calibrated Agent Evaluation](../route-your-agent.m
 ## What you get
 
 An owned trace per sample: the agent's step with every tool call, its arguments and results. The
-sample's metadata can carry the trace id and taxonomy cell.
+sample's metadata can carry the trace id and taxonomy cell. When `InspectExecutor` runs a sample
+whose metadata names no trace id, the id is the eval's own id and the sample id
+(`<eval id>/<sample id>`), so running the same task again stores new traces beside the first run's
+instead of on top of them.
 
 ## Limits
 

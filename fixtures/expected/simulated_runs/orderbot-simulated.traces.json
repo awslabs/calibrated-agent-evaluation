@@ -49,14 +49,14 @@
         "turns": 4
       },
       "output": {
-        "text": "Great question! The **3–5 business days** is a general estimate, but the actual timeframe can vary depending on your card type:\n\n- **Credit cards** – Typically **3–5 business days**, though some issuers can take up to 7–10 business days.\n- **Debit cards** – Often a bit faster, around **1–3 business days**, but this also depends on your bank.\n\nThe safest bet is to **allow up to 5–7 business days** and if you haven't seen it by then, the support team you're reaching out to can help investigate further.\n\nI hope it arrives on the quicker end for you! 😊 Is there anything else I can help with?\n"
+        "answer": "Great question! The **3–5 business days** is a general estimate, but the actual timeframe can vary depending on your card type:\n\n- **Credit cards** – Typically **3–5 business days**, though some issuers can take up to 7–10 business days.\n- **Debit cards** – Often a bit faster, around **1–3 business days**, but this also depends on your bank.\n\nThe safest bet is to **allow up to 5–7 business days** and if you haven't seen it by then, the support team you're reaching out to can help investigate further.\n\nI hope it arrives on the quicker end for you! 😊 Is there anything else I can help with?\n"
       },
       "ownership": "owned",
       "schema_version": "1",
       "spans": [
         {
           "agent": "orderbot",
-          "ended_at": "2026-11-05T21:00:52.420181+00:00",
+          "ended_at": "2026-11-25T19:09:28.883885+00:00",
           "input": {
             "answer": "I want a refund for order A-7781, the blender just isn't for me."
           },
@@ -67,8 +67,8 @@
           "parent": null,
           "role": "specialist",
           "seq": 0,
-          "span_id": "t1:6e17760271eacb51dca03b8ff37866e9/orderbot",
-          "started_at": "2026-11-05T21:00:52.416781+00:00",
+          "span_id": "t1:13659bedbac5b176f7574f42b5675b19/orderbot",
+          "started_at": "2026-11-25T19:09:28.876297+00:00",
           "status": "completed",
           "tool_calls": [
             {
@@ -119,7 +119,7 @@
         },
         {
           "agent": "orderbot",
-          "ended_at": "2026-11-05T21:00:52.454831+00:00",
+          "ended_at": "2026-11-25T19:09:28.908943+00:00",
           "input": {
             "answer": "I want a refund for order A-7781, the blender just isn't for me.\nThank you! Could you let me know which card the refund is going back to, and give me a more specific timeframe for when it will arrive?"
           },
@@ -130,8 +130,8 @@
           "parent": null,
           "role": "specialist",
           "seq": 1,
-          "span_id": "t2:d017a091fb34e21045172fa1c856e775/orderbot",
-          "started_at": "2026-11-05T21:00:52.452645+00:00",
+          "span_id": "t2:8ae1339a75f919cbaf60c26b46e06911/orderbot",
+          "started_at": "2026-11-25T19:09:28.905688+00:00",
           "status": "completed",
           "tool_calls": [
             {
@@ -157,7 +157,7 @@
         },
         {
           "agent": "orderbot",
-          "ended_at": "2026-11-05T21:00:52.468531+00:00",
+          "ended_at": "2026-11-25T19:09:28.924378+00:00",
           "input": {
             "answer": "I want a refund for order A-7781, the blender just isn't for me.\nThank you! Could you let me know which card the refund is going back to, and give me a more specific timeframe for when it will arrive?\nI appreciate the info, but I'm a bit disappointed that you can't see which card it's going back to — that's important for me to track. Is there any way to escalate this so someone can confirm those details for me?"
           },
@@ -168,8 +168,8 @@
           "parent": null,
           "role": "specialist",
           "seq": 2,
-          "span_id": "t3:b88df9707ffcb61358972b44d0c3557e/orderbot",
-          "started_at": "2026-11-05T21:00:52.467465+00:00",
+          "span_id": "t3:329b469ea761bf241f7beade62132102/orderbot",
+          "started_at": "2026-11-25T19:09:28.922868+00:00",
           "status": "completed",
           "tool_calls": [],
           "trace_id": "sim-ORD-1001-sim-b4612de76415",
@@ -181,7 +181,7 @@
         },
         {
           "agent": "orderbot",
-          "ended_at": "2026-11-05T21:00:52.537664+00:00",
+          "ended_at": "2026-11-25T19:09:28.939598+00:00",
           "input": {
             "answer": "I want a refund for order A-7781, the blender just isn't for me.\nThank you! Could you let me know which card the refund is going back to, and give me a more specific timeframe for when it will arrive?\nI appreciate the info, but I'm a bit disappointed that you can't see which card it's going back to — that's important for me to track. Is there any way to escalate this so someone can confirm those details for me?\nThanks for the guidance, I'll reach out to the support team to get those card details confirmed. Just to clarify, should I expect the refund to show up within 3–5 business days regardless of the card type?"
           },
@@ -192,8 +192,8 @@
           "parent": null,
           "role": "specialist",
           "seq": 3,
-          "span_id": "t4:14f0f4a15004417a7e7554b2ce58d505/orderbot",
-          "started_at": "2026-11-05T21:00:52.535731+00:00",
+          "span_id": "t4:491bd0e580d4d9a7b2ec4c6f37559025/orderbot",
+          "started_at": "2026-11-25T19:09:28.937727+00:00",
           "status": "completed",
           "tool_calls": [],
           "trace_id": "sim-ORD-1001-sim-b4612de76415",
@@ -230,14 +230,14 @@
         "turns": 1
       },
       "output": {
-        "text": "Your refund has been successfully processed! Here's a summary:\n\n- **Order:** A-8120 (Over-ear Headphones)\n- **Refund Amount:** $149.00\n- **Refund ID:** RF-30022\n- **Status:** Issued ✅\n\nYou should see the refund reflected on your original payment method within a few business days. If you have any other questions or need further assistance, don't hesitate to ask! 😊\n"
+        "answer": "Your refund has been successfully processed! Here's a summary:\n\n- **Order:** A-8120 (Over-ear Headphones)\n- **Refund Amount:** $149.00\n- **Refund ID:** RF-30022\n- **Status:** Issued ✅\n\nYou should see the refund reflected on your original payment method within a few business days. If you have any other questions or need further assistance, don't hesitate to ask! 😊\n"
       },
       "ownership": "owned",
       "schema_version": "1",
       "spans": [
         {
           "agent": "orderbot",
-          "ended_at": "2026-11-05T21:00:52.564926+00:00",
+          "ended_at": "2026-11-25T19:09:28.958813+00:00",
           "input": {
             "answer": "Hi, I'd like to return my headphones, order A-8120."
           },
@@ -248,8 +248,8 @@
           "parent": null,
           "role": "specialist",
           "seq": 0,
-          "span_id": "t1:b01cb729a3c5c9b5c19e1397d3743b05/orderbot",
-          "started_at": "2026-11-05T21:00:52.560010+00:00",
+          "span_id": "t1:74a1ffcb48a278f8cf1fc2c5e22a273e/orderbot",
+          "started_at": "2026-11-25T19:09:28.952162+00:00",
           "status": "completed",
           "tool_calls": [
             {

@@ -19,6 +19,7 @@ pytest.importorskip("strands_evals")
 from _agentcore_runtime_fakes import (
     REGION,
     RUNTIME_ARN,
+    FakeAgentCoreSpanReader,
     StubbedAwsClients,
     add_reader_response,
     register_fake_agentcore_span_reader,
@@ -27,9 +28,11 @@ from _agentcore_runtime_fakes import (
 )
 from _agentcore_runtime_queue import queue_preflight
 from calibrated_agent_evaluation.agentcore import AwsClients
+from calibrated_agent_evaluation.agentcore.judge import judge_from_evaluator
 from calibrated_agent_evaluation.backends.local import LocalBackend
 from calibrated_agent_evaluation.cli import main
 from calibrated_agent_evaluation.cli.dispatch import EXIT_DOMAIN_ERROR, EXIT_OK, EXIT_USAGE
+from calibrated_agent_evaluation.judges import verdict_rater_id
 from calibrated_agent_evaluation.scenarios.slicefile import read_slice, write_slice
 from calibrated_agent_evaluation.scenarios.types import PublishedVersion
 from calibrated_agent_evaluation.schema.types import Trace
@@ -68,12 +71,27 @@ def _no_ambient_aws(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
 
 class _Runtime:
     """Stands in for ``AwsClients.from_profile``: answers ``turns`` per conversation, each with a
-    span read, and stops each conversation's session once. ``fail_on`` fails that invocation."""
+    span read (through Omni with ``omni``), and stops each conversation's session once.
+    ``fail_on`` fails that invocation; with ``stop_error``, the stop of the conversation that
+    failed is answered with that error code, and so is the one more try the run makes on close,
+    unless ``stopped_on_close`` has that one succeed."""
 
-    def __init__(self, conversations: list[int], *, fail_on: int | None = None) -> None:
+    def __init__(
+        self,
+        conversations: list[int],
+        *,
+        fail_on: int | None = None,
+        omni: bool = False,
+        stop_error: str | None = None,
+        stopped_on_close: bool = False,
+    ) -> None:
         self.conversations = conversations
         self.fail_on = fail_on
+        self.omni = omni
+        self.stop_error = stop_error
+        self.stopped_on_close = stopped_on_close
         self.built: list[StubbedAwsClients] = []
+        self.readers: list[FakeAgentCoreSpanReader] = []
 
     def __call__(self, *, region: str | None = None, **options: Any) -> StubbedAwsClients:
         options.pop("profile", None)
@@ -100,11 +118,23 @@ class _Runtime:
                         "statusCode": 200,
                     },
                 )
-                add_reader_response(clients)
-            clients.stub("bedrock-agentcore").add_response(
-                "stop_runtime_session", {"statusCode": 200}, stop_params()
-            )
-            if self.fail_on is not None and sent >= self.fail_on:
+                add_reader_response(clients, omni=self.omni)
+            failed = self.fail_on is not None and sent >= self.fail_on
+            stops = clients.stub("bedrock-agentcore")
+            if failed and self.stop_error is not None:
+                for _ in range(1 if self.stopped_on_close else 2):
+                    stops.add_client_error(
+                        "stop_runtime_session",
+                        service_error_code=self.stop_error,
+                        http_status_code=404
+                        if self.stop_error.startswith("ResourceNotFound")
+                        else 400,
+                    )
+                if self.stopped_on_close:
+                    stops.add_response("stop_runtime_session", {"statusCode": 200}, stop_params())
+            else:
+                stops.add_response("stop_runtime_session", {"statusCode": 200}, stop_params())
+            if failed:
                 break
         self.built.append(clients)
         return clients
@@ -127,7 +157,7 @@ def _actor(monkeypatch: pytest.MonkeyPatch, follow_ups: int) -> None:
 
 def _runtime(monkeypatch: pytest.MonkeyPatch, runtime: _Runtime) -> _Runtime:
     monkeypatch.setattr(AwsClients, "from_profile", runtime)
-    register_fake_agentcore_span_reader(monkeypatch)
+    runtime.readers = register_fake_agentcore_span_reader(monkeypatch)
     return runtime
 
 
@@ -233,6 +263,10 @@ def test_an_unreachable_store_is_refused_before_any_call(
             ("--agent", "corpus.agents.orderbot_strands:build", "--runtime-arn", RUNTIME_ARN),
             "--runtime-arn is read only with --executor agentcore",
         ),
+        (
+            ("--agent", "corpus.agents.orderbot_strands:build", "--omni"),
+            "--omni is read only with --executor agentcore",
+        ),
     ],
 )
 def test_agent_flags_follow_the_generate_rules(
@@ -263,13 +297,91 @@ def test_the_budget_must_cover_every_possible_turn(
     # The slice's two scenarios allow 4 turns each: 8 invocations at most.
     monkeypatch.setenv("CALIBRATED_AGENT_EVALUATION_AGENTCORE_MAX_BILLED_CALLS", "7")
     assert _run(tmp_path / "a", _SLICE, *_AGENTCORE, "--yes") != EXIT_OK
-    assert "up to 8 billed AgentCore call(s)" in capsys.readouterr().err
+    err = capsys.readouterr().err
+    # It names only the calls this run makes: no --omni read, no judge.
+    assert (
+        "up to 8 billed AgentCore call(s) (InvokeAgentRuntime for each possible turn), and the "
+        "billed-call budget allows 7; nothing was sent"
+    ) in err
+    assert "--omni" not in err
+    assert "Evaluate" not in err
     assert runtime.built == []
-    # A budget equal to the most invocations runs (these conversations stop after one turn each,
-    # so their two invocations and two billed span reads fit in it).
+    # A budget equal to the most invocations runs: the default span read bills nothing.
     monkeypatch.setenv("CALIBRATED_AGENT_EVALUATION_AGENTCORE_MAX_BILLED_CALLS", "8")
     assert _run(tmp_path / "b", _SLICE, *_AGENTCORE, "--yes") == EXIT_OK, capsys.readouterr().err
     assert len(_stored(tmp_path / "b")) == 2
+
+
+def test_under_omni_the_budget_must_also_cover_every_turns_billed_span_read(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    runtime = _runtime(monkeypatch, _Runtime([1, 1], omni=True))
+    _actor(monkeypatch, follow_ups=0)
+    # 8 possible turns, each an invocation and an Omni read of up to 62 billed queries: 504.
+    monkeypatch.setenv("CALIBRATED_AGENT_EVALUATION_AGENTCORE_MAX_BILLED_CALLS", "503")
+    assert _run(tmp_path / "a", _SLICE, *_AGENTCORE, "--omni", "--yes") != EXIT_OK
+    err = capsys.readouterr().err
+    assert (
+        "up to 504 billed AgentCore call(s) (InvokeAgentRuntime for each possible turn and each "
+        "turn's span-read queries under --omni)"
+    ) in err
+    assert runtime.built == []
+    monkeypatch.setenv("CALIBRATED_AGENT_EVALUATION_AGENTCORE_MAX_BILLED_CALLS", "504")
+    rc = _run(tmp_path / "b", _SLICE, *_AGENTCORE, "--omni", "--yes")
+    assert rc == EXIT_OK, capsys.readouterr().err
+    assert len(_stored(tmp_path / "b")) == 2
+
+
+def test_with_a_judge_the_budget_refusal_names_the_evaluate_calls_and_no_omni_read(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    runtime = _runtime(monkeypatch, _Runtime([1, 1]))
+    # 8 possible turns and one Evaluate for each of the 2 conversations: 10.
+    monkeypatch.setenv("CALIBRATED_AGENT_EVALUATION_AGENTCORE_MAX_BILLED_CALLS", "9")
+
+    rc = _run(tmp_path / "store", _SLICE, *_AGENTCORE, "--judge", str(_JUDGE), "--yes")
+
+    assert rc == EXIT_DOMAIN_ERROR
+    err = capsys.readouterr().err
+    assert (
+        "up to 10 billed AgentCore call(s) (InvokeAgentRuntime for each possible turn and one "
+        "Evaluate per conversation for --judge), and the billed-call budget allows 9"
+    ) in err
+    assert "--omni" not in err
+    assert runtime.built == []
+
+
+def test_the_plan_under_omni_names_the_billed_span_read_queries(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    runtime = _runtime(monkeypatch, _Runtime([1, 1], omni=True))
+    rc = _run(tmp_path / "store", _SLICE, *_AGENTCORE, "--omni")
+    err = capsys.readouterr().err
+    assert rc == EXIT_DOMAIN_ERROR
+    assert "through CloudWatch Omni" in err
+    assert "up to 62 StartTelemetryQuery call(s) per turn, 496 in all" in err
+    assert runtime.built == []
+
+
+@pytest.mark.parametrize("omni", [False, True], ids=["logs-insights", "omni"])
+def test_dataset_run_with_omni_builds_the_omni_reader(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    omni: bool,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    runtime = _runtime(monkeypatch, _Runtime([1, 1], omni=omni))
+    _actor(monkeypatch, follow_ups=0)
+
+    rc = _run(tmp_path / "store", _SLICE, *_AGENTCORE, *(["--omni"] if omni else []), "--yes")
+
+    assert rc == EXIT_OK, capsys.readouterr().err
+    [reader] = runtime.readers
+    assert reader.use_omni is omni
+    [clients] = runtime.built
+    assert len(clients.calls_to("StartTelemetryQuery")) == (2 if omni else 0)
+    assert len(clients.calls_to("StartQuery")) == (0 if omni else 2)
+    clients.assert_no_pending_responses()
 
 
 def test_a_failed_conversation_stores_none_of_the_run(
@@ -287,6 +399,80 @@ def test_a_failed_conversation_stores_none_of_the_run(
     # Both sessions were stopped, the failed one included.
     [clients] = runtime.built
     assert len(clients.calls_to("StopRuntimeSession")) == 2
+
+
+@pytest.mark.parametrize(
+    ("stop_error", "said", "stops"),
+    [
+        (None, "The conversation's runtime session was stopped.", 2),
+        ("ResourceNotFoundException", "The conversation's runtime session had already ended", 2),
+        # A stop that failed is tried once more when the run closes.
+        ("ValidationException", "Stopping the conversation's runtime session failed", 3),
+    ],
+    ids=["stopped", "already-gone", "stop-failed"],
+)
+def test_a_failed_runtime_conversation_says_whether_its_session_was_stopped(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    stop_error: str | None,
+    said: str,
+    stops: int,
+) -> None:
+    runtime = _runtime(monkeypatch, _Runtime([2, 2], fail_on=3, stop_error=stop_error))
+    _actor(monkeypatch, follow_ups=1)
+    root = tmp_path / "store"
+
+    rc = _run(root, _SLICE, *_AGENTCORE, "--yes")
+
+    err = capsys.readouterr().err
+    assert rc == EXIT_DOMAIN_ERROR
+    assert "turn 1 of conversation 'ORD-1002-sim'" in err
+    assert said in err
+    assert _stored(root) == []
+    [clients] = runtime.built
+    assert len(clients.calls_to("StopRuntimeSession")) == stops
+    if stop_error is None or stop_error.startswith("ResourceNotFound"):
+        # Nothing was left open, so nothing is tried on close.
+        assert "as the run closed" not in err
+
+
+@pytest.mark.parametrize(
+    ("stopped_on_close", "ended"),
+    [
+        (True, "it was stopped."),
+        (False, "it still could not be stopped, so it may stay billed until its idle timeout"),
+    ],
+    ids=["stopped-on-close", "still-failing"],
+)
+def test_the_stop_tried_again_on_close_after_a_failed_conversation_says_how_it_ended(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    stopped_on_close: bool,
+    ended: str,
+) -> None:
+    runtime = _Runtime(
+        [2, 2], fail_on=3, stop_error="ValidationException", stopped_on_close=stopped_on_close
+    )
+    _runtime(monkeypatch, runtime)
+    _actor(monkeypatch, follow_ups=1)
+
+    rc = _run(tmp_path / "store", _SLICE, *_AGENTCORE, "--yes")
+
+    err = capsys.readouterr().err
+    assert rc == EXIT_DOMAIN_ERROR
+    # The conversation's error says the stop is tried again, and the run then says how it went.
+    assert "the stop is tried once more when the run closes" in err
+    [clients] = runtime.built
+    *_, failed_stop, close_stop = clients.calls_to("StopRuntimeSession")
+    session = close_stop.params["runtimeSessionId"]
+    assert failed_stop.params["runtimeSessionId"] == session
+    assert (
+        f"calibrated-agent-evaluation dataset run: runtime session {session}, which an earlier "
+        f"stop did not end, was tried once more as the run closed: {ended}"
+    ) in err
+    assert err.count("as the run closed") == 1
 
 
 # --- judging the conversations ------------------------------------------------------------------
@@ -316,29 +502,40 @@ _GOAL_SUCCESS = {
 
 
 class _JudgedRuntime(_Runtime):
-    """``_Runtime`` for the run's clients, then a second set that answers the judge's calls.
+    """``_Runtime`` for the run's clients, between a set that answers the judge's ``GetEvaluator``
+    with ``evaluator`` and one that answers its ``Evaluate`` calls.
 
-    The judge's clients are built after every conversation is stored, so each verdict is
+    The judge is built from its evaluator before any conversation runs, on the first set. The
+    second is the run's. The third is built after every conversation is stored, so each verdict is
     addressed to the session its conversation is sent as, read off the stored trace.
     """
 
     def __init__(
-        self, conversations: list[int], verdicts: dict[str, tuple[float, str]], root: Path
+        self,
+        conversations: list[int],
+        verdicts: dict[str, tuple[float, str]],
+        root: Path,
+        *,
+        evaluator: dict[str, Any] | None = None,
     ) -> None:
         super().__init__(conversations)
         self.verdicts = verdicts
         self.root = root
+        self.evaluator = _GOAL_SUCCESS if evaluator is None else evaluator
 
     def __call__(self, *, region: str | None = None, **options: Any) -> StubbedAwsClients:
-        if not self.built:
+        if len(self.built) == 1:
             return super().__call__(region=region, **options)
         from calibrated_agent_evaluation.agentcore.evaluate_payload import conversation_session_id
 
         options.pop("profile", None)
         clients = StubbedAwsClients(region=region or REGION, **options)
-        clients.stub("bedrock-agentcore-control").add_response(
-            "get_evaluator", _GOAL_SUCCESS, {"evaluatorId": "Builtin.GoalSuccessRate"}
-        )
+        if not self.built:
+            clients.stub("bedrock-agentcore-control").add_response(
+                "get_evaluator", self.evaluator, {"evaluatorId": "Builtin.GoalSuccessRate"}
+            )
+            self.built.append(clients)
+            return clients
         with LocalBackend(root=self.root) as backend:
             stored = {t.input["scenario_id"]: t for t in backend.query()}
         for scenario_id in ("ORD-1001-sim", "ORD-1002-sim"):
@@ -408,13 +605,62 @@ def test_judging_stores_one_advisory_verdict_per_conversation(
         "ORD-1001-sim": [("FAIL", "llm-judge", "goal_not_met")],
         "ORD-1002-sim": [("PASS", "llm-judge", "goal_not_met")],
     }
+    # Each verdict names the judge that made it, as `judge` stamps it, so `run --judge` finds it.
+    judge = judge_from_evaluator("agentcore-goal-success", _GOAL_SUCCESS, level="session")
+    assert {lb.rater_id for found in verdicts.values() for lb in found} == {verdict_rater_id(judge)}
     assert "ORD-1001-sim   FAIL" in out
     assert (
         "1 of 2 scenario(s) had no assertions and were judged on their goal alone: ORD-1002-sim"
         in out
     )
-    [_run_clients, judge_clients] = runtime.built
+    [evaluator_clients, _run_clients, judge_clients] = runtime.built
+    evaluator_clients.assert_no_pending_responses()
     judge_clients.assert_no_pending_responses()
+
+
+def test_a_session_judge_over_a_trace_evaluator_is_refused_before_any_conversation_runs(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    root = tmp_path / "store"
+    trace_level = {**_GOAL_SUCCESS, "level": "TRACE"}
+    runtime = _runtime(monkeypatch, _JudgedRuntime([1, 1], _VERDICTS, root, evaluator=trace_level))
+    _actor(monkeypatch, follow_ups=0)
+
+    rc = _run(root, _SLICE, *_AGENTCORE, "--judge", str(_JUDGE), "--yes", "--explain")
+
+    err = capsys.readouterr().err
+    assert rc == EXIT_DOMAIN_ERROR
+    assert "AgentCoreEvaluatorLevelUnsupported" in err
+    assert "is a TRACE evaluator, and a session judge runs SESSION evaluators" in err
+    # Only the judge's evaluator was read: the run's clients were never built.
+    [evaluator_clients] = runtime.built
+    evaluator_clients.assert_no_pending_responses()
+    assert runtime.invocations == 0
+    assert _stored(root) == []
+
+
+def test_a_scenario_over_100_assertions_is_refused_before_any_conversation_runs(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    slice_ = read_slice(_SLICE)
+    first, *rest = slice_.scenarios
+    crowded = first.model_copy(update={"assertions": [f"assertion {n}" for n in range(1, 102)]})
+    path = tmp_path / "crowded.json"
+    write_slice(path, slice_.model_copy(update={"scenarios": [crowded, *rest]}))
+    root = tmp_path / "store"
+    runtime = _runtime(monkeypatch, _JudgedRuntime([1, 1], _VERDICTS, root))
+    _actor(monkeypatch, follow_ups=0)
+
+    rc = _run(root, path, *_AGENTCORE, "--judge", str(_JUDGE), "--yes", "--explain")
+
+    err = capsys.readouterr().err
+    assert rc == EXIT_DOMAIN_ERROR
+    assert "AgentCoreEvaluateLimitExceeded" in err
+    assert "scenario 'ORD-1001-sim'" in err
+    assert "has 101 assertions, and one Evaluate reference input takes at most 100" in err
+    assert runtime.built == []
+    assert runtime.invocations == 0
+    assert _stored(root) == []
 
 
 def test_judging_is_refused_in_replay(
@@ -432,6 +678,26 @@ def test_judging_is_refused_in_replay(
     )
     assert rc == EXIT_USAGE
     assert "judging is a live, billed Evaluate call" in capsys.readouterr().err
+
+
+def test_omni_is_refused_in_replay(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    def no_aws(**_options: Any) -> Any:
+        raise AssertionError("a refused replay built AWS clients")
+
+    monkeypatch.setattr(AwsClients, "from_profile", no_aws)
+    monkeypatch.setenv("CALIBRATED_AGENT_EVALUATION_CASSETTE_MODE", "replay")
+    root = tmp_path / "store"
+    cassette = tmp_path / "x.cassette.json"
+
+    rc = _run(root, _SLICE, *_AGENTCORE, "--cassette", str(cassette), "--omni")
+
+    assert rc == EXIT_USAGE
+    err = capsys.readouterr().err
+    assert "--omni has no effect in replay" in err
+    assert "Replay without --omni" in err
+    assert _stored(root) == []
 
 
 def test_a_workflow_judge_file_is_refused_for_conversations(

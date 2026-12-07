@@ -82,8 +82,16 @@ class CassetteModel(Model):
             yield event
 
     def _model_stamp(self) -> dict[str, Any] | None:
-        """The wrapped model's id and decoding config, which each recorded entry carries."""
-        config = dict(_jsonable(self._inner.get_config()) or {})
+        """The wrapped model's id and decoding config, which each recorded entry carries.
+
+        Read before the call, so a config holding a value that is not JSON is refused before
+        anything is sent: recorded as its text, it could hold a memory address that no later
+        process matches, and the entry would never replay.
+
+        Raises:
+            CassetteError: The config holds a value that is not JSON.
+        """
+        config = dict(self._inner.get_config() or {})
         model_id = config.pop("model_id", None)
         return model_stamp(None if model_id is None else str(model_id), config)
 

@@ -154,7 +154,7 @@ rater in the store.
   `--cassette PATH --cassette-mode record` on `calibrate`, `bias` or `judge`, commit the cassette,
   and pass `--cassette PATH` in the job. Replay is the default mode and needs no credentials; a
   trace the cassette never recorded fails. Record mode always calls the live model and overwrites
-  replies already in the cassette.
+  the replies the same model already recorded in the cassette.
 - Live, for new PR traces: the `inspect` extra, and credentials from the CI secret store. For
   Bedrock, use an assumed IAM role, not long-lived keys.
 
@@ -166,6 +166,7 @@ rater in the store.
 | 1 | With `--ci`, a mode failed the gate. Also any refusal, and a failed `--publish`. |
 | 2 | A usage error: an unknown flag or value. |
 | 3 | With `--fail-on-drift`, input drift or a stale judge was flagged and the gate did not fail. |
+| 130 | The command was stopped with Ctrl-C (SIGINT); it printed one line saying so. |
 
 A failing gate exits 1 even when drift is flagged too, so a job that treats any non-zero code as a
 failure needs no special case. A job that wants drift to warn without blocking can allow exit 3.
@@ -194,7 +195,8 @@ name, whatever `--backend` is. The run is recorded before the publish starts. If
 the job exits 1 and prints `Run recorded as <id>; publish failed: ...`.
 
 `calibrated-agent-evaluation results --out FILE` writes every stored estimate (bounds, rates, drift,
-and each refusal with its reason) to one CSV, a row each:
+the pass-rate bound and bar of each mode a run gated, and each refusal with its reason) to one CSV,
+a row each:
 
 ```text
 --8<-- "fixtures/expected/docs/guide-results.txt"

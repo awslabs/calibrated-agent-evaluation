@@ -23,7 +23,10 @@ from __future__ import annotations
 from collections.abc import Iterable, Iterator
 from typing import Any
 
-from calibrated_agent_evaluation.agentcore.errors import AgentCoreScoreIncomplete
+from calibrated_agent_evaluation.agentcore.errors import (
+    AgentCoreScoreCategorical,
+    AgentCoreScoreIncomplete,
+)
 from calibrated_agent_evaluation.agentcore.judge import (
     ScaleValue,
     outcome_for_value,
@@ -52,8 +55,8 @@ def _evaluator_names(result: dict[str, Any]) -> set[str]:
 
 
 def _advisory_outcome(value: float | None, label: str | None, *, inverted: bool) -> Outcome:
-    # A categorical evaluator can report a non-numeric score; only a real number is comparable, so
-    # guard the comparison rather than let a str/float TypeError escape the typed-error boundary.
+    # A result can carry a non-numeric value; only a real number is comparable, so guard the
+    # comparison rather than let a str/float TypeError escape the typed-error boundary.
     number = value if isinstance(value, (int, float)) and not isinstance(value, bool) else None
     if inverted:
         # Mirror the default's "only a perfect score passes": for an evaluator that scores failures
@@ -82,10 +85,13 @@ def result_to_label(
 
     ``inverted`` says the evaluator scores failures high, so the outcome is flipped. The judge path
     passes its judge's direction (a derived evaluator's results name only itself, not its base);
-    left ``None``, the direction is looked up from the evaluator the result names.
+    left ``None``, the direction is looked up from the evaluator the result names, and the result
+    is mapped with no judge: a result with a label and no numeric value, which is what a
+    categorical rating scale gives, has no scale to read its label against and is refused.
 
     Raises :class:`AgentCoreScoreIncomplete` when the record lacks a trace/session id or has no
-    value or label, rather than storing a label with an empty or inferred field, and
+    value or label, rather than storing a label with an empty or inferred field,
+    :class:`AgentCoreScoreCategorical` for a label with no value mapped with no judge, and
     :class:`AgentCoreNoPassDirection` when the evaluator's score has no pass direction.
     """
     # An explicit ``job_id`` wins; otherwise fall back to the one the reader carried on the record
@@ -118,10 +124,24 @@ def result_to_label(
     # re-read dedups). A job id, when present, distinguishes a batch result from an online one.
     provenance = f"[agentcore evaluator={arn} value={value} label={label_str!r}"
     provenance += f" job={job_id}]" if job_id else "]"
+    judged = inverted is not None
     if inverted is None:
         inverted = scores_inverted(_evaluator_names(result))
-    if rating_scale and isinstance(value, (int, float)) and not isinstance(value, bool):
-        outcome = outcome_for_value(float(value), rating_scale, inverted=inverted)
+    number = (
+        float(value) if isinstance(value, (int, float)) and not isinstance(value, bool) else None
+    )
+    if not judged and label_str and number is None:
+        # A label with no value is what a categorical scale gives, and with no judge there is no
+        # scale to say which label is a pass.
+        raise AgentCoreScoreCategorical(
+            f"evaluation result for trace {trace_id!r} from {name} carries the label "
+            f"{label_str!r} and no value, as a categorical rating scale's results do; with no "
+            "judge built from the evaluator there is no scale to say which label is a pass, so "
+            "it is counted as unreadable rather than stored as PASS or FAIL. Score with an "
+            "evaluator that has a numerical rating scale to store its results"
+        )
+    if rating_scale and number is not None:
+        outcome = outcome_for_value(number, rating_scale, inverted=inverted)
     else:
         outcome = _advisory_outcome(value, label_str, inverted=inverted)
     return Label(
@@ -137,10 +157,11 @@ def read_scores(results: Iterable[dict[str, Any]], *, job_id: str | None = None)
     """Map a stream of AgentCore evaluation results to advisory labels.
 
     Raises, at the record that cannot be mapped, the error :func:`result_to_label` raises:
-    :class:`AgentCoreScoreIncomplete` for a record with no trace or session id or no verdict, and
-    :class:`AgentCoreNoPassDirection` for an evaluator with no pass direction. Nothing is skipped
-    silently; a caller that wants to skip such records maps each one with :func:`result_to_label`
-    and counts the ones it skips, as
+    :class:`AgentCoreScoreIncomplete` for a record with no trace or session id or no verdict,
+    :class:`AgentCoreScoreCategorical` for a label with no value (a categorical scale's result),
+    and :class:`AgentCoreNoPassDirection` for an evaluator with no pass direction. Nothing is
+    skipped silently; a caller that wants to skip such records maps each one with
+    :func:`result_to_label` and counts the ones it skips, as
     :func:`calibrated_agent_evaluation.agentcore.ingest.ingest_agentcore` does.
     """
     for result in results:

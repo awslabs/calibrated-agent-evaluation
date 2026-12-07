@@ -1,7 +1,9 @@
 # Troubleshooting
 
 When a command can't give you an answer, it exits 1 and says what to collect or change. A usage
-mistake exits 2. A Python traceback is a bug; please
+mistake exits 2. A command you stop with Ctrl-C prints one line saying it was interrupted and exits
+130; `dataset publish` also says what AgentCore holds and how to finish. A Python traceback is a
+bug; please
 [report it](https://github.com/awslabs/calibrated-agent-evaluation/issues). Add `--explain` (or set
 `CALIBRATED_AGENT_EVALUATION_EXPLAIN=1`) to see the numbers and record paths behind a result.
 In the library, errors derive from `calibrated_agent_evaluation.schema.CalibratedAgentEvaluationDataError`;
@@ -32,7 +34,9 @@ AgentCore messages are on [Bedrock AgentCore](../integrate/agentcore.md#troubles
 | an extra is not installed | the command needs a third-party package | run the command it prints; `calibrated-agent-evaluation doctor` lists them all ([Install](install.md)) |
 | `calibrated-agent-evaluation capture needs the OTel SDK and OTLP encoder` | the `strands` extra carries them, for any agent | install the `strands` extra (OTLP-JSON `ingest` needs no extra) |
 | `This needs the [agentcore] extra` | an AgentCore command or module was used without its extra | run the printed command |
-| `No AWS credentials were found for this command` | `calibrated-agent-evaluation doctor --agentcore`, `calibrated-agent-evaluation dataset publish` or `pull` found no usable profile or keys | set `AWS_PROFILE`, or pass `--profile` ([AgentCore](../integrate/agentcore.md)) |
+| `The AWS profile '...' named by AWS_PROFILE doesn't exist in your AWS config` (or `given with --profile`) | an AgentCore command, such as `calibrated-agent-evaluation doctor --agentcore` or `dataset publish`, was given a profile your AWS config doesn't have | name a profile that `aws configure list-profiles` lists, or unset `AWS_PROFILE` ([AgentCore](../integrate/agentcore.md)) |
+| `No AWS credentials were found` | no profile is set and no keys were found | set `AWS_PROFILE` to a profile that can reach the account, or pass `--profile` |
+| `no AWS region is configured` | the command found no region; the AWS SDK reads `AWS_DEFAULT_REGION` and the profile, not `AWS_REGION` | pass `--region`, set `AWS_DEFAULT_REGION`, or set a region on the profile |
 
 ??? failure "Output"
 

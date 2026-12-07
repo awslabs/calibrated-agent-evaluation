@@ -6,8 +6,9 @@
 ``answers`` writes a starter answer key listing the failure modes on the human FAIL labels in
 scope. ``build`` turns each trace every rater labeled FAIL into a single-turn scenario, taking the
 expected answer from the labels and the expected tool order and assertions from the answer key.
-Both read only the trace store and run on a bare install. ``publish`` and ``pull`` talk to
-AgentCore and need the ``[agentcore]`` extra; ``publish`` writes nothing without ``--yes``.
+Both read only the trace store, narrowed by ``--trace``, ``--frame`` and ``--failure-mode``, and
+run on a bare install. ``publish`` and ``pull`` talk to AgentCore and need the ``[agentcore]``
+extra; ``publish`` writes nothing without ``--yes``.
 ``run`` holds one simulated conversation per scenario of a simulated slice and stores each as a
 trace (see :mod:`calibrated_agent_evaluation.cli.stages.dataset_run`).
 """
@@ -17,6 +18,7 @@ from __future__ import annotations
 import argparse
 from collections.abc import Sequence
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 from calibrated_agent_evaluation._model import replace
 from calibrated_agent_evaluation.cli.dispatch import EXIT_OK, StageOutcome
@@ -24,12 +26,17 @@ from calibrated_agent_evaluation.cli.errors import CliError, UsageError
 from calibrated_agent_evaluation.scenarios.errors import ScenarioError
 from calibrated_agent_evaluation.schema.types import Label, Trace
 
+if TYPE_CHECKING:
+    # Only for annotations: the datasets module imports botocore, which the offline actions lack.
+    from calibrated_agent_evaluation.agentcore.datasets import DatasetPlan
+    from calibrated_agent_evaluation.scenarios.types import DatasetSlice, PublishedVersion
+
 _SHOW = 5
 
 # Which flags each action reads; any other flag given is refused rather than silently ignored.
 _FLAGS: dict[str, frozenset[str]] = {
-    "answers": frozenset({"out", "force", "failure_mode", "trace_id"}),
-    "build": frozenset({"out", "force", "failure_mode", "trace_id", "answers"}),
+    "answers": frozenset({"out", "force", "failure_mode", "trace_id", "frame"}),
+    "build": frozenset({"out", "force", "failure_mode", "trace_id", "frame", "answers"}),
     "publish": frozenset({"slice", "name", "yes", "profile", "region"}),
     "pull": frozenset({"out", "force", "dataset_id", "dataset_version", "profile", "region"}),
     "run": frozenset(
@@ -52,6 +59,7 @@ _FLAGS: dict[str, frozenset[str]] = {
             "config_bundle_version",
             "read_timeout",
             "log_dir",
+            "omni",
         }
     ),
 }
@@ -67,6 +75,7 @@ _FLAG_NAMES = {
     "force": "--force",
     "failure_mode": "--failure-mode",
     "trace_id": "--trace",
+    "frame": "--frame",
     "answers": "--answers",
     "slice": "SLICE",
     "name": "--name",
@@ -89,6 +98,7 @@ _FLAG_NAMES = {
     "config_bundle_version": "--config-bundle-version",
     "read_timeout": "--read-timeout",
     "log_dir": "--log-dir",
+    "omni": "--omni",
 }
 
 
@@ -131,25 +141,46 @@ def _refuse_existing_out(args: argparse.Namespace) -> None:
 
 
 def _store(args: argparse.Namespace) -> tuple[list[Trace], dict[str, list[Label]], list[str]]:
-    """The traces in scope, their labels, and one line per trace the scan left out."""
+    """The traces in scope (only ``--frame``'s, when given), their labels, and the scan's skips.
+
+    Raises:
+        CliError: ``--trace`` names a trace in another frame than ``--frame``'s.
+    """
     from calibrated_agent_evaluation.cli.backends import open_backend
     from calibrated_agent_evaluation.cli.scope import read_scope, skip_lines
 
+    frame = getattr(args, "frame", None)
     with open_backend(args) as backend:
         scan = read_scope(backend, args)
-        labels = {t.trace_id: list(backend.get_scores(t.trace_id)) for t in scan.traces}
-    return list(scan.traces), labels, skip_lines(scan)
+        traces = [t for t in scan.traces if not frame or t.frame == frame]
+        if getattr(args, "trace_id", None) and len(traces) < len(scan.traces):
+            # The one trace --trace names is outside the frame: say so, not that it needs labels.
+            [named] = scan.traces
+            raise CliError(
+                f"trace {named.trace_id!r} is in the {named.frame} frame, not the {frame} frame "
+                f"--frame names, so there is nothing to read; drop --frame, or pass --frame "
+                f"{named.frame}"
+            )
+        labels = {t.trace_id: list(backend.get_scores(t.trace_id)) for t in traces}
+    return traces, labels, skip_lines(scan)
+
+
+def _in_frame(args: argparse.Namespace) -> str:
+    """`` in the F frame`` when ``--frame`` narrowed the scope, else nothing."""
+    frame = getattr(args, "frame", None)
+    return f" in the {frame} frame" if frame else ""
 
 
 def _answers(args: argparse.Namespace) -> StageOutcome:
-    from calibrated_agent_evaluation.scenarios.build import starter_key
+    from calibrated_agent_evaluation.scenarios.build import left_out_of_key, starter_key
     from calibrated_agent_evaluation.scenarios.slicefile import write_json_model
 
     _refuse_existing_out(args)
     traces, labels, skipped = _store(args)
     key = starter_key(traces, labels, args.failure_mode)
     if not key.by_failure_mode:
-        raise CliError(_nothing_in_scope(args, len(traces)))
+        left_out = left_out_of_key(traces, labels, args.failure_mode)
+        raise CliError(_nothing_in_scope(args, len(traces), left_out))
     out = Path(args.out)
     write_json_model(out, key, force=bool(args.force))
     modes = list(key.by_failure_mode)
@@ -187,7 +218,8 @@ def _build(args: argparse.Namespace) -> StageOutcome:
     traces, labels, skipped = _store(args)
     result = build_slice(traces, labels, key, args.failure_mode)
     if result.slice is None:
-        raise CliError(_nothing_in_scope(args, len(traces)) + _left_out_text(result.left_out))
+        left_out = {**result.passed_over, **result.left_out}
+        raise CliError(_nothing_in_scope(args, len(traces), left_out))
     built: DatasetSlice = result.slice
     if previous is not None and previous.published is not None:
         built = DatasetSlice(
@@ -201,9 +233,9 @@ def _build(args: argparse.Namespace) -> StageOutcome:
         1 for s in built.scenarios if isinstance(s, PredefinedScenario) and s.expected_trajectory
     )
     summary = [
-        f"Built {n} scenario(s) from the human FAIL labels on {len(traces)} stored trace(s) and "
-        f"wrote them to {out}: {with_assertions} with assertions, {with_tools} with an expected "
-        "tool order.",
+        f"Built {n} scenario(s) from the human FAIL labels on {len(traces)} stored trace(s)"
+        f"{_in_frame(args)} and wrote them to {out}: {with_assertions} with assertions, "
+        f"{with_tools} with an expected tool order.",
     ]
     n_left = sum(len(ids) for ids in result.left_out.values())
     if n_left:
@@ -243,40 +275,102 @@ def _build(args: argparse.Namespace) -> StageOutcome:
 
 def _publish(args: argparse.Namespace) -> StageOutcome:
     from calibrated_agent_evaluation import agentcore
-    from calibrated_agent_evaluation.scenarios.slicefile import read_slice, write_slice
+    from calibrated_agent_evaluation._errors import Interrupted
+    from calibrated_agent_evaluation.scenarios.slicefile import read_slice
 
     slice_path = Path(args.slice)
     slice_ = read_slice(slice_path)
+    recorded = slice_.published
     name = str(args.name)
-    with agentcore.AwsClients.from_profile(
-        region=args.region, profile=args.profile, handlers=[agentcore.dataset_guard()]
-    ) as clients:
-        plan = agentcore.plan_publish(clients, slice_, name)
-        what = (
-            f"creates a new dataset {name!r}"
-            if plan.creates_dataset
-            else f"creates version {plan.next_version} of dataset {name!r} ({plan.existing_id})"
-        )
-        plan_lines = [
-            f"  dataset: {name} in {plan.region}",
-            f"  schema: {plan.schema_type}",
-            f"  scenarios: {plan.n_scenarios} ({plan.n_with_assertions} with assertions, "
-            f"{plan.n_with_trajectory} with an expected tool order)",
-        ]
-        if plan.unchanged and slice_.published is not None:
+    # What a Ctrl-C leaves at each point, for the one line the CLI prints; while it writes,
+    # agentcore.publish says what AgentCore holds itself.
+    left = f"nothing was written to AgentCore or {slice_path}; publish again"
+    try:
+        with agentcore.AwsClients.from_profile(
+            region=args.region, profile=args.profile, handlers=[agentcore.dataset_guard()]
+        ) as clients:
+            plan = agentcore.plan_publish(clients, slice_, name)
+            plan_lines = [
+                f"  dataset: {name} in {plan.region}",
+                f"  schema: {plan.schema_type}",
+                f"  scenarios: {plan.n_scenarios} ({plan.n_with_assertions} with assertions, "
+                f"{plan.n_with_trajectory} with an expected tool order)",
+            ]
+            if plan.unchanged and recorded is not None:
+                summary = [
+                    f"{slice_path} is unchanged since version {recorded.version} of "
+                    f"{recorded.dataset_name}, and the dataset's draft still matches it, so "
+                    "nothing was written.",
+                ]
+                return _outcome(summary, plan_lines)
+            if not args.yes:
+                summary = [
+                    f"Publishing {slice_path} {_planned(plan, recorded)}:",
+                    *plan_lines,
+                    "Nothing was written. Run the same command with --yes to publish.",
+                ]
+                return _outcome(summary, [])
+            published = agentcore.publish(clients, slice_, plan)
+            left = (
+                f"the draft of dataset {name!r} ({published.dataset_id}) holds the slice again, "
+                "and nothing is left to do"
+                if plan.refills_draft
+                else f"AgentCore holds version {published.version} of dataset {name!r} "
+                f"({published.dataset_id}), which {slice_path} may not record yet; publish again "
+                "to finish"
+            )
+        if plan.refills_draft and recorded is not None:
             summary = [
-                f"{slice_path} is unchanged since version {slice_.published.version} of "
-                f"{slice_.published.dataset_name}, so no new version was created.",
+                f"Refilled the draft of dataset {recorded.dataset_name} ({recorded.dataset_id}) "
+                f"from {slice_path}, which is unchanged since version {recorded.version}, so no "
+                "new version was created.",
             ]
             return _outcome(summary, plan_lines)
-        if not args.yes:
-            summary = [
-                f"Publishing {slice_path} {what}:",
-                *plan_lines,
-                "Nothing was written. Run the same command with --yes to publish.",
-            ]
-            return _outcome(summary, [])
-        published = agentcore.publish(clients, slice_, plan)
+        return _record(
+            slice_path, slice_, published, plan_lines, found=plan.existing_version is not None
+        )
+    except Interrupted:
+        raise
+    except KeyboardInterrupt as exc:
+        raise Interrupted(left) from exc
+
+
+def _planned(plan: DatasetPlan, recorded: PublishedVersion | None) -> str:
+    """What the publish plan does, as its first line says it."""
+    named = f"dataset {plan.name!r} ({plan.existing_id})"
+    found = plan.existing_version
+    if plan.creates_dataset:
+        return f"creates a new dataset {plan.name!r}"
+    if found is not None:
+        return (
+            f"records version {found.version} of {named} in the slice file: that version already "
+            "holds this slice's examples, so nothing is written to AgentCore"
+        )
+    if plan.refills_draft and recorded is not None:
+        return (
+            f"refills the draft of {named}, which no longer matches version {recorded.version}; "
+            "the slice is unchanged since that version, so no new version is created"
+        )
+    if plan.differing_newest is not None and recorded is not None:
+        return (
+            f"creates a new version of {named}: the dataset's newest version, "
+            f"{plan.differing_newest}, differs from version {recorded.version}, which this slice "
+            "records, and holds other examples than the slice"
+        )
+    return f"creates a new version of {named}"
+
+
+def _record(
+    slice_path: Path,
+    slice_: DatasetSlice,
+    published: PublishedVersion,
+    plan_lines: list[str],
+    *,
+    found: bool,
+) -> StageOutcome:
+    """Write the version the slice now lives in into its file, and say where that is."""
+    from calibrated_agent_evaluation.scenarios.slicefile import write_slice
+
     try:
         write_slice(slice_path, replace(slice_, published=published), force=True)
     except ScenarioError as exc:
@@ -285,9 +379,15 @@ def _publish(args: argparse.Namespace) -> StageOutcome:
             f"({published.dataset_arn}), but could not record it in {slice_path}: {exc}; pull "
             f"that version to recover the slice file"
         ) from exc
+    where = f"dataset {published.dataset_name} ({published.dataset_id}) in {published.region}"
+    done = (
+        f"Version {published.version} of {where} already held {slice_path}'s examples, so no "
+        "new version was created."
+        if found
+        else f"Published {slice_path} as version {published.version} of {where}."
+    )
     summary = [
-        f"Published {slice_path} as version {published.version} of dataset "
-        f"{published.dataset_name} ({published.dataset_id}) in {published.region}.",
+        done,
         f"The slice file now records {published.dataset_arn} version {published.version}.",
         "Next: run AgentCore's dataset evaluations on this version, or pull it back with "
         f"`calibrated-agent-evaluation dataset pull --dataset-id {published.dataset_id} --version "
@@ -327,19 +427,29 @@ def _outcome(summary: list[str], detail: list[str]) -> StageOutcome:
     )
 
 
-def _nothing_in_scope(args: argparse.Namespace, n_traces: int) -> str:
+def _nothing_in_scope(
+    args: argparse.Namespace, n_traces: int, left_out: dict[str, list[str]]
+) -> str:
+    """The refusal when nothing in scope qualifies, naming each trace left out and why."""
+    from calibrated_agent_evaluation.cli.scope import scope_note
+
+    scope = scope_note(args, n_traces) + _in_frame(args)
     if args.failure_mode:
-        return (
-            f"no trace-level human FAIL label with failure mode {args.failure_mode!r} on "
-            f"{n_traces} stored trace(s) is agreed by every rater, so there is nothing to build; "
-            "check the mode name (`calibrated-agent-evaluation dataset answers` lists the modes "
-            "in scope)"
+        refusal = (
+            f"no trace-level human FAIL label with failure mode {args.failure_mode!r} on {scope} "
+            "is agreed by every rater, so there is nothing to build; check the mode name "
+            "(`calibrated-agent-evaluation dataset answers` lists the modes in scope)"
         )
-    return (
-        f"no trace-level human FAIL label on {n_traces} stored trace(s) is agreed by every rater, "
-        "so there is nothing to build; label failures with `calibrated-agent-evaluation label "
-        "--serve` first"
-    )
+    else:
+        refusal = (
+            f"no trace-level human FAIL label on {scope} is agreed by every rater, so there is "
+            "nothing to build; label failures with `calibrated-agent-evaluation label --serve` "
+            "first"
+        )
+    n_left = sum(len(ids) for ids in left_out.values())
+    if not n_left:
+        return refusal
+    return f"{refusal}. Left out {n_left} trace(s):{_left_out_text(left_out)}"
 
 
 def _left_out_text(left_out: dict[str, list[str]]) -> str:

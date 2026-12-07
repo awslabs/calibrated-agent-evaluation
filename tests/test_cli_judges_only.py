@@ -89,6 +89,24 @@ def test_a_ci_store_built_from_a_judges_only_dump_admits_and_scores(trusted, tmp
     assert verdict.outcome == "FAIL"
 
 
+def test_a_judges_only_dump_and_its_load_take_the_langfuse_backend(
+    trusted, tmp_path, capsys, monkeypatch
+):
+    # A judges-only kit is the local root's records, so neither command opens a trace store.
+    def no_store(*_args: object, **_kwargs: object) -> None:
+        raise AssertionError("a judges-only dump or load opened the trace store")
+
+    monkeypatch.setattr("calibrated_agent_evaluation.cli.backends.open_backend", no_store)
+    dev, _cassette = trusted
+    kit = tmp_path / "kit"
+    dump = ["--backend", "langfuse", "dump", str(kit), "--judges-only", "--judge", str(CLEAN)]
+    assert _calibrated_agent_evaluation(dev, *dump) == EXIT_OK
+
+    ci = tmp_path / "ci"
+    assert _calibrated_agent_evaluation(ci, "--backend", "langfuse", "load", str(kit)) == EXIT_OK
+    assert "loaded 1 judge(s)" in capsys.readouterr().out
+
+
 def test_a_judge_that_would_not_be_admitted_is_not_exported(tmp_path, capsys):
     root = tmp_path / "dev"
     traces = _gold_store(root, 55, 55)

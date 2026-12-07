@@ -54,9 +54,10 @@ def test_a_session_reads_each_trace_from_the_backend_at_most_once(
     assert backend.queries == 1
 
 
-def test_an_optimistic_recorded_response_has_no_body(
+def test_an_optimistic_recorded_response_carries_only_the_save_confirmation(
     make_client: Callable[..., Any], backend: FakeBackend
 ) -> None:
+    """The optimistic client already shows the next trace, so no trace is rendered for it."""
     client, _app = make_client(backend)
     response = client.post(
         "/label",
@@ -64,7 +65,9 @@ def test_an_optimistic_recorded_response_has_no_body(
         headers={"HD-Optimistic": "1"},
     )
     assert response.headers.get("HD-Label-Status") == "recorded"
-    assert response.text == ""
+    assert "Saved PASS for trace ORD-1001." in response.text
+    assert 'name="trace_id"' not in response.text
+    assert "hd-trace" not in response.text
 
 
 def test_a_blocking_recorded_response_still_carries_the_next_trace(

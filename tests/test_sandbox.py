@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import inspect
+import sys
 
 import pytest
 
@@ -44,14 +45,201 @@ def test_outbound_network_is_disabled_inside_the_sandbox() -> None:
     assert "network disabled" in result.stderr
 
 
+_NETWORK_MODULES = (
+    "ssl",
+    "urllib.request",
+    "http.client",
+    "asyncio",
+    "smtplib",
+    "ftplib",
+    "xmlrpc.client",
+)
+
+
+@pytest.mark.parametrize("module", _NETWORK_MODULES)
+def test_standard_network_modules_import_under_the_network_block(module: str) -> None:
+    """A program that only imports a standard network module runs; the block bites when the
+    program reaches for the network, not at import."""
+    result = LocalSubprocessSandbox().run_code(f"import {module}\nprint('imported')", timeout_s=20)
+    assert result.exit_code == 0, result.stderr
+    assert "imported" in result.stdout
+
+
+def test_local_ipc_still_works_under_the_network_block() -> None:
+    """asyncio's event loop and multiprocessing pipes use local socket pairs; those are not the
+    network, so they keep working."""
+    code = (
+        "import asyncio, multiprocessing\n"
+        "async def main():\n"
+        "    await asyncio.sleep(0)\n"
+        "    return 7\n"
+        "print('loop', asyncio.run(main()))\n"
+        "a, b = multiprocessing.Pipe()\n"
+        "a.send('ping')\n"
+        "print('pipe', b.recv())\n"
+    )
+    result = LocalSubprocessSandbox().run_code(code, timeout_s=20)
+    assert result.exit_code == 0, result.stderr
+    assert "loop 7" in result.stdout
+    assert "pipe ping" in result.stdout
+
+
+@pytest.mark.parametrize(
+    "opener",
+    [
+        "socket.socket(socket.AF_INET, socket.SOCK_STREAM)",
+        "socket.socket(socket.AF_INET6, socket.SOCK_DGRAM)",
+        "socket.socket()",
+        "socket.create_connection(('127.0.0.1', 9), timeout=1)",
+        "socket.socket(fileno=socket.socket(socket.AF_UNIX).detach())",
+    ],
+)
+def test_an_internet_socket_is_refused_as_a_network_error(opener: str) -> None:
+    code = (
+        "import socket\n"
+        "try:\n"
+        f"    {opener}\n"
+        "except OSError as exc:\n"
+        "    print('refused', exc)\n"
+        "else:\n"
+        "    print('opened')\n"
+    )
+    result = LocalSubprocessSandbox().run_code(code, timeout_s=10)
+    assert result.exit_code == 0, result.stderr
+    if "AF_UNIX" in opener:
+        # Wrapping a local socket's descriptor is still local IPC.
+        assert "opened" in result.stdout
+    else:
+        assert "refused network disabled in the sandbox" in result.stdout
+
+
+@pytest.mark.parametrize(
+    "lookup",
+    [
+        "socket.getaddrinfo('localhost', 80)",
+        "socket.gethostbyname('localhost')",
+        "socket.gethostbyname_ex('localhost')",
+        "_socket.getaddrinfo('localhost', 80)",
+        "_socket.gethostbyname('localhost')",
+        "_socket.gethostbyname_ex('localhost')",
+    ],
+)
+def test_a_host_name_lookup_is_refused_as_a_network_error(lookup: str) -> None:
+    """A lookup queries DNS without opening a Python socket, so it is refused on its own."""
+    code = (
+        "import socket, _socket\n"
+        "try:\n"
+        f"    {lookup}\n"
+        "except OSError as exc:\n"
+        "    print('refused', exc)\n"
+        "else:\n"
+        "    print('resolved')\n"
+    )
+    result = LocalSubprocessSandbox().run_code(code, timeout_s=10)
+    assert result.exit_code == 0, result.stderr
+    assert "refused network disabled in the sandbox" in result.stdout
+
+
+def test_local_ipc_still_works_with_lookups_refused() -> None:
+    code = (
+        "import socket\n"
+        "a, b = socket.socketpair()\n"
+        "a.sendall(b'ping')\n"
+        "print('pair', b.recv(4).decode())\n"
+        "u = socket.socket(socket.AF_UNIX)\n"
+        "print('unix', u.family == socket.AF_UNIX)\n"
+    )
+    result = LocalSubprocessSandbox().run_code(code, timeout_s=10)
+    assert result.exit_code == 0, result.stderr
+    assert "pair ping" in result.stdout
+    assert "unix True" in result.stdout
+
+
 def test_a_limitless_host_still_runs_and_records_limits_not_applied(monkeypatch) -> None:
     # Force the no-POSIX-limits path (e.g. Windows) and confirm the run still completes.
     monkeypatch.setattr(
         "calibrated_agent_evaluation.execute.sandbox._posix_limit_setter", lambda *a, **k: None
     )
-    result = LocalSubprocessSandbox().run_code("print('ok')", timeout_s=10)
+    sandbox = LocalSubprocessSandbox()
+    result = sandbox.run_code("print('ok')", timeout_s=10)
     assert result.exit_code == 0
     assert result.limits_applied is False
+    assert sandbox.limits_not_applied == ("CPU time", "memory", "file size")
+
+
+_PRINT_CPU_LIMIT = "import resource\nprint(resource.getrlimit(resource.RLIMIT_CPU)[0])\n"
+
+
+def _refuse_on_this_host(monkeypatch, *refused: str) -> None:
+    """Make the child's setrlimit refuse the named limits as a host would, and apply the rest.
+
+    The sandbox's limit setter runs in the forked child, which inherits this patch. A limit not
+    refused is applied for real, except the address-space cap, which macOS always refuses: it is
+    taken as applied, so the test reads the same on every POSIX host.
+    """
+    resource = pytest.importorskip("resource")
+    real = resource.setrlimit
+    names = {resource.RLIMIT_CPU: "CPU time", resource.RLIMIT_AS: "memory"}
+
+    def setrlimit(which, limits):
+        if names.get(which) in refused:
+            raise ValueError("current limit exceeds maximum limit")
+        if which != resource.RLIMIT_AS:
+            real(which, limits)
+
+    monkeypatch.setattr(resource, "setrlimit", setrlimit)
+
+
+def test_a_partly_applied_limit_set_is_recorded(monkeypatch) -> None:
+    """A host that refuses the memory cap but takes the CPU limit (as macOS does) gives a result
+    that says limits were not applied, and the sandbox names the one that is missing."""
+    _refuse_on_this_host(monkeypatch, "memory")
+    sandbox = LocalSubprocessSandbox()
+    result = sandbox.run_code(_PRINT_CPU_LIMIT, timeout_s=10)
+    assert result.exit_code == 0, result.stderr
+    assert int(result.stdout) == 11  # the CPU limit held in the child: timeout + 1 s
+    assert result.limits_applied is False
+    assert sandbox.limits_not_applied == ("memory",)
+
+
+def test_a_refused_cpu_limit_is_recorded_and_the_run_still_completes(monkeypatch) -> None:
+    _refuse_on_this_host(monkeypatch, "CPU time")
+    sandbox = LocalSubprocessSandbox()
+    result = sandbox.run_code("print('ok')", timeout_s=10)
+    assert result.stdout.strip() == "ok", result.stderr
+    assert result.limits_applied is False
+    assert sandbox.limits_not_applied == ("CPU time",)
+
+
+def test_a_run_that_gets_every_limit_records_limits_applied(monkeypatch) -> None:
+    _refuse_on_this_host(monkeypatch)
+    sandbox = LocalSubprocessSandbox()
+    result = sandbox.run_code(_PRINT_CPU_LIMIT, timeout_s=10)
+    assert int(result.stdout) == 11, result.stderr
+    assert result.limits_applied is True
+    assert sandbox.limits_not_applied == ()
+
+
+def test_a_limit_setter_that_never_reports_counts_as_no_limit_applied(monkeypatch) -> None:
+    """With no report from the child, the sandbox cannot say any limit held, so it claims none."""
+    monkeypatch.setattr(
+        "calibrated_agent_evaluation.execute.sandbox._posix_limit_setter",
+        lambda *a, **k: lambda: None,
+    )
+    sandbox = LocalSubprocessSandbox()
+    result = sandbox.run_code("print('ok')", timeout_s=10)
+    assert result.stdout.strip() == "ok"
+    assert result.limits_applied is False
+    assert sandbox.limits_not_applied == ("CPU time", "memory", "file size")
+
+
+@pytest.mark.skipif(sys.platform != "darwin", reason="macOS refuses an address-space cap")
+def test_on_macos_the_memory_cap_is_recorded_as_not_applied() -> None:
+    sandbox = LocalSubprocessSandbox()
+    result = sandbox.run_code(_PRINT_CPU_LIMIT, timeout_s=10)
+    assert int(result.stdout) == 11, result.stderr
+    assert result.limits_applied is False
+    assert sandbox.limits_not_applied == ("memory",)
 
 
 def test_an_unsupported_language_is_refused_locally() -> None:
