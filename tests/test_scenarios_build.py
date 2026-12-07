@@ -9,11 +9,18 @@ from typing import Any
 
 import pytest
 
+from calibrated_agent_evaluation.agentcore.datasets_codec import content_digest
+from calibrated_agent_evaluation.backends.base import TraceStoreBackend
 from calibrated_agent_evaluation.scenarios.build import (
     CONFLICTING_EXPECTED,
+    LABELED_PASSING,
+    NO_FAILURE_MODE,
+    NO_HUMAN_LABEL,
+    OTHER_FAILURE_MODE,
     RATERS_DISAGREE,
     build_slice,
     expected_text,
+    left_out_of_key,
 )
 from calibrated_agent_evaluation.scenarios.errors import ScenarioError
 from calibrated_agent_evaluation.scenarios.types import AnswerKey, PredefinedScenario
@@ -175,6 +182,29 @@ def test_conflicting_traces_are_left_out_and_named() -> None:
     assert [s.scenario_id for s in result.slice.scenarios] == ["AGREED"]
 
 
+def test_traces_that_are_no_agreed_fail_are_passed_over_by_reason() -> None:
+    labels = {
+        "PASSED": [_label("PASSED", "PASS")],
+        "SPAN-ONLY": [_label("SPAN-ONLY", "FAIL", span_id="s1")],
+        "LOOKUP": [_label("LOOKUP", "FAIL", mode=LOOKUP)],
+        "DISPUTED": [_label("DISPUTED", "FAIL"), _label("DISPUTED", "PASS", rater="bo")],
+    }
+    traces = [trace(t) for t in ("PASSED", "SPAN-ONLY", "UNLABELED", "LOOKUP", "DISPUTED")]
+
+    result = build_slice(traces, labels, failure_mode=POLICY)
+
+    assert result.slice is None
+    assert result.passed_over == {
+        LABELED_PASSING: ["PASSED"],
+        NO_HUMAN_LABEL: ["SPAN-ONLY", "UNLABELED"],
+        OTHER_FAILURE_MODE: ["LOOKUP"],
+    }
+    assert result.left_out == {RATERS_DISAGREE: ["DISPUTED"]}
+    # A starter key also passes over an agreed FAIL whose labels name no failure mode.
+    no_mode = {"NO-MODE": [_label("NO-MODE", "FAIL", mode=None)]}
+    assert left_out_of_key([trace("NO-MODE")], no_mode) == {NO_FAILURE_MODE: ["NO-MODE"]}
+
+
 def test_a_raters_relabel_to_pass_removes_the_trace() -> None:
     labels = {"ORD-1": [_label("ORD-1", "FAIL"), _label("ORD-1", "PASS")]}
 
@@ -228,3 +258,27 @@ def test_expected_comes_from_each_raters_newest_label_that_records_one() -> None
 
     assert scenario.calibrated_agent_evaluation.expected == DENIED
     assert scenario.turns[0].expected_response == expected_text(DENIED)
+
+
+def test_a_whole_number_float_in_expected_builds_the_same_slice_and_digest_from_either_store(
+    either_store: TraceStoreBackend,
+) -> None:
+    # A store that hands 149.0 back as 149 changes the expected response text, so the slice it
+    # builds gets another content digest and would publish as another dataset.
+    refunded = {"action": "REFUND_ISSUED", "amount_usd": 149.0}
+    source = trace("ORD-149")
+    label = _label("ORD-149", "FAIL", expected=refunded)
+    either_store.put_trace(source)
+    either_store.put_score(label)
+
+    from_store = build_slice(
+        [either_store.get_trace("ORD-149")], {"ORD-149": either_store.get_scores("ORD-149")}
+    )
+    from_source = build_slice([source], {"ORD-149": [label]})
+
+    assert _scenario(from_store, "ORD-149").turns[0].expected_response == (
+        '{"action":"REFUND_ISSUED","amount_usd":149.0}'
+    )
+    assert from_store.slice is not None
+    assert from_source.slice is not None
+    assert content_digest(from_store.slice) == content_digest(from_source.slice)
