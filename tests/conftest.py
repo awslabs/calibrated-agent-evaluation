@@ -13,6 +13,7 @@ OrderBot/ClaimsCrew traces. Reading them is filesystem-only (no network).
 from __future__ import annotations
 
 import sys
+from collections.abc import Iterator
 
 import pytest
 
@@ -23,6 +24,7 @@ from calibrated_agent_evaluation.attribution import (
     MandatedRule,
     build_crew_definition,
 )
+from calibrated_agent_evaluation.backends.base import TraceStoreBackend
 from calibrated_agent_evaluation.dumpload.registry import _reset_registry
 from calibrated_agent_evaluation.schema.types import Label, Trace
 
@@ -63,6 +65,27 @@ def corpus_ord() -> Trace:
 def corpus_labels() -> list[Label]:
     """The human gold labels, incl. crew-attribution fields."""
     return load_corpus_labels()
+
+
+@pytest.fixture(params=["local", "langfuse"])
+def either_store(request: pytest.FixtureRequest, tmp_path) -> Iterator[TraceStoreBackend]:
+    """An empty local store, then an empty Langfuse store, for a test that must hold in both.
+
+    The Langfuse store is the real ``LangfuseBackend`` over the stub client, which hands metadata
+    back the way the server does, so a copy read from it differs where the server's would.
+    """
+    from typing import cast
+
+    from calibrated_agent_evaluation.backends.langfuse import LangfuseBackend, LangfuseLike
+    from calibrated_agent_evaluation.backends.local import LocalBackend
+    from test_backends_langfuse import StubLangfuseClient
+
+    if request.param == "local":
+        with LocalBackend(root=tmp_path / "store") as local:
+            yield local
+    else:
+        with LangfuseBackend(cast("LangfuseLike", StubLangfuseClient())) as langfuse:
+            yield langfuse
 
 
 @pytest.fixture

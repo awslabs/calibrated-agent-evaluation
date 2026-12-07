@@ -5,6 +5,9 @@
 
 from __future__ import annotations
 
+from collections.abc import Sequence
+from typing import Any
+
 from calibrated_agent_evaluation._errors import (
     CalibratedAgentEvaluationDataError,
     MissingExtraError,
@@ -23,6 +26,7 @@ __all__ = [
     "AgentCoreBlankAssertion",
     "AgentCoreContentMissing",
     "AgentCoreContentUnserializable",
+    "AgentCoreCountShortfall",
     "AgentCoreDevelopmentInputMissing",
     "AgentCoreDevelopmentSourceChanged",
     "AgentCoreDevelopmentSourceUnread",
@@ -41,6 +45,7 @@ __all__ = [
     "AgentCoreNotReplayable",
     "AgentCorePartialResult",
     "AgentCoreRatingScaleMalformed",
+    "AgentCoreRatingScaleUnsupported",
     "AgentCoreReferenceDropped",
     "AgentCoreReplayProvenanceError",
     "AgentCoreResourceExists",
@@ -48,6 +53,7 @@ __all__ = [
     "AgentCoreResultUnaddressable",
     "AgentCoreRunDeclined",
     "AgentCoreRuntimeNotFound",
+    "AgentCoreScoreCategorical",
     "AgentCoreScoreIncomplete",
     "AgentCoreScoreOffScale",
     "AgentCoreSettlingLag",
@@ -66,9 +72,12 @@ __all__ = [
     "DetectorCallLimitExceeded",
     "DetectorConfigError",
     "DetectorError",
+    "DetectorLibraryMismatch",
+    "DetectorOutputCutOff",
     "DetectorOutputError",
     "DetectorSessionTooLarge",
     "DraftNamingError",
+    "DraftNamingTooLarge",
     "PolicySpanMalformed",
     "ReadOnlyViolation",
     "SessionConversionError",
@@ -82,11 +91,13 @@ class AgentCoreError(CalibratedAgentEvaluationDataError):
 
 
 class AgentCoreAdvisoryOnly(AgentCoreError):
-    """An evaluator AWS can change without notice was asked to certify or gate.
+    """An evaluator whose behaviour can change without a new version was asked to certify or gate.
 
-    Built-in and third-party evaluators have no version that pins their behaviour, so they stay
-    advisory and are refused at certification; only a Custom / pinned CustomDerived / pinned
-    CustomCode evaluator can be certified.
+    Built-in and third-party evaluators have no version that pins their behaviour (AWS can change
+    them without notice), and a CustomCode evaluator on a Lambda function not pinned to a published
+    version runs whatever code the function's owner deploys (one that names no function has no
+    version at all), so they stay advisory and are refused at certification; only a Custom /
+    pinned CustomDerived / pinned CustomCode evaluator can be certified.
     """
 
 
@@ -120,7 +131,17 @@ class BilledCallBudgetExceeded(AgentCoreError):
 
 
 class AwsCredentialsMissing(AgentCoreError):
-    """No AWS credentials could be resolved for the requested profile."""
+    """No usable AWS credentials: the profile named doesn't exist, none were found, or they expired.
+
+    ``reason`` says what went wrong and ``next_step`` how to fix it; the message is both, joined
+    by ``"; "``. Build one through :mod:`calibrated_agent_evaluation.agentcore.aws_messages`, so
+    every command words it the same way.
+    """
+
+    def __init__(self, reason: str, *, next_step: str | None = None) -> None:
+        super().__init__(f"{reason}; {next_step}" if next_step else reason)
+        self.reason = reason
+        self.next_step = next_step
 
 
 class WrongAwsIdentity(AgentCoreError):
@@ -167,6 +188,20 @@ class AgentCorePartialResult(AgentCoreError):
     """
 
 
+class AgentCoreCountShortfall(AgentCorePartialResult):
+    """An Omni window read returned fewer traces than Logs Insights holds for the same window.
+
+    ``traces`` are the traces the Omni read did return and ``missing`` the ids of the ones it did
+    not, so a source re-reading a young window, whose copy in Omni can still be catching up, can
+    take the shortfall as not settled yet rather than as the final answer.
+    """
+
+    def __init__(self, message: str, *, traces: Sequence[Any] = (), missing: Sequence[str] = ()):
+        super().__init__(message)
+        self.traces = tuple(traces)
+        self.missing = tuple(missing)
+
+
 class AgentCoreTruncatedResult(AgentCoreError):
     """A CloudWatch Logs Insights query matched more records than it returned.
 
@@ -191,11 +226,41 @@ class AgentCoreSettlingLag(AgentCoreError):
     """
 
 
+class AgentCoreLogGroupUnresolved(AgentCoreError):
+    """A runtime's own log group can't be looked up: ``--runtime`` is not a service name.
+
+    A runtime's group is found from its ``service.name``, ``<agent name>.<endpoint>``; a value of
+    another shape names no group, so the read is refused before any call rather than run against
+    ``aws/spans`` alone.
+    """
+
+
+class AgentCoreLogGroupMissing(AgentCoreError):
+    """A runtime log group a read was told to read does not exist.
+
+    ``group`` is the group; ``reason`` says what was being read from it and ``next_step`` what to
+    check, so a caller that knows where the group came from (an online record, a run's
+    qualifier) can say so. The message is both, joined by ``"; "``.
+    """
+
+    def __init__(self, group: str, *, reason: str | None = None, next_step: str | None = None):
+        reason = reason or f"log group {group} does not exist, so nothing could be read from it"
+        next_step = next_step or (
+            "check that --region and --profile name the account and region the runtime is in, "
+            "and that its endpoint has run"
+        )
+        super().__init__(f"{reason}; {next_step}")
+        self.group = group
+        self.reason = reason
+        self.next_step = next_step
+
+
 class AgentCoreMixedSession(AgentCoreError):
     """A single trace carries more than one ``session.id``.
 
     The AgentCore ``Evaluate`` API rejects such input, and fusing the sessions would mislabel the
-    trace. Refused by default; an explicit re-key opts into collapsing them to the runtime session.
+    trace. Refused by default; an explicit re-key opts into storing the trace, under its own id,
+    with the runtime session its ``/invocations`` span names, and refuses it when no such span does.
     """
 
 
@@ -209,9 +274,10 @@ class AgentCoreScoreIncomplete(AgentCoreError):
 
 
 # The failure detector reads any exception a model call raises as a context overflow when its text
-# holds one of a few substrings, and then retries in chunks instead of re-raising. The detector
-# errors can reach it from inside the model stack, so none of their fixed messages may hold any of
-# those substrings, in any letter case.
+# holds one of a few substrings ("max_tokens" and "too long" among them), and then retries in chunks
+# instead of re-raising. The detector errors raised inside the model stack can reach it, so none of
+# their fixed messages may hold any of those substrings, in any letter case. An error raised only
+# after the library has returned, such as DetectorOutputCutOff, may name the max_tokens option.
 
 
 class DetectorError(AgentCoreError):
@@ -226,8 +292,26 @@ class DetectorSessionTooLarge(DetectorError):
     """A trace is too large for the detector's model to read in one call."""
 
 
+class DetectorLibraryMismatch(DetectorError):
+    """The detector library asked for a model call other than the one it was checked to make.
+
+    The call is refused before it is sent. The installed ``strands-agents-evals`` builds, sizes or
+    splits its prompt differently from the release the adapter was checked against, so the message
+    names both releases and the vendor surface check that shows what changed.
+    """
+
+
 class DetectorOutputError(DetectorError):
     """The detector's model returned a response that cannot be read faithfully."""
+
+
+class DetectorOutputCutOff(DetectorOutputError):
+    """The model stopped its answer at its output limit, so the answer is incomplete.
+
+    The detector and the namer both raise it, whatever the cut-off answer holds: an answer the model
+    did not finish is never read as a whole one. Asking again with the same limit is cut off the
+    same way; the message says to raise the limit.
+    """
 
 
 class DetectorCallError(DetectorError):
@@ -270,6 +354,24 @@ class VocabularyParseError(DetectorError):
 
 class DraftNamingError(DetectorError):
     """The namer's response holds no usable vocabulary name for every cluster."""
+
+
+class DraftNamingTooLarge(DetectorError):
+    """The namer's prompt is too large for its model to read in one call.
+
+    Refused before the call when the prompt is over the detector library's own size estimate, and
+    after it when the model refused the prompt as over its input limit. The message names the
+    cluster count and ``max_critiques_per_cluster``, the two things that shrink the prompt.
+    """
+
+
+class AgentCoreScoreCategorical(AgentCoreError):
+    """An evaluator result read without its evaluator's scale carries a label and no value.
+
+    AgentCore gives a categorical scale's results a label and no value. Without the evaluator's
+    scale nothing says which label is a pass, so the result is counted as unreadable rather than
+    stored as a PASS or FAIL read off a fixed list of label words.
+    """
 
 
 class AgentCoreScoreOffScale(AgentCoreError):
@@ -348,6 +450,16 @@ class AgentCoreRatingScaleMalformed(AgentCoreError):
     A rung that is not an object, carries no numeric value, or repeats another rung's value would
     have to be dropped or guessed to build the scale, which silently moves the pass boundary. The
     judge is refused instead.
+    """
+
+
+class AgentCoreRatingScaleUnsupported(AgentCoreError):
+    """An evaluator publishes a rating scale that is not numerical, so no judge is built from it.
+
+    A judge reads its binary outcome from a value's place on an ordered numerical scale. A
+    categorical scale's labels and a multi-dimensional scale's dimensions have no published order
+    or pass side, so reading one as PASS or FAIL would be a guess. The judge is refused when it is
+    built, before any billed call, and such an evaluator is never classed calibratable.
     """
 
 
@@ -454,7 +566,11 @@ class AgentCoreReplayProvenanceError(AgentCoreError):
 
 
 class AgentCoreDevelopmentInputMissing(AgentCoreError):
-    """A development set names a trace with no stored input, or holds no trace at all."""
+    """A development set names a trace with no stored input, or holds no trace at all.
+
+    Also raised for a development root whose AgentCore ingest left out a trace (refused or
+    skipped it) that the root's store still does not hold.
+    """
 
 
 class AgentCoreDevelopmentSourceUnread(AgentCoreError):
