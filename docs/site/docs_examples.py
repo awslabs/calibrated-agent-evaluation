@@ -1017,7 +1017,7 @@ FRAGMENTS: tuple[Fragment, ...] = (
         "integrate-agentcore-audit-abtest",
         ("python", "docs/site/examples/integrate/agentcore_audit.py", "abtest"),
         shown="calibrated-agent-evaluation audit abtest --ab-test-id fixture-abtest-stopped "
-        "--region us-west-2",
+        "--region us-west-2 --explain",
     ),
     Fragment(
         "integrate-agentcore-audit-retest",

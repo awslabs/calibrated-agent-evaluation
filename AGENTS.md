@@ -44,7 +44,9 @@ an AWS account or a package index.
   version you checked.
 - No number without its uncertainty, and no score from a judge that has not been calibrated
   against human labels.
-- No copyleft dependency, in the default install or in any extra (`just license-scan`).
+- No copyleft dependency, in the default install or in any extra (`just license-scan`). The one
+  reviewed exception is the GCC runtime and libquadmath that scipy's wheels bundle
+  (`REVIEWED_BUNDLED_COPYLEFT`); see CONTRIBUTING.md.
 - Fixtures are real recorded output. Don't hand-write a trace or a cassette; record it, and redact
   account ids and credentials before committing.
 - Tests describe the behavior they check, cover the refusal path, and run against real

@@ -185,8 +185,8 @@ ID. The manifest is a pair of files, `agentcore_run_record.json` (the one the li
 and `agentcore_run_record.csv`, with one record per run. Each file is rewritten atomically while it
 holds a lock on their directory, so two runs writing at once both keep their record. The pair goes
 to `<root>/records/agentcore/` unless you pass `--log-dir`. `calibrated-agent-evaluation dump` and
-`calibrated-agent-evaluation load` do not carry that directory, so copy it yourself to keep the
-provenance.
+`calibrated-agent-evaluation load` carry that directory with the root's other records, so a
+reloaded root keeps its runs' provenance; a manifest under another `--log-dir` you copy yourself.
 
 In a live run, the executor makes a new runtime session ID and W3C trace context for each input, invokes
 the runtime with them, reads the final answer from the response, reads the run's span tree, and
@@ -209,6 +209,9 @@ The others are optional:
 - `--read-timeout SECONDS` is how long an invocation waits for each read of the response, not
   for the whole answer (default 300). It must be a positive, finite number of seconds.
 - `--profile NAME` is the AWS profile (default `AWS_PROFILE`).
+- `--omni` reads each run's spans through CloudWatch Omni instead of Logs Insights. Omni queries
+  are billed calls, and the plan names the most one read can make and the most the run can make
+  in all. A replay reads the spans recorded in the cassette, so it refuses `--omni`.
 - `--cassette PATH` records runs into this file and replays them from it.
 - `--log-dir DIR` is where the run manifest goes instead.
 - `--yes` goes ahead with the billed calls.
@@ -234,13 +237,17 @@ response included, stops the command at that input, and the traces of the inputs
 not stored: with `--cassette` they stay in the cassette, without it only their records in the
 run manifest are kept. `CALIBRATED_AGENT_EVALUATION_AGENTCORE_MAX_BILLED_CALLS=N` caps the billed calls a command
 makes, retries included. It does not count CloudWatch Logs Insights queries (`logs:StartQuery`),
-which a span reader may make and which Logs Insights bills by the data each one scans.
+which the span reader makes by default and which Logs Insights bills by the data each one scans.
+With `--omni` it counts the reader's CloudWatch Omni queries (`StartTelemetryQuery`), up to 62 for
+each run.
 
 Live runs read each run's span tree from AgentCore Observability with the per-run span reader,
 `calibrated_agent_evaluation.agentcore.AgentCoreSpanReader`, which `calibrated-agent-evaluation
 generate` builds from the same clients as the executor. It finds the run by its trace ID, waits for
-the telemetry to settle, and returns the whole tree or refuses the run; a run whose trace context
-was not sampled records no spans, so it is refused, naming that cause. The window ingest,
+the telemetry to settle, and returns the whole tree or refuses the run. A run with no spans in
+`aws/spans` or in the runtime's own log group is refused naming both groups and the causes to
+check: a trace context that was not sampled records no spans, and a unified runtime writes its
+spans to the group of the endpoint invoked. The window ingest,
 `calibrated-agent-evaluation ingest --source agentcore`, is a separate reader for a time window.
 
 From Python, build an `AgentCoreRuntimeExecutor` from a `RuntimeTarget` and run
@@ -262,7 +269,15 @@ conversation is stored as one trace.
 uv sync --inexact --extra sampling --extra stats --extra strands --extra synth
 calibrated-agent-evaluation generate --run --taxonomy taxonomy.json --executor strands --multi-turn --max-turns 4 \
   --agent mypkg.agents:build_support_agent
+calibrated-agent-evaluation generate --run --taxonomy taxonomy.json --executor strands --multi-turn --max-turns 4 \
+  --agent mypkg.agents:build_support_agent --yes
 ```
+
+Each agent turn is a model call for your agent, and each follow-up one for the simulated person, so
+without `--yes` the run only prints its plan on stderr: the conversations, the most agent turns and
+the most simulated-user calls. Nothing runs until you add `--yes`. A cassette replay
+(`CALIBRATED_AGENT_EVALUATION_CASSETTE_MODE=replay` with `--cassette PATH`) makes no model call and
+needs no `--yes`.
 
 Every agent turn is a fresh run of your agent over the conversation so far, which is what a
 multi-turn agent gets in production. The conversation is stored as one trace that keeps every
@@ -280,7 +295,10 @@ so a labeler or a judge reads the conversation rather than its opening line.
 - `--multi-turn` works with `--executor strands` and `--executor agentcore`. On an AgentCore
   Runtime agent, every turn of a conversation is sent on one runtime session, so the deployed
   agent keeps its own memory of the earlier turns, and the session is stopped once the
-  conversation ends. The Inspect route evaluates one input per sample, so it has no turns.
+  conversation ends. When a conversation fails, its error says whether the session was stopped.
+  A stop that failed is tried once more when the run ends, and `generate` prints how it ended,
+  with the session ID, on stderr.
+  The Inspect route evaluates one input per sample, so it has no turns.
 
 ```json
 {

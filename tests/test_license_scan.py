@@ -17,6 +17,8 @@ import pathlib
 import subprocess
 import sys
 
+import pytest
+
 _REPO = pathlib.Path(__file__).resolve().parent.parent
 _SCRIPT = _REPO / "scripts" / "license_scan.py"
 
@@ -54,6 +56,51 @@ def test_permissive_tree_has_no_offenders(tmp_path):
     run = _scan(tmp_path, default=_PERMISSIVE_TREE)
     assert run.returncode == 0, run.stderr
     assert "license-scan OK" in run.stdout
+
+
+def test_a_single_extra_scan_reports_only_the_scope_it_scanned(tmp_path):
+    """The OK line names the scopes the run scanned, not every extra the project declares."""
+    run = _scan(tmp_path, agentcore=_PERMISSIVE_TREE)
+
+    assert run.returncode == 0, run.stderr
+    (ok,) = [line for line in run.stdout.splitlines() if line.startswith("license-scan OK")]
+    assert ok.endswith("in the agentcore extra.")
+    assert "default install" not in ok
+    assert "any optional extra" not in ok
+
+
+def test_the_ok_line_names_the_default_install_and_each_extra_scanned(tmp_path):
+    run = _scan(tmp_path, default=_PERMISSIVE_TREE, agentcore=_PERMISSIVE_TREE, synth=[])
+
+    assert run.returncode == 0, run.stderr
+    assert "in the default install and the agentcore and synth extras." in run.stdout
+
+
+def test_the_license_scan_resolves_outside_the_project_environment(monkeypatch):
+    """Each scope resolves in a fresh environment, so the project's own .venv can't leak in."""
+    import importlib.util
+
+    spec = importlib.util.spec_from_file_location("license_scan_under_test", _SCRIPT)
+    assert spec is not None
+    assert spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    monkeypatch.setitem(sys.modules, spec.name, module)  # its dataclasses look themselves up there
+    spec.loader.exec_module(module)
+    seen: list[tuple[list[str], str]] = []
+
+    def resolve(cmd, *, cwd, **_kwargs):
+        seen.append((cmd, cwd))
+        return subprocess.CompletedProcess(cmd, 0, stdout="[]", stderr="")
+
+    monkeypatch.setattr(module.subprocess, "run", resolve)
+
+    assert module._resolve_and_list("agentcore") == []
+
+    ((cmd, cwd),) = seen
+    assert cmd[:2] == ["uv", "run"]
+    assert {"--no-project", "--isolated"} <= set(cmd)
+    assert f"{_REPO}[agentcore]" in cmd
+    assert not pathlib.Path(cwd).resolve().is_relative_to(_REPO)
 
 
 def test_copyleft_node_is_caught_and_named(tmp_path):
@@ -177,6 +224,87 @@ def test_reviewed_mpl_dependencies_pass_and_are_reported(tmp_path):
     assert run.returncode == 0, run.stderr
     assert "reviewed weak copyleft in default: certifi" in run.stdout
     assert "reviewed weak copyleft in default: tqdm" in run.stdout
+
+
+@pytest.mark.parametrize(
+    "license_str",
+    [
+        "MPL-2.0",
+        "MPL-2.0; Mozilla Public License 2.0 (MPL 2.0)",
+        "Mozilla Public License 2.0 (MPL 2.0); MPL-2.0",
+    ],
+)
+def test_a_reviewed_package_passes_under_any_order_of_its_reviewed_names(tmp_path, license_str):
+    # A package's license string joins its License field and classifiers, in either order.
+    run = _scan(tmp_path, default=[{"Name": "certifi", "License": license_str}])
+    assert run.returncode == 0, run.stderr
+    assert "reviewed weak copyleft in default: certifi" in run.stdout
+
+
+def test_a_reviewed_package_that_adds_an_unreviewed_license_name_needs_review(tmp_path):
+    run = _scan(tmp_path, default=[{"Name": "certifi", "License": "MPL-2.0; EPL-2.0"}])
+    assert run.returncode == 1
+    assert "WEAK COPYLEFT in default: certifi (MPL-2.0; EPL-2.0)" in run.stderr
+
+
+def _bundled_text(own: str, *sections: tuple[str, str, str]) -> str:
+    """A license text shaped like scipy's: the package's own license, then one section per
+    bundled library (name, declared license, license text)."""
+    parts = [own]
+    for name, declared, body in sections:
+        parts.append(
+            f"\n----\n\n Name: {name}\n Files: lib/{name}.so\n License: {declared}\n\n{body}\n"
+        )
+    return "".join(parts)
+
+
+_SCIPY_OWN = "Copyright (c) SciPy Developers. Redistribution and use in source and binary forms..."
+_GCC = (
+    "GCC runtime library",
+    "GPL-3.0-or-later WITH GCC-exception-3.1",
+    "GNU General Public License",
+)
+_QUADMATH = ("libquadmath", "LGPL-2.1-or-later", "GNU Lesser General Public License")
+_OPENBLAS = ("OpenBLAS", "BSD-3-Clause", "Redistribution and use in source and binary forms")
+
+
+def test_scipy_passes_when_its_copyleft_text_is_only_its_reviewed_bundled_libraries(tmp_path):
+    lic = _bundled_text(_SCIPY_OWN, _OPENBLAS, _GCC, _QUADMATH)
+    run = _scan(tmp_path, stats=[{"Name": "scipy", "License": lic}])
+    assert run.returncode == 0, run.stderr
+    assert "reviewed bundled copyleft in stats: scipy" in run.stdout
+
+
+@pytest.mark.parametrize(
+    "lic",
+    [
+        # A bundled library under a copyleft license nobody reviewed.
+        _bundled_text(_SCIPY_OWN, _GCC, ("libfoo", "GPL-2.0-only", "GNU General Public License")),
+        # A section that names GPL text but declares a permissive license.
+        _bundled_text(_SCIPY_OWN, ("libbar", "BSD-3-Clause", "GNU General Public License")),
+        # The package's own license, before any bundled section, names a copyleft family.
+        _bundled_text("GPL-3.0-only", _GCC),
+        # No bundled sections at all: plain copyleft text.
+        "GNU General Public License v3",
+    ],
+    ids=[
+        "unreviewed_bundled_license",
+        "mislabelled_section",
+        "own_license_copyleft",
+        "no_sections",
+    ],
+)
+def test_scipy_with_any_other_copyleft_text_still_fails(tmp_path, lic):
+    run = _scan(tmp_path, stats=[{"Name": "scipy", "License": lic}])
+    assert run.returncode == 1
+    assert "COPYLEFT in stats: scipy" in run.stderr
+
+
+def test_the_bundled_review_covers_only_the_package_it_names(tmp_path):
+    lic = _bundled_text("Copyright (c) Someone. MIT License.", _GCC)
+    run = _scan(tmp_path, default=[{"Name": "other-numeric-pkg", "License": lic}])
+    assert run.returncode == 1
+    assert "COPYLEFT in default: other-numeric-pkg" in run.stderr
 
 
 def test_a_reviewed_package_whose_license_changes_needs_review_again(tmp_path):
