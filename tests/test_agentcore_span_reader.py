@@ -26,12 +26,18 @@ from calibrated_agent_evaluation.agentcore.errors import (
 )
 from calibrated_agent_evaluation.agentcore.run_spans import RunSpanQuery
 from calibrated_agent_evaluation.agentcore.sources import AgentCoreSourceConfig, TimeWindow
+from calibrated_agent_evaluation.agentcore.span_groups import SpanGroupRead
 from calibrated_agent_evaluation.agentcore.span_reader import AgentCoreSpanReader
 
 if TYPE_CHECKING:
     from calibrated_agent_evaluation.agentcore.session import AwsClients
 
 _RUN = captured_run()["trace_id"]  # the captured run's id (also a valid 32-hex W3C id)
+# The captured run's runtime, and the runtime's own log group for its DEFAULT endpoint, which is
+# the group the run's spans name.
+_RUNTIME_ID = "calibrated_agent_evaluation_orderbot-5GKsoO91WY"
+_RUNTIME_ARN = f"arn:aws:bedrock-agentcore:us-east-1:111122223333:runtime/{_RUNTIME_ID}"
+_GROUP = f"/aws/bedrock-agentcore/runtimes/{_RUNTIME_ID}-DEFAULT"
 # The captured run's one agent and its last model call, which carries its answer.
 _AGENT_SPAN = "78f80f5902b08d48"
 _FINAL_CALL = "6752ac8ae589d9a1"
@@ -56,13 +62,20 @@ def _fixture_records() -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
     return spans, run["log_records"]
 
 
-def _query(*, w3c: str = _RUN, trace_id: str = "RUN-1", session_id: str = "sess-1") -> RunSpanQuery:
+def _query(
+    *,
+    w3c: str = _RUN,
+    trace_id: str = "RUN-1",
+    session_id: str = "sess-1",
+    runtime_arn: str = _RUNTIME_ARN,
+    qualifier: str = "DEFAULT",
+) -> RunSpanQuery:
     return RunSpanQuery(
         trace_id=trace_id,
         w3c_trace_id=w3c,
         session_id=session_id,
-        runtime_arn="arn:aws:bedrock-agentcore:us-east-1:111122223333:runtime/agent-1",
-        qualifier="DEFAULT",
+        runtime_arn=runtime_arn,
+        qualifier=qualifier,
         started_at="2026-01-01T00:00:00+00:00",
         ended_at="2026-01-01T01:00:00+00:00",
     )
@@ -92,8 +105,9 @@ def _http_only(spans: list[dict[str, Any]]) -> list[dict[str, Any]]:
 
 def _config() -> AgentCoreSourceConfig:
     return AgentCoreSourceConfig(
-        runtime="agent-1",
+        runtime=_RUNTIME_ID,
         window=TimeWindow(start="2026-01-01T00:00:00+00:00", end="2026-01-01T01:00:00+00:00"),
+        log_group=_GROUP,
     )
 
 
@@ -137,31 +151,25 @@ def test_the_logs_insights_read_goes_through_the_injected_clients_with_the_trace
     fake = _FakeClients()
     reader = _reader(fake)
     seen: dict[str, Any] = {}
+    span = {"traceId": _RUN, "spanId": "s-1", "attributes": {"session.id": "sess-1"}}
 
-    def fake_li(
-        client: Any, group: str, _config: Any, *, trace_id: str | None = None, **_kw: Any
-    ) -> list[dict[str, Any]]:
-        seen.setdefault("clients", []).append(client)
-        seen.setdefault("trace_ids", []).append(trace_id)
-        if group != span_reader._SPANS_LOG_GROUP:
-            return []
-        return [{"traceId": _RUN, "attributes": {"session.id": "sess-1"}}]
+    def fake_index(client: Any, group: str, _config: Any, *, trace_id: str) -> SpanGroupRead:
+        seen.setdefault("index", []).append((client, group, trace_id))
+        return SpanGroupRead(spans=[span], groups=("aws/spans", group))
 
-    def fake_store(client: Any, group: str, _config: Any, trace_id: str) -> list[dict[str, Any]]:
-        seen.setdefault("store_clients", []).append(client)
-        seen.setdefault("store_trace_ids", []).append(trace_id)
-        return fake_li(client, group, _config, trace_id=trace_id)
+    def fake_store(client: Any, group: str, _config: Any, trace_id: str) -> SpanGroupRead:
+        seen.setdefault("store", []).append((client, group, trace_id))
+        return SpanGroupRead(spans=[span], groups=("aws/spans", group))
 
-    monkeypatch.setattr(span_reader, "run_logs_insights", fake_li)
-    monkeypatch.setattr(span_reader, "read_trace_events", fake_store)
+    monkeypatch.setattr(span_reader, "read_span_groups", fake_index)
+    monkeypatch.setattr(span_reader, "read_span_groups_from_store", fake_store)
 
     _spans, _content, sessions = reader._read_logs_insights(_config(), _RUN)
 
     assert sessions == {"sess-1"}
-    assert all(c is fake._client for c in seen["clients"])  # every read used the injected clients
-    assert set(seen["trace_ids"]) == {_RUN}  # and every read was a by-id query
-    assert all(c is fake._client for c in seen["store_clients"])
-    assert set(seen["store_trace_ids"]) == {_RUN}
+    # Every read used the injected clients, was a by-id read, and named the runtime's own group.
+    assert seen["index"] == [(fake._client, _GROUP, _RUN)]
+    assert seen["store"] == [(fake._client, _GROUP, _RUN)]
     assert "logs" in fake.requested
 
 
@@ -171,11 +179,32 @@ def test_a_malformed_w3c_trace_id_is_refused_before_any_read(
     def explode(*_a: Any, **_k: Any) -> Any:
         raise AssertionError("no AWS read should happen for a malformed id")
 
-    monkeypatch.setattr(span_reader, "run_logs_insights", explode)
+    monkeypatch.setattr(span_reader, "read_span_groups", explode)
     monkeypatch.setattr(span_reader, "run_omni_query", explode)
 
     with pytest.raises(AgentCoreError):
         _reader().read_spans(_query(w3c="not-a-32-hex-id'; DROP"))
+
+
+@pytest.mark.parametrize(
+    "runtime_arn",
+    [
+        "arn:aws:bedrock-agentcore:us-east-1:111122223333:runtime/agent-1",
+        f"{_RUNTIME_ARN}/runtime-endpoint/DEFAULT",
+        _RUNTIME_ID,
+    ],
+)
+def test_a_runtime_arn_that_names_no_runtime_is_refused_before_any_read(
+    monkeypatch: pytest.MonkeyPatch, runtime_arn: str
+) -> None:
+    def explode(*_a: Any, **_k: Any) -> Any:
+        raise AssertionError("no AWS read should happen for a malformed runtime ARN")
+
+    monkeypatch.setattr(span_reader, "read_span_groups", explode)
+    monkeypatch.setattr(span_reader, "run_omni_query", explode)
+
+    with pytest.raises(AgentCoreError, match="runtime ARN"):
+        _reader().read_spans(_query(runtime_arn=runtime_arn))
 
 
 # --- path selection ------------------------------------------------------------------------
@@ -189,10 +218,14 @@ def test_use_omni_reads_through_omni_and_the_default_reads_through_logs_insights
         span_reader, "run_omni_query", lambda *_a, **_k: (used.append("omni"), ([], {}))[1]
     )
     monkeypatch.setattr(
-        span_reader, "run_logs_insights", lambda *_a, **_k: (used.append("logs"), [])[1]
+        span_reader,
+        "read_span_groups",
+        lambda *_a, **_k: (used.append("logs"), SpanGroupRead())[1],
     )
     monkeypatch.setattr(
-        span_reader, "read_trace_events", lambda *_a, **_k: (used.append("store"), [])[1]
+        span_reader,
+        "read_span_groups_from_store",
+        lambda *_a, **_k: (used.append("store"), SpanGroupRead())[1],
     )
 
     _reader(use_omni=True)._read_once(_config(), _RUN)
@@ -222,6 +255,47 @@ def test_a_tree_still_growing_is_not_returned_until_it_is_stable() -> None:
 
     assert len(result) == 1
     assert len(result[0].tool_calls) == 3  # the complete tree, not the 7-span partial
+
+
+def test_a_qualifier_with_no_log_group_is_refused_naming_the_qualifier_and_the_group() -> None:
+    pytest.importorskip("boto3")
+    import boto3
+    from botocore.stub import Stubber
+
+    from calibrated_agent_evaluation.agentcore.errors import AgentCoreLogGroupMissing
+    from calibrated_agent_evaluation.agentcore.session import AwsClients
+
+    clients = AwsClients(
+        boto3.Session(
+            region_name="us-east-1", aws_access_key_id="testing", aws_secret_access_key="testing"
+        )
+    )
+    group = f"/aws/bedrock-agentcore/runtimes/{_RUNTIME_ID}-live"
+    stub = Stubber(clients.client("logs"))
+    # Each poll reads aws/spans, then the qualifier's own group, which does not exist.
+    for _ in range(2):
+        stub.add_response("start_query", {"queryId": "q"})
+        stub.add_response(
+            "get_query_results",
+            {"status": "Complete", "results": [], "statistics": {"recordsMatched": 0.0}},
+        )
+        stub.add_client_error(
+            "start_query",
+            service_error_code="ResourceNotFoundException",
+            service_message="The specified log group does not exist.",
+            http_status_code=400,
+        )
+    reader = _reader(clients, settle_deadline_seconds=1.0, poll_interval_seconds=1.0)
+
+    with stub, pytest.raises(AgentCoreLogGroupMissing) as refused:
+        reader.read_spans(_query(qualifier="live"))
+
+    message = str(refused.value)
+    assert "qualifier 'live'" in message
+    assert group in message
+    assert "list-agent-runtime-endpoints" in message
+    assert "ResourceNotFoundException" not in message
+    stub.assert_no_pending_responses()
 
 
 def test_a_tree_that_never_appears_is_refused_with_settling_lag() -> None:
@@ -429,17 +503,21 @@ def test_the_logs_insights_reads_filter_by_trace_id_and_an_empty_content_read_is
     window = _config().window
     start = int(datetime.fromisoformat(window.start).timestamp())
     end = int(datetime.fromisoformat(window.end).timestamp())
-    query = f"fields @message, @ptr | filter traceId = '{_RUN}' | limit 10000"
-    content_group = spans[0]["resource"]["attributes"]["aws.log.group.names"]
-    content_group = content_group[0] if isinstance(content_group, list) else content_group
-    for group, records in (("aws/spans", spans), (content_group, [])):
+    trace_filter = f"filter traceId = '{_RUN}' | limit 10000"
+    # A split runtime: the spans are in aws/spans, its own group holds no content yet. The group is
+    # read once, with each record's stream.
+    for group, fields, records in (
+        ("aws/spans", "@message, @ptr", spans),
+        (_GROUP, "@message, @ptr, @logStream", []),
+    ):
+        query = f"fields {fields} | {trace_filter}"
         stub.add_response(
             "start_query",
             {"queryId": "q"},
             {"logGroupName": group, "startTime": start, "endTime": end, "queryString": query},
         )
         stub.add_response("get_query_results", _insights_results(records))
-    for group, records in (("aws/spans", spans), (content_group, [])):
+    for group, records in (("aws/spans", spans), (_GROUP, [])):
         stub.add_response(
             "filter_log_events",
             _store_events(records),
@@ -464,10 +542,17 @@ def test_the_logs_insights_reads_filter_by_trace_id_and_an_empty_content_read_is
 _LATE_SPAN = "450f07db19bf53c5"
 
 
-def _store_events(records: list[dict[str, Any]]) -> dict[str, Any]:
-    return {
-        "events": [{"eventId": f"e{i}", "message": json.dumps(r)} for i, r in enumerate(records)]
-    }
+def _store_events(
+    records: list[dict[str, Any]], streams: list[str | None] | None = None
+) -> dict[str, Any]:
+    events = []
+    for i, record in enumerate(records):
+        event: dict[str, Any] = {"eventId": f"e{i}", "message": json.dumps(record)}
+        stream = streams[i] if streams else None
+        if stream is not None:
+            event["logStreamName"] = stream
+        events.append(event)
+    return {"events": events}
 
 
 def _without_late_batch(
@@ -487,50 +572,88 @@ def _without_late_batch(
 
 
 class _BatchedIndex:
-    """Logs Insights serving a run's records poll by poll while the log store already holds all."""
+    """Logs Insights serving a run's records poll by poll while the log store already holds all.
+
+    ``layout`` is where the run's spans are: ``split`` in ``aws/spans``, ``unified`` in the
+    ``spans`` stream of the runtime's own group. Its content is in that group's ``otel-rt-logs``
+    stream either way, and ``gateway`` spans are in ``aws/spans`` either way. ``groups`` records
+    the group every call named.
+    """
 
     def __init__(
         self,
         index_reads: list[tuple[list[dict[str, Any]], list[dict[str, Any]]]],
         store: tuple[list[dict[str, Any]], list[dict[str, Any]]],
+        *,
+        layout: str = "split",
+        gateway: list[dict[str, Any]] | None = None,
+        group: str = _GROUP,
     ) -> None:
         self._index_reads = index_reads
-        self._store_spans, self._store_content = store
-        self._results: dict[str, list[dict[str, Any]]] = {}
+        self._store = store
+        self._layout = layout
+        self._gateway = gateway or []
+        self._group = group
+        self._results: dict[str, list[tuple[dict[str, Any], str | None]]] = {}
         self._serving: tuple[list[dict[str, Any]], list[dict[str, Any]]] = ([], [])
         self.polls = 0
+        self.groups: list[str] = []
 
     def client(self, service_name: str) -> Any:
         assert service_name == "logs"
         return self
 
+    def _records(
+        self, group: str, spans: list[dict[str, Any]], content: list[dict[str, Any]]
+    ) -> list[tuple[dict[str, Any], str | None]]:
+        if group == "aws/spans":
+            shared = self._gateway + (spans if self._layout == "split" else [])
+            return [(record, None) for record in shared]
+        assert group == self._group, f"read {group}, not the runtime's group"
+        own: list[tuple[dict[str, Any], str | None]] = (
+            [(s, "spans") for s in spans] if self._layout == "unified" else []
+        )
+        return own + [(c, "otel-rt-logs") for c in content]
+
     def start_query(self, *, logGroupName: str, **_kwargs: Any) -> dict[str, str]:
+        self.groups.append(logGroupName)
         if logGroupName == "aws/spans":
             self.polls += 1
             self._serving = self._index_reads[min(self.polls, len(self._index_reads)) - 1]
-            records = self._serving[0]
-        else:
-            records = self._serving[1]
         query_id = f"q{len(self._results)}"
-        self._results[query_id] = records
+        self._results[query_id] = self._records(logGroupName, *self._serving)
         return {"queryId": query_id}
 
     def get_query_results(self, *, queryId: str) -> dict[str, Any]:
-        return _insights_results(self._results[queryId])
+        rows = []
+        for i, (record, stream) in enumerate(self._results[queryId]):
+            msg = json.dumps(record)
+            row = [{"field": "@message", "value": msg}, {"field": "@ptr", "value": f"{queryId}{i}"}]
+            if stream is not None:
+                row.append({"field": "@logStream", "value": stream})
+            rows.append(row)
+        return {
+            "results": rows,
+            "statistics": {"recordsMatched": float(len(rows))},
+            "status": "Complete",
+        }
 
     def filter_log_events(self, *, logGroupName: str, **_kwargs: Any) -> dict[str, Any]:
-        records = self._store_spans if logGroupName == "aws/spans" else self._store_content
-        return _store_events(records)
+        self.groups.append(logGroupName)
+        records = self._records(logGroupName, *self._store)
+        return _store_events([r for r, _ in records], [stream for _, stream in records])
 
 
-def test_a_partial_tree_the_index_serves_twice_in_a_row_is_polled_until_it_matches_the_store() -> (
-    None
-):
+@pytest.mark.parametrize("layout", ["split", "unified"])
+def test_a_partial_tree_the_index_serves_twice_in_a_row_is_polled_until_it_matches_the_store(
+    layout: str,
+) -> None:
     # Live, the index served 9 of a run's 25 spans on two polls in a row while the log store held
-    # all 25; two equal reads alone returned that partial tree. The whole tree must come back.
+    # all 25; two equal reads alone returned that partial tree. The whole tree must come back, from
+    # aws/spans on a split runtime and from the runtime's own group on a unified one.
     spans, content = _fixture_records()
     partial = _without_late_batch(spans, content)
-    index = _BatchedIndex([partial, partial, (spans, content)], (spans, content))
+    index = _BatchedIndex([partial, partial, (spans, content)], (spans, content), layout=layout)
 
     result = _reader(index).read_spans(_query(w3c=_RUN))
 
@@ -541,6 +664,75 @@ def test_a_partial_tree_the_index_serves_twice_in_a_row_is_polled_until_it_match
     assert {s.span_id for s in result} == {s.span_id for s in expected}
     # Two matched polls in a row: the first full read and the one after it.
     assert index.polls == 4
+    assert set(index.groups) == {"aws/spans", _GROUP}
+
+
+def _gateway_spans(parent: str) -> list[dict[str, Any]]:
+    """A committed Gateway capture's spans, as the Gateway wrote them for a tool call of the run.
+
+    The capture is of a Gateway called directly, so its trace id becomes the run's and its root
+    span is parented under the run's tool span. Its records are as recorded, duplicates included.
+    """
+    import gzip
+    from pathlib import Path
+
+    path = (
+        Path(__file__).resolve().parents[1]
+        / "fixtures/raw/agentcore/policy/6ae4faac85090eea7712d00a1d9482a6.spans.json.gz"
+    )
+    spans = json.loads(gzip.decompress(path.read_bytes()))
+    ids = {s["spanId"] for s in spans}
+    for span in spans:
+        span["traceId"] = _RUN
+        if span.get("parentSpanId") not in ids:
+            span["parentSpanId"] = parent
+    return spans
+
+
+def test_a_unified_run_is_read_from_the_runtime_group_alone() -> None:
+    spans, content = _fixture_records()
+    index = _BatchedIndex([(spans, content)], (spans, content), layout="unified")
+
+    result = _reader(index).read_spans(_query(w3c=_RUN))
+
+    [agent] = result
+    assert agent.input
+    assert agent.output
+    assert len(agent.tool_calls) == 3
+
+
+def test_a_gateway_run_split_between_aws_spans_and_the_agent_group_reads_as_one_tree() -> None:
+    # On a unified runtime the agent's spans and content are in its own group, while the Gateway
+    # it called writes its spans, and its Policy engine's, to aws/spans.
+    spans, content = _fixture_records()
+    gateway = _gateway_spans(parent=_LATE_SPAN)
+    index = _BatchedIndex([(spans, content)], (spans, content), layout="unified", gateway=gateway)
+    reader = _reader(index)
+
+    raw_spans, raw_content, _ = reader._read_logs_insights(_config(), _RUN)
+    result = reader.read_spans(_query(w3c=_RUN))
+
+    # Every span once: the Gateway's (recorded two or three times each) and the agent's.
+    assert len(raw_spans) == len(spans) + len({s["spanId"] for s in gateway})
+    assert len(raw_content) == len(content)
+    [agent] = result
+    assert len(agent.tool_calls) == 3
+    assert agent.input
+    assert agent.output
+
+
+def test_the_agent_group_read_is_named_for_the_runs_runtime_id_and_endpoint() -> None:
+    group = f"/aws/bedrock-agentcore/runtimes/{_RUNTIME_ID}-canary"
+    spans, content = _fixture_records()
+    for span in spans:
+        span["resource"]["attributes"]["aws.log.group.names"] = group
+    index = _BatchedIndex([(spans, content)], (spans, content), layout="unified", group=group)
+
+    assert _reader(index).read_spans(_query(w3c=_RUN, qualifier="canary"))
+
+    # Both the index read and the log-store check went to aws/spans and the canary group only.
+    assert set(index.groups) == {"aws/spans", group}
+    assert index.groups.count(group) >= 2
 
 
 def test_a_content_record_the_index_has_not_served_yet_is_waited_for() -> None:
@@ -588,12 +780,16 @@ def test_an_errored_agent_with_its_input_but_no_output_is_returned() -> None:
     assert not agent.output
 
 
-def test_the_no_spans_refusal_points_at_an_unsampled_trace() -> None:
+def test_the_no_spans_refusal_names_the_groups_read_and_each_cause() -> None:
     reader = _reader(settle_deadline_seconds=1.0, poll_interval_seconds=1.0)
     reader._read_once = lambda _config, _w3c: ([], [], set())  # type: ignore[method-assign]
 
-    with pytest.raises(AgentCoreSettlingLag, match="sampled"):
+    with pytest.raises(AgentCoreSettlingLag, match="sampled") as refused:
         reader.read_spans(_query())
+
+    message = str(refused.value)
+    assert f"aws/spans or {_GROUP}" in message
+    assert "unified telemetry" in message
 
 
 def test_a_normalization_failure_surfaces_as_an_agentcore_error(
@@ -637,7 +833,9 @@ def test_a_malformed_invocation_time_is_refused_as_an_agentcore_error() -> None:
 
 
 def test_a_record_that_is_not_a_json_object_is_refused(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(span_reader, "run_logs_insights", lambda *_a, **_k: ["not an object"])
+    from calibrated_agent_evaluation.agentcore import readers
+
+    monkeypatch.setattr(readers, "run_logs_insights", lambda *_a, **_k: ["not an object"])
     with pytest.raises(AgentCoreError, match="not a JSON object"):
         _reader()._read_logs_insights(_config(), _RUN)
 
@@ -714,10 +912,12 @@ def test_a_content_missing_run_is_refused(monkeypatch: pytest.MonkeyPatch) -> No
 def test_a_partial_or_truncated_read_propagates_its_typed_error(
     monkeypatch: pytest.MonkeyPatch, error: type[AgentCoreError]
 ) -> None:
+    from calibrated_agent_evaluation.agentcore import readers
+
     def refuse(*_a: Any, **_k: Any) -> Any:
         raise error("the read was incomplete")
 
-    monkeypatch.setattr(span_reader, "run_logs_insights", refuse)
+    monkeypatch.setattr(readers, "run_logs_insights", refuse)
 
     with pytest.raises(error):
         _reader().read_spans(_query())
@@ -746,6 +946,14 @@ def test_billed_calls_stay_within_the_documented_bound_across_the_poll_loop(
 
     bound = 2 * (math.ceil(2.0 / 1.0) + 1)  # two StartTelemetryQuery calls per poll
     assert calls["n"] == bound  # the most polls the deadline allows, and not one more
+    # The bound a plan or a budget check reads is the one the poll loop keeps to.
+    published = span_reader.most_billed_calls_per_read
+    assert published(use_omni=True, settle_deadline_seconds=2.0, poll_interval_seconds=1.0) == bound
+
+
+def test_the_default_billed_read_bound_is_62_through_omni_and_none_through_logs_insights() -> None:
+    assert span_reader.most_billed_calls_per_read(use_omni=True) == 62
+    assert span_reader.most_billed_calls_per_read(use_omni=False) == 0
 
 
 def test_a_budget_guard_refusal_on_the_clients_propagates_and_stops_the_read() -> None:

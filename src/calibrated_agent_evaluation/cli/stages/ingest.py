@@ -16,11 +16,18 @@ handler, so importing ``calibrated_agent_evaluation.cli`` never pulls it); compu
 from __future__ import annotations
 
 import argparse
+from collections.abc import Iterator
+from contextlib import contextmanager
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 from calibrated_agent_evaluation.backends.base import TraceStoreBackend
 from calibrated_agent_evaluation.cli.dispatch import StageOutcome
 from calibrated_agent_evaluation.ingest import IngestReport, IngestResult
+
+if TYPE_CHECKING:
+    from calibrated_agent_evaluation.agentcore.ingest import ScoreCounts
+    from calibrated_agent_evaluation.agentcore.sources import AgentCoreSourceConfig
 
 # Globs a directory arg expands to: single-trace sources (OTLP-JSON, binary OTLP, Inspect) and the
 # dataset formats.
@@ -118,11 +125,29 @@ def ingest_handler(args: argparse.Namespace) -> StageOutcome:
     ``--backend`` selection (default local); the two are decoupled. Exit code
     follows the ingest report.
     """
-    from calibrated_agent_evaluation.cli.backends import open_backend
-
     sample_size, seed, cell = _sample_args(args)
-    with open_backend(args) as dest:
+    with _destination(args) as dest:
         return _ingest_into(args, dest, sample_size, seed, cell)
+
+
+@contextmanager
+def _destination(args: argparse.Namespace) -> Iterator[TraceStoreBackend]:
+    """The store to ingest into: the ``--backend`` one, or an empty one held in memory.
+
+    Opening the local store creates its directory and database file, so a dry run against a root
+    with no store yet reads an empty in-memory store instead, and leaves nothing on disk. A dry run
+    against a store that exists reads it, so it still reports the traces a real run would refuse.
+    """
+    from calibrated_agent_evaluation.backends.local import LocalBackend, store_file
+    from calibrated_agent_evaluation.cli.backends import local_root, open_backend
+
+    dry_local = getattr(args, "dry_run", False) and getattr(args, "backend", "local") != "langfuse"
+    if dry_local and not store_file(local_root(args)).exists():
+        with LocalBackend(":memory:") as empty:
+            yield empty
+        return
+    with open_backend(args) as dest:
+        yield dest
 
 
 def _ingest_into(
@@ -159,6 +184,7 @@ def _ingest_into(
             sample_id=_sample_id(),
             cell=cell,
             source_label=f"langfuse:{project}",
+            copy_labels=True,
         )
     else:
         if cell:
@@ -348,13 +374,123 @@ def _ingest_agentcore(
             with_scores=config.with_scores,
         )
     outcome = report_outcome("ingest", report)
-    if source.rekeyed:
-        lines = [
-            f"  [re-keyed] {old} → runtime session {new} (mixed-session trace)"
-            for old, new in source.rekeyed
-        ]
+    # A re-keyed trace the ingest went on to refuse (for its content, say) is named by its result.
+    kept = {r.trace_id for r in report.results if r.status == "ingested"}
+    lines = [
+        f"  [re-keyed] mixed-session trace {trace_id}: kept under its own id, with runtime "
+        f"session {session} as its session_id"
+        for trace_id, session in source.rekeyed
+        if trace_id in kept
+    ]
+    lines.extend(
+        f"  [scores] skipped {group}: created {created}, after this window's evaluator results "
+        "were written, so it holds none of them"
+        for group, created in getattr(source, "skipped_score_groups", ())
+    )
+    counts = getattr(report, "scores", None)
+    if counts is not None:
+        lines.append(_scores_line(counts, config))
+    read_note = getattr(source, "read_note", None)
+    if read_note:
+        lines.append(f"  [read] {read_note}")
+    if not report.results:
+        lines.append(_empty_window_line(config, getattr(source, "groups_read", ())))
+    young_note = getattr(source, "young_note", None)
+    if young_note:
+        lines.append(f"  [young window] {young_note}")
+    if lines:
         outcome = dataclasses.replace(outcome, summary=outcome.summary + "\n" + "\n".join(lines))
-    return outcome
+    window = (str(config.window.start), str(config.window.end))
+    return _record_left_out(args, outcome, report, config.runtime, window, dry_run=dry_run)
+
+
+def _record_left_out(
+    args: argparse.Namespace,
+    outcome: StageOutcome,
+    report: IngestReport,
+    runtime: str,
+    window: tuple[str, str],
+    *,
+    dry_run: bool,
+) -> StageOutcome:
+    """Record under the root each trace the AgentCore ingest refused or skipped, and say so.
+
+    The root's store does not hold those traces, so ``audit retest`` would otherwise take what it
+    does hold as the whole development set; the records let it refuse the root, naming them.
+    """
+    import dataclasses
+
+    from calibrated_agent_evaluation.agentcore.audit_types import IngestRefusal
+    from calibrated_agent_evaluation.cli.backends import local_root
+    from calibrated_agent_evaluation.cli.records import append_records, records_dir
+
+    left_out = [r for r in report.results if r.status in ("refused", "skipped")]
+    if dry_run or not left_out:
+        return outcome
+    records = [
+        IngestRefusal(
+            source_id=r.source.removeprefix("agentcore:"),
+            status="refused" if r.status == "refused" else "skipped",
+            runtime=runtime,
+            window_start=window[0],
+            window_end=window[1],
+            reason=r.reason or "no reason was given",
+        )
+        for r in left_out
+    ]
+    root = local_root(args)
+    append_records(root, "agentcore-refused", records)
+    line = (
+        f"  [recorded] the {len(records)} trace(s) left out, in "
+        f"{records_dir(root, 'agentcore-refused')}: `calibrated-agent-evaluation audit retest` "
+        "refuses this root as a development root until a later ingest stores them"
+    )
+    return dataclasses.replace(outcome, summary=f"{outcome.summary}\n{line}")
+
+
+def _scores_line(counts: ScoreCounts, config: AgentCoreSourceConfig) -> str:
+    """The line saying what the score ingest did with each evaluator result it read."""
+    window = config.scores_window()
+    line = (
+        f"  [scores] {counts.stored} evaluator label(s) stored, {counts.already_stored} already "
+        f"stored, {counts.dropped} dropped (for a trace not ingested here), {counts.failed} "
+        f"failed (no verdict, or no pass direction)"
+    )
+    if counts.categorical:
+        line += (
+            f", {counts.categorical} unreadable (a label with no value, from a categorical scale, "
+            "so nothing says which label is a pass)"
+        )
+    if counts.unaddressable:
+        line += (
+            f", {counts.unaddressable} unaddressable (a result naming a session and no trace, for "
+            "a session this ingest stored several turns of, so no one trace is the one it scored)"
+        )
+    line += f"; results read up to {window.window.end}"
+    if window.still_landing_until is not None:
+        line += (
+            f". Results for this window can still land until {window.still_landing_until}; "
+            "ingest it again after then to store them"
+        )
+    return line
+
+
+def _empty_window_line(config: object, groups: tuple[str, ...]) -> str:
+    """The line for a window that held no trace, naming where it was read.
+
+    So "no traffic" and "read the wrong place" can be told apart.
+    """
+    runtime = getattr(config, "runtime", "?")
+    if groups:
+        where = "read from " + " and ".join(groups)
+    elif getattr(config, "omni", False):
+        where = "read through CloudWatch Omni"
+    else:
+        where = "read"
+    return (
+        f"  [read] no trace of runtime {runtime} in the window; {where}. Check that --runtime is "
+        "the runtime's service.name and that the agent ran in the window"
+    )
 
 
 def _require_project(source: object, project: str) -> None:
@@ -392,10 +528,14 @@ def report_outcome(
     probed = f" ({report.probed} probed)" if report.probed else ""
     header = (
         f"calibrated-agent-evaluation {stage}: {report.ingested} {verb}{probed}, "
-        f"{report.refused} refused, {report.skipped} skipped"
+        f"{report.refused} refused, {report.skipped} skipped{_labels_note(report)}"
         f"{_sample_note(report)}"
     )
     lines = [_render(result) for result in report.results]
+    lines.extend(
+        f"  [label not copied] trace {skipped.trace_id}: {skipped.reason}"
+        for skipped in report.labels_not_copied
+    )
     # Ignored files do not change the exit code, but each is named: a file left out of a batch is
     # only acceptable when the reader can see it was left out.
     lines.extend(
@@ -405,6 +545,17 @@ def report_outcome(
     return StageOutcome(
         stage=stage, exit_code=report.exit_code, summary=f"{header}\n{body}" if body else header
     )
+
+
+def _labels_note(report: IngestReport) -> str:
+    """How many of the ingested traces' labels came with them, for an ingest that copies them."""
+    if not report.copy_labels:
+        return ""
+    if report.dry_run:
+        return "; labels are copied on a real run, not on a dry run"
+    held = f" ({report.labels_held} already in the store)" if report.labels_held else ""
+    left_out = f", {len(report.labels_not_copied)} not copied" if report.labels_not_copied else ""
+    return f"; {report.labels_copied} label(s) copied{held}{left_out}"
 
 
 def _render(r: IngestResult) -> str:
