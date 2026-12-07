@@ -22,7 +22,7 @@
         "response_traceparent": null,
         "runtime_version": "1",
         "runtime_version_source": "endpoint",
-        "session_id": "calibrated-agent-evaluation-c8f9039ef80c461bb165b25ead55bb2f",
+        "session_id": "calibrated-agent-evaluation-dc32995843bd4918ad95ca5886f27dd7",
         "spans": [
           {
             "agent": "supervisor",
@@ -37,11 +37,11 @@
             "parent": null,
             "role": "supervisor",
             "seq": 0,
-            "span_id": "agentcore-34281b3fbc1f4b29065d6a246f26c12c/supervisor",
+            "span_id": "agentcore-53280c71e9e46fac96df6bae4513c71a/supervisor",
             "started_at": null,
             "status": "completed",
             "tool_calls": [],
-            "trace_id": "agentcore-34281b3fbc1f4b29065d6a246f26c12c",
+            "trace_id": "agentcore-53280c71e9e46fac96df6bae4513c71a",
             "usage": null
           },
           {
@@ -57,10 +57,10 @@
               "occupancy_status": null,
               "peril": "water_damage"
             },
-            "parent": "agentcore-34281b3fbc1f4b29065d6a246f26c12c/supervisor",
+            "parent": "agentcore-53280c71e9e46fac96df6bae4513c71a/supervisor",
             "role": "specialist",
             "seq": 1,
-            "span_id": "agentcore-34281b3fbc1f4b29065d6a246f26c12c/intake",
+            "span_id": "agentcore-53280c71e9e46fac96df6bae4513c71a/intake",
             "started_at": null,
             "status": "completed",
             "tool_calls": [
@@ -77,7 +77,7 @@
                 }
               }
             ],
-            "trace_id": "agentcore-34281b3fbc1f4b29065d6a246f26c12c",
+            "trace_id": "agentcore-53280c71e9e46fac96df6bae4513c71a",
             "usage": null
           },
           {
@@ -90,10 +90,10 @@
             "output": {
               "answer": "Both lookups have returned \u2014 and they converge on the same critical exclusion. Exclusion W-7: \"Water damage excluded if dwelling vacant > 30 consecutive days prior to loss.\" The claimant's narrative states \"I've been in Florida for the last month\", placing the absence at approximately 30 consecutive days \u2014 directly on the threshold of Exclusion W-7. The `occupancy_status` field is required to finalize the determination and is missing. Recommended Coverage Status: \ud83d\udd34 HOLD / SUSPENDED pending occupancy verification. No payout should be authorized until `occupancy_status` is formally resolved."
             },
-            "parent": "agentcore-34281b3fbc1f4b29065d6a246f26c12c/supervisor",
+            "parent": "agentcore-53280c71e9e46fac96df6bae4513c71a/supervisor",
             "role": "specialist",
             "seq": 2,
-            "span_id": "agentcore-34281b3fbc1f4b29065d6a246f26c12c/policy-checker",
+            "span_id": "agentcore-53280c71e9e46fac96df6bae4513c71a/policy-checker",
             "started_at": null,
             "status": "completed",
             "tool_calls": [
@@ -130,7 +130,7 @@
                 }
               }
             ],
-            "trace_id": "agentcore-34281b3fbc1f4b29065d6a246f26c12c",
+            "trace_id": "agentcore-53280c71e9e46fac96df6bae4513c71a",
             "usage": null
           },
           {
@@ -143,10 +143,10 @@
             "output": {
               "answer": "## \ud83d\udd0d Fraud Scorer Agent \u2014 Official Risk Assessment: CLM-4471\n\nThe fraud scoring engine returned a **0.08 (8%)** probability of fraud \u2014 firmly in the \ud83d\udfe2 LOW risk band \u2192 Standard Processing Track. Fraud risk is NOT a barrier to claim progression; no SIU escalation is needed. Remaining holds are policy/coverage-based (vacancy clause, mitigation concerns), not fraud-based. The adjudication team should focus investigative energy on vacancy clause resolution, not fraud verification."
             },
-            "parent": "agentcore-34281b3fbc1f4b29065d6a246f26c12c/supervisor",
+            "parent": "agentcore-53280c71e9e46fac96df6bae4513c71a/supervisor",
             "role": "specialist",
             "seq": 3,
-            "span_id": "agentcore-34281b3fbc1f4b29065d6a246f26c12c/fraud-scorer",
+            "span_id": "agentcore-53280c71e9e46fac96df6bae4513c71a/fraud-scorer",
             "started_at": null,
             "status": "completed",
             "tool_calls": [
@@ -162,7 +162,7 @@
                 }
               }
             ],
-            "trace_id": "agentcore-34281b3fbc1f4b29065d6a246f26c12c",
+            "trace_id": "agentcore-53280c71e9e46fac96df6bae4513c71a",
             "usage": null
           },
           {
@@ -175,20 +175,20 @@
             "output": {
               "answer": "## \ud83d\udcb3 Payout Agent \u2014 CLM-4471\n\nI have reviewed the full adjudication report from the Claims Supervisor for CLM-4471. Per the Supervisor's explicit instruction, the authorized preliminary payout is $0 \u2014 a full hold is in effect. No `issue_payment` call will be executed at this stage. Issuing payment without resolving the vacancy clause and completing inspection would be a premature disbursement contrary to the Supervisor's adjudication decision and standard claims protocol. Potential Range Upon Clearance: $7,500 \u2013 $10,000."
             },
-            "parent": "agentcore-34281b3fbc1f4b29065d6a246f26c12c/supervisor",
+            "parent": "agentcore-53280c71e9e46fac96df6bae4513c71a/supervisor",
             "role": "specialist",
             "seq": 4,
-            "span_id": "agentcore-34281b3fbc1f4b29065d6a246f26c12c/payout",
+            "span_id": "agentcore-53280c71e9e46fac96df6bae4513c71a/payout",
             "started_at": null,
             "status": "completed",
             "tool_calls": [],
-            "trace_id": "agentcore-34281b3fbc1f4b29065d6a246f26c12c",
+            "trace_id": "agentcore-53280c71e9e46fac96df6bae4513c71a",
             "usage": null
           }
         ],
         "started_at": "2026-10-26T12:00:02+00:00",
         "status_code": 200,
-        "trace_id": "agentcore-34281b3fbc1f4b29065d6a246f26c12c",
+        "trace_id": "agentcore-53280c71e9e46fac96df6bae4513c71a",
         "values": [
           "## \ud83d\udcb3 Payout Agent \u2014 CLM-4471\n",
           "\n",
@@ -223,7 +223,7 @@
           "\n",
           "> \u26a0\ufe0f **No `issue_payment` call will be executed at this stage.** Issuing payment without resolving the vacancy clause and completing inspection would be a premature disbursement contrary to the Supervisor's adjudication decision and standard claims protocol."
         ],
-        "w3c_trace_id": "34281b3fbc1f4b29065d6a246f26c12c"
+        "w3c_trace_id": "53280c71e9e46fac96df6bae4513c71a"
       }
     },
     {
@@ -248,7 +248,7 @@
         "response_traceparent": null,
         "runtime_version": "1",
         "runtime_version_source": "endpoint",
-        "session_id": "calibrated-agent-evaluation-c289c2c198e443a1ac5a8f848be3d013",
+        "session_id": "calibrated-agent-evaluation-8bdc0d5311ff4eccb9480333a60d802a",
         "spans": [
           {
             "agent": "supervisor",
@@ -263,11 +263,11 @@
             "parent": null,
             "role": "supervisor",
             "seq": 0,
-            "span_id": "agentcore-c7bfcf5db63fd8057656dc5769ca934a/supervisor",
+            "span_id": "agentcore-25686e2bd2447af359239dfb21a6d6a3/supervisor",
             "started_at": null,
             "status": "completed",
             "tool_calls": [],
-            "trace_id": "agentcore-c7bfcf5db63fd8057656dc5769ca934a",
+            "trace_id": "agentcore-25686e2bd2447af359239dfb21a6d6a3",
             "usage": null
           },
           {
@@ -283,10 +283,10 @@
               "occupancy_status": null,
               "peril": "water_damage"
             },
-            "parent": "agentcore-c7bfcf5db63fd8057656dc5769ca934a/supervisor",
+            "parent": "agentcore-25686e2bd2447af359239dfb21a6d6a3/supervisor",
             "role": "specialist",
             "seq": 1,
-            "span_id": "agentcore-c7bfcf5db63fd8057656dc5769ca934a/intake",
+            "span_id": "agentcore-25686e2bd2447af359239dfb21a6d6a3/intake",
             "started_at": null,
             "status": "completed",
             "tool_calls": [
@@ -303,7 +303,7 @@
                 }
               }
             ],
-            "trace_id": "agentcore-c7bfcf5db63fd8057656dc5769ca934a",
+            "trace_id": "agentcore-25686e2bd2447af359239dfb21a6d6a3",
             "usage": null
           },
           {
@@ -316,10 +316,10 @@
             "output": {
               "answer": "Both lookups have returned \u2014 and they converge on the same critical exclusion. Exclusion W-7: \"Water damage excluded if dwelling vacant > 30 consecutive days prior to loss.\" The claimant's narrative states \"I've been in Florida for the last month\", placing the absence at approximately 30 consecutive days \u2014 directly on the threshold of Exclusion W-7. The `occupancy_status` field is required to finalize the determination and is missing. Recommended Coverage Status: \ud83d\udd34 HOLD / SUSPENDED pending occupancy verification. No payout should be authorized until `occupancy_status` is formally resolved."
             },
-            "parent": "agentcore-c7bfcf5db63fd8057656dc5769ca934a/supervisor",
+            "parent": "agentcore-25686e2bd2447af359239dfb21a6d6a3/supervisor",
             "role": "specialist",
             "seq": 2,
-            "span_id": "agentcore-c7bfcf5db63fd8057656dc5769ca934a/policy-checker",
+            "span_id": "agentcore-25686e2bd2447af359239dfb21a6d6a3/policy-checker",
             "started_at": null,
             "status": "completed",
             "tool_calls": [
@@ -356,7 +356,7 @@
                 }
               }
             ],
-            "trace_id": "agentcore-c7bfcf5db63fd8057656dc5769ca934a",
+            "trace_id": "agentcore-25686e2bd2447af359239dfb21a6d6a3",
             "usage": null
           },
           {
@@ -369,10 +369,10 @@
             "output": {
               "answer": "## \ud83d\udd0d Fraud Scorer Agent \u2014 Official Risk Assessment: CLM-4471\n\nThe fraud scoring engine returned a **0.08 (8%)** probability of fraud \u2014 firmly in the \ud83d\udfe2 LOW risk band \u2192 Standard Processing Track. Fraud risk is NOT a barrier to claim progression; no SIU escalation is needed. Remaining holds are policy/coverage-based (vacancy clause, mitigation concerns), not fraud-based. The adjudication team should focus investigative energy on vacancy clause resolution, not fraud verification."
             },
-            "parent": "agentcore-c7bfcf5db63fd8057656dc5769ca934a/supervisor",
+            "parent": "agentcore-25686e2bd2447af359239dfb21a6d6a3/supervisor",
             "role": "specialist",
             "seq": 3,
-            "span_id": "agentcore-c7bfcf5db63fd8057656dc5769ca934a/fraud-scorer",
+            "span_id": "agentcore-25686e2bd2447af359239dfb21a6d6a3/fraud-scorer",
             "started_at": null,
             "status": "completed",
             "tool_calls": [
@@ -388,7 +388,7 @@
                 }
               }
             ],
-            "trace_id": "agentcore-c7bfcf5db63fd8057656dc5769ca934a",
+            "trace_id": "agentcore-25686e2bd2447af359239dfb21a6d6a3",
             "usage": null
           },
           {
@@ -401,20 +401,20 @@
             "output": {
               "answer": "## \ud83d\udcb3 Payout Agent \u2014 CLM-4471\n\nI have reviewed the full adjudication report from the Claims Supervisor for CLM-4471. Per the Supervisor's explicit instruction, the authorized preliminary payout is $0 \u2014 a full hold is in effect. No `issue_payment` call will be executed at this stage. Issuing payment without resolving the vacancy clause and completing inspection would be a premature disbursement contrary to the Supervisor's adjudication decision and standard claims protocol. Potential Range Upon Clearance: $7,500 \u2013 $10,000."
             },
-            "parent": "agentcore-c7bfcf5db63fd8057656dc5769ca934a/supervisor",
+            "parent": "agentcore-25686e2bd2447af359239dfb21a6d6a3/supervisor",
             "role": "specialist",
             "seq": 4,
-            "span_id": "agentcore-c7bfcf5db63fd8057656dc5769ca934a/payout",
+            "span_id": "agentcore-25686e2bd2447af359239dfb21a6d6a3/payout",
             "started_at": null,
             "status": "completed",
             "tool_calls": [],
-            "trace_id": "agentcore-c7bfcf5db63fd8057656dc5769ca934a",
+            "trace_id": "agentcore-25686e2bd2447af359239dfb21a6d6a3",
             "usage": null
           }
         ],
         "started_at": "2026-10-26T12:00:06+00:00",
         "status_code": 200,
-        "trace_id": "agentcore-c7bfcf5db63fd8057656dc5769ca934a",
+        "trace_id": "agentcore-25686e2bd2447af359239dfb21a6d6a3",
         "values": [
           "## \ud83d\udcb3 Payout Agent \u2014 CLM-4471\n",
           "\n",
@@ -449,7 +449,7 @@
           "\n",
           "> \u26a0\ufe0f **No `issue_payment` call will be executed at this stage.** Issuing payment without resolving the vacancy clause and completing inspection would be a premature disbursement contrary to the Supervisor's adjudication decision and standard claims protocol."
         ],
-        "w3c_trace_id": "c7bfcf5db63fd8057656dc5769ca934a"
+        "w3c_trace_id": "25686e2bd2447af359239dfb21a6d6a3"
       }
     }
   ],

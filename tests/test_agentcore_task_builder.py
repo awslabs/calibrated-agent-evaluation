@@ -82,7 +82,7 @@ def test_generate_and_run_returns_one_trace_per_input_through_the_agentcore_exec
     assert len(clients.calls_to("InvokeAgentRuntime")) == len(_CELLS)
     assert [trace.taxonomy_cell for trace in traces] == list(_CELLS)
     assert {trace.frame for trace in traces} == {"discovery"}
-    assert [trace.output for trace in traces] == [{"text": f"answer {n}"} for n in range(3)]
+    assert [trace.output for trace in traces] == [{"answer": f"answer {n}"} for n in range(3)]
     assert len({trace.trace_id for trace in traces}) == len(_CELLS)
     clients.assert_no_pending_responses()
 

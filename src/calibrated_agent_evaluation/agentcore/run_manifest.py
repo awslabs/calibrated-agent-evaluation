@@ -84,6 +84,12 @@ class RunRecord(CalibratedAgentEvaluationModel):
         session_stop: How the run's session ended.
         error_code: Why the run failed: the AWS error code for an AWS service error, else the
             type name of the error that ended it. ``None`` for a run that succeeded.
+        spans_incomplete: Why the run's spans in AWS may be incomplete: its session was stopped
+            before its root span was seen in the log store, because the wait for it reached its
+            deadline or the log store could not be read. A stop ends the runtime before its
+            exporter sends the spans it still holds. ``None`` when the root span was seen, for a
+            run that read its spans itself before the stop, and in a record written before the
+            field was.
     """
 
     model_config = ConfigDict(frozen=True, extra="forbid", defer_build=True)
@@ -110,6 +116,7 @@ class RunRecord(CalibratedAgentEvaluationModel):
     replayed: bool
     session_stop: SessionStop
     error_code: str | None = None
+    spans_incomplete: str | None = None
 
 
 RUN_RECORD_STORE: RecordStore[RunRecord] = RecordStore(

@@ -20,7 +20,9 @@ import pytest
 from calibrated_agent_evaluation.backends.local import LocalBackend
 from calibrated_agent_evaluation.cli import main
 from calibrated_agent_evaluation.cli.dispatch import EXIT_DOMAIN_ERROR, EXIT_OK
+from calibrated_agent_evaluation.schema.serde import latest_verdicts
 from cli_store_helpers import (
+    JUDGE,
     certified_calibration,
     clear_battery,
     judge_fingerprint,
@@ -35,15 +37,19 @@ pytest.importorskip("inspect_ai")
 _MODEL = "mockllm/model"
 
 
-@pytest.fixture
-def root(tmp_path, monkeypatch):
-    monkeypatch.delenv("CALIBRATED_AGENT_EVALUATION_LOCAL_ROOT", raising=False)
-    root = tmp_path / "store"
+def _admitted_store(root: Path) -> Path:
+    """A store of three human-labelled traces, with the judge certified and CLEAR for it."""
     seed_verdicts(root, 2, 1, rater_id=None, kind="human")
     fingerprint = judge_fingerprint(model=_MODEL)
     store_calibration(root, certified_calibration(model=_MODEL, fingerprint=fingerprint))
     store_battery(root, clear_battery(model=_MODEL, fingerprint=fingerprint))
     return root
+
+
+@pytest.fixture
+def root(tmp_path, monkeypatch):
+    monkeypatch.delenv("CALIBRATED_AGENT_EVALUATION_LOCAL_ROOT", raising=False)
+    return _admitted_store(tmp_path / "store")
 
 
 @pytest.fixture
@@ -130,11 +136,46 @@ def test_record_mode_calls_the_model_again_and_overwrites_what_the_cassette_hold
     before = cassette.read_text(encoding="utf-8")
 
     monkeypatch.undo()
-    _script_the_llm(monkeypatch, ["fail", "fail", "fail"])
+    calls = _script_the_llm(monkeypatch, ["fail", "fail", "fail"])
+    capsys.readouterr()
+    # The same store, whose traces now hold this judge's verdicts: recording still calls the model.
     assert _judge(root, judge_file, *args) == EXIT_OK
+    assert calls[0] == 3
     after = cassette.read_text(encoding="utf-8")
     assert after != before
     assert len(json.loads(after)["entries"]) == len(json.loads(before)["entries"])
+    rater = f"{JUDGE['judge_id']}@{judge_fingerprint(model=_MODEL)}"
+    out = capsys.readouterr().out
+    assert (
+        f"Re-judged 3 trace(s) that already hold a {JUDGE['failure_mode']} verdict from {rater}, "
+        f"because the cassette {cassette} is being recorded." in out
+    )
+    # The newest verdict on each trace is the one the cassette now replays.
+    with LocalBackend(root=root) as backend:
+        newest = {
+            t.trace_id: latest_verdicts(backend.get_scores(t.trace_id))[-1].outcome
+            for t in backend.query()
+        }
+    assert set(newest.values()) == {"FAIL"}
+
+
+def test_a_replay_still_skips_what_this_judge_version_already_judged(
+    root, judge_file, tmp_path, monkeypatch, capsys
+):
+    cassette = tmp_path / "judge.cassette.json"
+    _script_the_llm(monkeypatch, ["pass", "pass", "pass"])
+    assert (
+        _judge(root, judge_file, "--cassette", str(cassette), "--cassette-mode", "record")
+        == EXIT_OK
+    )
+    _forbid_the_llm(monkeypatch)
+    capsys.readouterr()
+
+    assert _judge(root, judge_file, "--cassette", str(cassette)) == EXIT_OK
+
+    out = capsys.readouterr().out
+    assert "Nothing to score: 3 trace(s) that already hold" in out
+    assert "Re-judged" not in out
 
 
 def test_a_failed_record_run_keeps_the_replies_it_paid_for_and_writes_no_verdict(

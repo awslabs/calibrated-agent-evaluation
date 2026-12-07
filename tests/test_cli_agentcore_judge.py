@@ -566,6 +566,66 @@ def test_judge_stores_one_verdict_per_trace_with_its_mode_and_rater_and_records_
     assert sorted(run.trace_ids) == sorted(_GOLD)
 
 
+def test_rerunning_judge_bills_nothing_already_judged_and_says_how_many_it_skips(
+    account, capsys
+) -> None:
+    rater = _admit(account)
+    assert _judge(account, "--yes") == EXIT_OK
+    assert account["calls"] == 6
+    # A trace arrives after the first run; only it has no verdict from this judge yet.
+    with LocalBackend(root=str(account["root"])) as store:
+        store.put_trace(_trace("Q-30000"))
+    capsys.readouterr()
+    skips = f"6 trace(s) that already hold a {_MODE} verdict from {rater}"
+
+    assert _judge(account) == EXIT_OK
+    plan = capsys.readouterr().out
+    assert "scores 1 trace(s) through AgentCore" in plan
+    assert "makes 1 billed AgentCore Evaluate call(s)" in plan
+    assert f"It skips {skips}." in plan
+
+    assert _judge(account, "--yes") == EXIT_OK
+    out = capsys.readouterr().out
+    assert account["calls"] == 7
+    assert f"Skipped {skips}." in out
+    assert sorted(v.trace_id for v in _stored(account)) == sorted([*_GOLD, "Q-30000"])
+
+    # With every trace judged, a rerun sends nothing and writes nothing, not even a run record.
+    assert _judge(account, "--yes") == EXIT_OK
+    out = capsys.readouterr().out
+    assert f"Nothing to score: 7 trace(s) that already hold a {_MODE} verdict from {rater}" in out
+    assert account["calls"] == 7
+    assert len(_stored(account)) == 7
+    assert len(load_records_of(account["root"], "judge")) == 2
+
+
+def test_a_verdict_from_another_judge_version_or_mode_does_not_skip_a_trace(
+    account, capsys
+) -> None:
+    rater = _admit(account)
+    judge_id = rater.rsplit("@", 1)[0]
+    with LocalBackend(root=str(account["root"])) as store:
+        for trace_id in _GOLD:
+            for rater_id, mode in ((f"{judge_id}@0123456789abcdef", _MODE), (rater, "other")):
+                store.put_score(
+                    Label(
+                        trace_id=trace_id,
+                        span_id=None,
+                        kind="llm-judge",
+                        outcome="PASS",
+                        critique="an earlier verdict",
+                        rater_id=rater_id,
+                        failure_mode=mode,
+                    )
+                )
+
+    assert _judge(account) == EXIT_OK
+
+    plan = capsys.readouterr().out
+    assert "makes 6 billed AgentCore Evaluate call(s)" in plan
+    assert "skips" not in plan
+
+
 @pytest.mark.parametrize("account", [_gold_set(7)], indirect=True)
 def test_judge_prints_its_progress_to_stderr(account, capsys) -> None:
     _admit(account)
