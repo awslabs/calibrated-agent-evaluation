@@ -15,7 +15,6 @@ from __future__ import annotations
 
 import json
 from datetime import UTC, datetime
-from pathlib import Path
 from typing import Any
 
 import pytest
@@ -30,7 +29,7 @@ from calibrated_agent_evaluation.agentcore.detectors.detect import FailureDetect
 from calibrated_agent_evaluation.agentcore.detectors.models import detector_bedrock_model
 from calibrated_agent_evaluation.agentcore.detectors.namer import DetectorDraftNamer
 from calibrated_agent_evaluation.agentcore.detectors.vocabulary import failure_vocabulary
-from calibrated_agent_evaluation.backends.local import LocalBackend
+from calibrated_agent_evaluation.backends.base import TraceStoreBackend
 from calibrated_agent_evaluation.cluster import build_draft, hierarchical_cluster, ratify
 from calibrated_agent_evaluation.execute import Mode
 from calibrated_agent_evaluation.schema.types import Label
@@ -78,7 +77,7 @@ def _gold_fail_clusters() -> tuple[list[str], list[list[float]], list[int]]:
     return critiques, embeddings, hierarchical_cluster(embeddings, threshold=0.5)
 
 
-def _labels_by_trace(store: LocalBackend, trace_ids: list[str]) -> dict[str, list[Label]]:
+def _labels_by_trace(store: TraceStoreBackend, trace_ids: list[str]) -> dict[str, list[Label]]:
     return {trace_id: store.get_scores(trace_id) for trace_id in trace_ids}
 
 
@@ -94,11 +93,18 @@ def test_the_oracle_view_drops_every_numeric_library_version_the_stamp_records(
     assert not set(STATS_DISTRIBUTIONS) & set(kept)
 
 
-def test_committed_detector_cassettes_replay_offline_to_their_oracles(offline: list[Any]) -> None:
+def test_committed_detector_cassettes_replay_offline_to_their_oracles(
+    offline: list[Any], either_store: TraceStoreBackend
+) -> None:
+    # The recording was made from the fixture files. A copy read from either store must replay
+    # it, which needs the same prompt; ORD-1002 holds a whole-number float, 149.0.
+    for trace_id in DETECTED_TRACE_IDS:
+        either_store.put_trace(load_corpus_trace(trace_id))
     detector = _replaying_detector()
 
     detections = {
-        trace_id: detector.detect(load_corpus_trace(trace_id)) for trace_id in DETECTED_TRACE_IDS
+        trace_id: detector.detect(either_store.get_trace(trace_id))
+        for trace_id in DETECTED_TRACE_IDS
     }
 
     assert offline == []
@@ -145,34 +151,34 @@ def test_committed_results_carry_their_provenance(offline: list[Any]) -> None:
     assert naming.shown == ((1, 1),) * len(draft.clusters)
 
 
-def test_detection_and_naming_write_no_label(tmp_path: Path) -> None:
+def test_detection_and_naming_write_no_label(either_store: TraceStoreBackend) -> None:
     trace_ids = sorted(path.stem for path in (FIXTURES / "normalized").glob("*.json"))
     vocabulary = failure_vocabulary()
-    with LocalBackend(tmp_path / "store") as store:
-        for trace_id in trace_ids:
-            store.put_trace(load_corpus_trace(trace_id))
-        for label in load_corpus_labels():
-            store.put_score(label)
-        seeded = _labels_by_trace(store, trace_ids)
+    store = either_store
+    for trace_id in trace_ids:
+        store.put_trace(load_corpus_trace(trace_id))
+    for label in load_corpus_labels():
+        store.put_score(label)
+    seeded = _labels_by_trace(store, trace_ids)
 
-        detector = _replaying_detector()
-        detections = [detector.detect(store.get_trace(trace_id)) for trace_id in DETECTED_TRACE_IDS]
-        critiques = [
-            label.critique
-            for trace_id in trace_ids
-            for label in store.get_scores(trace_id)
-            if label.outcome == "FAIL"
-        ]
-        embeddings = FakeEmbedder().embed(critiques)
-        assignments = hierarchical_cluster(embeddings, threshold=0.5)
-        names = vocabulary.names()[: len(set(assignments))]
-        namer = DetectorDraftNamer(
-            ScriptedModel([json.dumps(list(names))]), vocabulary, max_live_calls=1, now=NOW
-        )
-        draft = build_draft(critiques, embeddings, assignments, namer=namer)
-        codebook = ratify(draft, ratified_by="replay-test", descriptions=vocabulary.descriptions())
+    detector = _replaying_detector()
+    detections = [detector.detect(store.get_trace(trace_id)) for trace_id in DETECTED_TRACE_IDS]
+    critiques = [
+        label.critique
+        for trace_id in trace_ids
+        for label in store.get_scores(trace_id)
+        if label.outcome == "FAIL"
+    ]
+    embeddings = FakeEmbedder().embed(critiques)
+    assignments = hierarchical_cluster(embeddings, threshold=0.5)
+    names = vocabulary.names()[: len(set(assignments))]
+    namer = DetectorDraftNamer(
+        ScriptedModel([json.dumps(list(names))]), vocabulary, max_live_calls=1, now=NOW
+    )
+    draft = build_draft(critiques, embeddings, assignments, namer=namer)
+    codebook = ratify(draft, ratified_by="replay-test", descriptions=vocabulary.descriptions())
 
-        after = _labels_by_trace(store, trace_ids)
+    after = _labels_by_trace(store, trace_ids)
 
     assert any(detection.failures for detection in detections)
     assert [mode.name for mode in codebook.modes] == list(names)
