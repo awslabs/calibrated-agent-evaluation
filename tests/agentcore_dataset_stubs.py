@@ -104,6 +104,24 @@ class Account:
         if region:
             self.stub.activate()
 
+    def without_schema_type(self) -> Account:
+        """Drop ``schemaType`` from every ``GetDataset`` answer and ``ListDatasets`` summary.
+
+        Seen live: AgentCore leaves the field out of both, although its botocore model marks it
+        required, so the stub (which checks every answer against the model) can't queue such an
+        answer. The answers are queued whole and the field is removed once the call returns.
+        """
+
+        def drop(parsed: dict[str, Any], **_: Any) -> None:
+            parsed.pop("schemaType", None)
+            for summary in parsed.get("datasets", []):
+                summary.pop("schemaType", None)
+
+        events = self.clients.client(SERVICE).meta.events
+        for operation in ("GetDataset", "ListDatasets"):
+            events.register(f"after-call.{SERVICE}.{operation}", drop)
+        return self
+
     def respond(self, method: str, response: dict[str, Any], params: Any = None) -> Account:
         self.stub.add_response(method, response, params)
         return self

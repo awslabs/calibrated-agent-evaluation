@@ -261,6 +261,12 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   slice "was not published to it", or, for a slice that recorded an older version, made the next
   publish create another version of the same examples. A slice that records no version, whose
   newest version holds other examples, is still refused, naming that version.
+- `dataset pull` and `dataset publish` work when AgentCore leaves a dataset's schema type out of
+  its read calls, which it now does: `GetDataset` and the `ListDatasets` summary carry no
+  `schemaType`, although `CreateDataset` takes one. Pull refused every dataset as schema `''`, and
+  a publish to an existing dataset would have refused it as holding another schema. When the
+  field is missing, the schema is now read from the examples, which decode strictly under only one
+  of the two supported schemas; examples that fit neither, or both, are refused naming the dataset.
 - `dataset publish` refuses a slice whose examples encode to more than AgentCore's 5 MB inline
   limit (`MAX_INLINE_BYTES` in `calibrated_agent_evaluation.agentcore.datasets`) before any call,
   in the plan and on `--yes`, naming the size and the limit and saying to split the slice. Such a

@@ -453,6 +453,25 @@ def test_plan_for_an_existing_dataset_versions_it_without_writing() -> None:
         account.clients.client("bedrock-agentcore-control").get_dataset(datasetId=DATASET_ID)  # pyright: ignore[reportAttributeAccessIssue]
 
 
+def test_an_existing_dataset_whose_schema_agentcore_leaves_out_is_checked_by_its_examples() -> None:
+    # Seen live: the ListDatasets summary carries no schemaType, so the draft's examples are read.
+    simulated = {
+        "scenario_id": "angry-late-refund",
+        "actor_profile": {"context": "Order A-7781 arrived 51 days ago", "goal": "Get a refund"},
+        "input": "Where is my refund?!",
+        "max_turns": 6,
+    }
+    other = Account().without_schema_type().existing().examples(listed([simulated])).versions(1)
+    with pytest.raises(DatasetNameConflict, match="holds AGENTCORE_EVALUATION_SIMULATED_V1"):
+        plan_publish(other.clients, a_slice(published=pointer("1")), NAME)
+
+    same = Account().without_schema_type().existing()
+    same.examples(listed([encode_example(s) for s in a_slice().scenarios])).versions(1)
+    plan = plan_publish(same.clients, a_slice(published=pointer("1")), NAME)
+    assert (plan.creates_dataset, plan.existing_id) == (False, DATASET_ID)
+    same.done()
+
+
 def test_unchanged_slice_creates_no_new_version() -> None:
     unchanged = a_slice()
     slice_ = a_slice(published=pointer("1", digest=content_digest(unchanged)))

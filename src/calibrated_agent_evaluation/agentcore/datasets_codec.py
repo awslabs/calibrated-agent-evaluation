@@ -21,6 +21,7 @@ from __future__ import annotations
 import hashlib
 import json
 import re
+from collections.abc import Sequence
 from typing import Any
 
 from calibrated_agent_evaluation.agentcore.errors import (
@@ -55,6 +56,7 @@ __all__ = [
     "encode_example",
     "form_for_schema",
     "schema_for_form",
+    "schema_of_examples",
     "validate_dataset_name",
     "validate_version",
 ]
@@ -122,6 +124,43 @@ def form_for_schema(schema_type: str) -> Form:
             "and writes "
             f"{PREDEFINED_SCHEMA} and {SIMULATED_SCHEMA}"
         ) from None
+
+
+def schema_of_examples(documents: Sequence[object], where: str) -> str:
+    """The one supported schema every example document decodes under.
+
+    For a dataset whose schema AgentCore did not report.
+
+    AgentCore takes a dataset's schema type when the dataset is created, but its read calls
+    (``GetDataset`` and the ``ListDatasets`` summary) can leave it out. The two supported forms have
+    different fields, so a document decodes strictly under at most one of them; the schema is the
+    one under which every document decodes. ``where`` names the dataset in the refusal.
+
+    Raises:
+        DatasetSchemaUnsupported: no example to read the schema from, the examples fit neither
+            supported schema, or they fit both.
+    """
+    if not documents:
+        raise DatasetSchemaUnsupported(
+            f"{where}: AgentCore reported no schema type and the dataset holds no example to read "
+            "it from"
+        )
+    fits = []
+    for schema in SUPPORTED_SCHEMAS:
+        try:
+            for doc in documents:
+                decode_example(doc, schema)
+        except (DatasetDecodeError, ScenarioError, ValueError):
+            continue
+        fits.append(schema)
+    if len(fits) != 1:
+        found = "fit neither" if not fits else "fit both"
+        raise DatasetSchemaUnsupported(
+            f"{where}: AgentCore reported no schema type, and the examples {found} of the schemas "
+            f"Calibrated Agent Evaluation reads ({PREDEFINED_SCHEMA} and {SIMULATED_SCHEMA}), so "
+            "the dataset can't be read as a slice"
+        )
+    return fits[0]
 
 
 def encode_example(scenario: Scenario) -> dict[str, Any]:

@@ -49,6 +49,7 @@ from calibrated_agent_evaluation.agentcore.datasets_codec import (
     encode_example,
     form_for_schema,
     schema_for_form,
+    schema_of_examples,
     validate_dataset_name,
     validate_version,
 )
@@ -181,10 +182,11 @@ def plan_publish(clients: AwsClients, slice_: DatasetSlice, name: str) -> Datase
     unchanged = refills_draft = False
     if existing is not None:
         existing_id = str(existing["datasetId"])
-        if existing.get("schemaType") != schema:
+        held = existing.get("schemaType") or _schema_held(control, existing_id, name)
+        if held is not None and held != schema:
             raise DatasetNameConflict(
-                f"dataset {name!r} ({existing_id}) holds {existing.get('schemaType')} examples, "
-                f"but this slice is {schema}"
+                f"dataset {name!r} ({existing_id}) holds {held} examples, but this slice is "
+                f"{schema}"
             )
         versions = {
             str(v["datasetVersion"]): v
@@ -496,14 +498,39 @@ def publish(
         raise Interrupted(held) from exc
 
 
+def _schema_held(control: Any, dataset_id: str, name: str) -> str | None:
+    """The schema an existing dataset holds, read from its draft's examples.
+
+    For when AgentCore's summary leaves the schema type out; ``None`` when the draft holds no
+    example to read it from.
+    """
+    documents = [
+        doc
+        for page in _pages(
+            control,
+            "list_dataset_examples",
+            datasetId=dataset_id,
+            PaginationConfig={
+                "PageSize": MAX_EXAMPLES_PER_REQUEST,
+                "MaxItems": MAX_EXAMPLES_PER_REQUEST,
+            },
+        )
+        for doc in page.get("examples", [])
+    ]
+    if not documents:
+        return None
+    return schema_of_examples(documents, f"dataset {name!r} ({dataset_id})")
+
+
 def pull(clients: AwsClients, dataset_id: str, version: str) -> DatasetSlice:
     """The slice one published version of a dataset holds, decoded strictly."""
     validate_version(version)
     region = _region(clients)
     control = clients.client(_SERVICE)
     got = _call("GetDataset", control.get_dataset, datasetId=dataset_id, datasetVersion=version)
-    schema = str(got.get("schemaType", ""))
-    form = form_for_schema(schema)
+    reported = got.get("schemaType")
+    if reported:
+        form_for_schema(str(reported))  # refuse an unsupported schema before reading its examples
     documents = [
         doc
         for page in _pages(
@@ -519,6 +546,13 @@ def pull(clients: AwsClients, dataset_id: str, version: str) -> DatasetSlice:
         raise DatasetDecodeError(
             f"dataset {dataset_id} version {version} has no examples, and a slice needs one"
         )
+    # AgentCore's read calls can leave the schema type out; the examples then say which it is.
+    schema = (
+        str(reported)
+        if reported
+        else schema_of_examples(documents, f"dataset {dataset_id} version {version}")
+    )
+    form = form_for_schema(schema)
     scenarios = [decode_example(doc, schema) for doc in documents]
     # The version's own creation time, the one publish recorded; the dataset's updatedAt moves
     # every time a later version is published.
