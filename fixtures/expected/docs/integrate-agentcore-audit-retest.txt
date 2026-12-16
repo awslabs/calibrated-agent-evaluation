@@ -3,4 +3,5 @@ $ calibrated-agent-evaluation audit retest missing_date_range --ab-test-id fixtu
     --development-root replay/development --verdicts human
 Fix accepted: the failure rate dropped by at least the 10 percentage points you pre-registered, and nothing it was checked against got worse.
 Not checked: whether the target was registered before the after run began (no trace in $CALIBRATED_AGENT_EVALUATION_LOCAL_ROOT/replay/treatment records a time).
+Recorded audit audit-<id> (improve record improve-<id>) for arn:aws:bedrock-agentcore:us-west-2:111122223333:ab-test/fixture-abtest-stopped.
 Run with --explain for the numbers behind this.

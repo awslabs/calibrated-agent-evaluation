@@ -14,7 +14,12 @@ import pytest
 
 from calibrated_agent_evaluation.backends.local import LocalBackend
 from calibrated_agent_evaluation.cli import main
-from calibrated_agent_evaluation.cli.dispatch import EXIT_DOMAIN_ERROR, EXIT_OK
+from calibrated_agent_evaluation.cli.dispatch import (
+    EXIT_DOMAIN_ERROR,
+    EXIT_INTERRUPTED,
+    EXIT_OK,
+    EXIT_USAGE,
+)
 
 
 def test_dump_then_load_round_trips(seeded_local_root, tmp_path, capsys):
@@ -28,6 +33,48 @@ def test_dump_then_load_round_trips(seeded_local_root, tmp_path, capsys):
     combined = capsys.readouterr().out
     assert "dumped" in combined
     assert "loaded" in combined
+
+
+@pytest.mark.parametrize("where", ["before", "after"], ids=["flag-first", "command-first"])
+@pytest.mark.parametrize("command", ["dump", "load"])
+def test_dump_and_load_with_langfuse_are_refused_before_any_request(
+    seeded_local_root, tmp_path, capsys, monkeypatch, command: str, where: str
+):
+    dump_dir = tmp_path / "dump"
+    if command == "load":
+        assert main(["dump", str(dump_dir)]) == EXIT_OK
+        capsys.readouterr()
+    target = tmp_path / "new-dump" if command == "dump" else dump_dir
+
+    # Any trace store opened from here on fails the test: the refusal comes first.
+    def no_store(*_args: object, **_kwargs: object) -> None:
+        raise AssertionError("the trace store was opened")
+
+    monkeypatch.setattr("calibrated_agent_evaluation.cli.backends.open_backend", no_store)
+    flag = ["--backend", "langfuse"]
+    argv = [*flag, command, str(target)] if where == "before" else [command, str(target), *flag]
+
+    assert main(argv) == EXIT_USAGE
+
+    err = " ".join(capsys.readouterr().err.split())
+    copies = "copies" if command == "dump" else "fills"
+    assert f"calibrated-agent-evaluation {command} {copies} the local store only" in err
+    assert "the Langfuse store can't list every trace and label it holds" in err
+    assert "Drop --backend langfuse" in err
+    if command == "dump":
+        assert "`calibrated-agent-evaluation ingest --from-langfuse PROJECT`" in err
+        assert not target.exists()
+
+
+@pytest.mark.parametrize("command", ["dump", "load"])
+def test_dump_and_load_help_say_they_copy_the_local_store_only(command: str, capsys):
+    with pytest.raises(SystemExit) as exited:
+        main([command, "--help"])
+
+    assert exited.value.code == EXIT_OK
+    out = " ".join(capsys.readouterr().out.split())
+    assert "the trace store to copy: local only (default: local)" in out
+    assert "a dump or load with --backend langfuse is refused" in out
 
 
 def test_corrupt_dump_dir_raises_typed_error_exit_1(seeded_local_root, tmp_path, capsys):
@@ -116,10 +163,11 @@ def test_a_dump_interrupted_before_its_manifest_is_refused(
     out_dir = tmp_path / "dump"
     with monkeypatch.context() as patched:
         patched.setattr(dumpload_io, "_write_manifest", interrupted)
-        with pytest.raises(KeyboardInterrupt):
-            main(["dump", str(out_dir)])
+        assert main(["dump", str(out_dir)]) == EXIT_INTERRUPTED
     assert (out_dir / "trace.json").is_file()
-    capsys.readouterr()
+    assert capsys.readouterr().err.splitlines() == [
+        "calibrated-agent-evaluation dump: interrupted (Ctrl-C) before it finished."
+    ]
 
     fresh = tmp_path / "fresh"
     assert main(["--root", str(fresh), "load", str(out_dir)]) == EXIT_DOMAIN_ERROR

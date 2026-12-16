@@ -26,6 +26,10 @@ checks the billed-call budget variable and that a span reader is installed, then
 store can take the traces, then prints what it will call and goes ahead only with ``--yes``. The
 run manifest (``agentcore_run_record.json`` and ``.csv``, one record per run) goes under
 ``<root>/records/agentcore`` or ``--log-dir``.
+
+With ``--multi-turn --executor strands``, every run but a cassette replay calls the agent's and
+the simulated user's models, so it prints its plan and goes ahead only with ``--yes``; ``--yes``
+is taken there as well as with ``--executor agentcore``.
 """
 
 from __future__ import annotations
@@ -35,24 +39,27 @@ import json
 import sys
 from collections.abc import Callable
 from pathlib import Path
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Protocol
 
 from calibrated_agent_evaluation.cli.agentcore_route import (
     billed_call_budget,
+    billed_span_reads,
     cassette_mode_from_env,
     check_trace_store,
     extra_missing_error,
     manifest_dir,
     manifest_report,
+    print_closing_stops,
     print_plan,
     refuse_agentcore_flags_without_executor,
+    refuse_omni_in_replay,
     require_agentcore_extra,
     require_agentcore_options,
     target_fields,
 )
 from calibrated_agent_evaluation.cli.dispatch import EXIT_OK, StageOutcome
 from calibrated_agent_evaluation.cli.errors import CliError, UsageError
-from calibrated_agent_evaluation.execute.cassette import MODE_ENV_VAR
+from calibrated_agent_evaluation.execute.cassette import MODE_ENV_VAR, Mode
 
 if TYPE_CHECKING:
     from calibrated_agent_evaluation.agentcore import (
@@ -92,8 +99,19 @@ def generate_handler(args: argparse.Namespace) -> StageOutcome:
             "--multi-turn is a way of routing inputs through your agent, so it needs --run "
             "--executor strands; without --run there is nobody to converse with"
         )
-    # First, so `generate` without --run refuses them too rather than ignoring them.
-    refuse_agentcore_flags_without_executor(args, remedy=_AGENTCORE_REMEDY, sent_by="--run")
+    # First, so `generate` without --run refuses them too rather than ignoring them. A multi-turn
+    # run on a local Strands agent takes --yes too: it confirms the run's live model calls.
+    strands_conversation = (
+        getattr(args, "multi_turn", False)
+        and getattr(args, "run", False)
+        and getattr(args, "executor", None) == "strands"
+    )
+    refuse_agentcore_flags_without_executor(
+        args,
+        remedy=_AGENTCORE_REMEDY,
+        sent_by="--run",
+        allowed=frozenset({"yes"}) if strands_conversation else frozenset(),
+    )
 
     # The frame/synth engine lives in optional extras ([sampling]->allpairspy, [stats]->scipy),
     # NOT in the default install: probe first so a bare install gets a typed hint, not a raw
@@ -203,7 +221,8 @@ def _generate_and_run(
     if executor_flag == "agentcore":
         return _generate_and_run_agentcore(args, frame, source, renderer, embedder, backend)
     cassette = getattr(args, "cassette", None)
-    users = _user_cassette(cassette, cassette_mode_from_env()) if multi_turn else None
+    mode = cassette_mode_from_env()
+    users = _user_cassette(cassette, mode) if multi_turn else None
     agent = _resolve_agent(getattr(args, "agent", None))
     executor, task_builder = _build_executor_and_builder(
         executor_flag,
@@ -216,6 +235,19 @@ def _generate_and_run(
     )
     # The executor owns a temp log directory; the block releases it on success and on failure.
     with executor:
+        # Only a replay of a cassette makes no model call; without one even replay mode runs live.
+        if (
+            multi_turn
+            and not (mode is Mode.REPLAY and cassette)
+            and not getattr(args, "yes", False)
+        ):
+            # Refused after every check above and before any agent or simulated user is built.
+            _print_conversation_plan(args, len(frame.rows), max_turns)
+            raise CliError(
+                "nothing has run: this run calls the agent's model and the simulated user's "
+                "model, so it needs --yes. Pass --yes to go ahead, or replay a cassette offline "
+                f"with {MODE_ENV_VAR}=replay and --cassette PATH"
+            )
         traces = generate_and_run(
             frame,
             renderer,
@@ -247,6 +279,27 @@ def _generate_and_run(
             "taxonomy-attributable trace(s) persisted"
         )
     return StageOutcome(stage="generate", exit_code=EXIT_OK, summary=summary)
+
+
+def _print_conversation_plan(args: argparse.Namespace, inputs: int, max_turns: int) -> None:
+    """Print to stderr what a multi-turn run on a local Strands agent will call; nothing has run.
+
+    One conversation per synthesized input, each up to ``max_turns`` agent turns, and a simulated
+    user's model call before every agent turn but the first.
+    """
+    from calibrated_agent_evaluation.cli.conversation_route import simulator_from
+
+    turns = inputs * max_turns
+    print(
+        f"calibrated-agent-evaluation generate: plan (nothing has run): {inputs} simulated "
+        f"conversation(s), one per synthesized input, up to {turns} agent turn(s) on the strands "
+        f"agent {getattr(args, 'agent', None)} (up to {max_turns} each), and up to "
+        f"{inputs * (max_turns - 1)} simulated-user model call(s) through the "
+        f"{simulator_from(args)} simulator. A strands agent replays the whole history on each "
+        "turn, so its model tokens grow with the turn count.",
+        file=sys.stderr,
+        flush=True,
+    )
 
 
 def _conversation_kwargs(
@@ -423,8 +476,6 @@ def _generate_and_run_agentcore(
     goes ahead only with ``--yes``. It then builds one set of AWS clients carrying the billed-call
     budget for the executor and the span reader both, so the reader's billed reads count too.
     """
-    from calibrated_agent_evaluation.execute.cassette import Mode
-
     _refuse_agent_flags(args)
     require_agentcore_options(args)
     mode = cassette_mode_from_env()
@@ -435,6 +486,8 @@ def _generate_and_run_agentcore(
             f"nothing was run. Pass --cassette PATH, or set {MODE_ENV_VAR} to auto or record to "
             "call AWS"
         )
+    if mode is Mode.REPLAY:
+        refuse_omni_in_replay(args)
     _require_discovery_rows(frame, source)
     require_agentcore_extra(_AGENTCORE_NAMES)
     import calibrated_agent_evaluation.agentcore as agentcore
@@ -484,6 +537,7 @@ def _generate_and_run_agentcore(
     # would be refused anyway is not asked to go ahead.
     budget = billed_call_budget()
     reader_class = _span_reader_class()
+    use_omni = bool(getattr(args, "omni", False))
     # Before the plan and before --yes: a trace store that can't take the traces would lose every
     # billed run, since they are stored only once the last input has run.
     check_trace_store(backend)
@@ -495,6 +549,7 @@ def _generate_and_run_agentcore(
         noun="agent turn" if multi_turn else "input",
         reads_spans=True,
         cassette=cassette,
+        billed_reads=billed_span_reads(use_omni=use_omni),
     )
     if not getattr(args, "yes", False):
         raise CliError(
@@ -508,7 +563,10 @@ def _generate_and_run_agentcore(
     # executor gets these clients and no profile: the profile already chose them.
     with clients:
         executor = agentcore.AgentCoreRuntimeExecutor(
-            target, span_reader=reader_class(clients), clients=clients, **options
+            target,
+            span_reader=reader_class(clients, use_omni=use_omni),
+            clients=clients,
+            **options,
         )
         return _route_through_agentcore(executor, *route, conversation=conversation, users=users)
 
@@ -574,6 +632,9 @@ def _route_through_agentcore(
                 flush=True,
             )
         raise
+    finally:
+        # A failed conversation's error says its session's stop is tried again on close.
+        print_closing_stops("generate", executor)
     if conversation is None:
         verb, what, kept = "routed", "synthesized input(s)", "trace(s)"
     else:
@@ -613,7 +674,15 @@ def _require_discovery_rows(frame: Any, source: str) -> None:
         )
 
 
-def _span_reader_class() -> Callable[[AwsClients], RunSpanReader]:
+class _SpanReaderFactory(Protocol):
+    """Builds the span reader of a live run from its clients, and whether it reads through Omni."""
+
+    def __call__(self, clients: AwsClients, *, use_omni: bool) -> RunSpanReader:
+        """The reader, its billed reads counted on ``clients``."""
+        ...
+
+
+def _span_reader_class() -> _SpanReaderFactory:
     import calibrated_agent_evaluation.agentcore as agentcore
     from calibrated_agent_evaluation.agentcore import AgentCoreExtraMissing
 

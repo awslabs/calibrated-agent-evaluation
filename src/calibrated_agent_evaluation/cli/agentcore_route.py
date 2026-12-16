@@ -17,6 +17,7 @@ same messages:
   once when both are missing;
 * :func:`cassette_mode_from_env`: ``CALIBRATED_AGENT_EVALUATION_CASSETTE_MODE``, refused naming the
   variable;
+* :func:`refuse_omni_in_replay`: ``--omni`` on a replay, which reads no span through a reader;
 * :func:`require_agentcore_extra`: the ``[agentcore]`` extra, for the names a command uses;
 * :func:`target_fields`: the :class:`~calibrated_agent_evaluation.agentcore.RuntimeTarget` fields
   the flags give, an empty configuration bundle flag refused by name;
@@ -25,7 +26,8 @@ same messages:
 * :func:`print_plan`: what a run that can call AWS will call, printed before ``--yes`` is honored;
 * :func:`billed_call_budget`: ``CALIBRATED_AGENT_EVALUATION_AGENTCORE_MAX_BILLED_CALLS``, refused
   naming the variable;
-* :func:`manifest_report`: the line naming the run manifest once a run has started.
+* :func:`manifest_report`: the line naming the run manifest once a run has started;
+* :func:`print_closing_stops`: how each session stop tried once more on close ended.
 
 Importing this module loads no AgentCore runtime module and no AWS SDK: each helper imports what it
 needs when it runs, so ``import calibrated_agent_evaluation.cli`` stays light.
@@ -53,15 +55,19 @@ if TYPE_CHECKING:
 
 __all__ = [
     "RecordsRuns",
+    "StopsOnClose",
     "billed_call_budget",
+    "billed_span_reads",
     "cassette_mode_from_env",
     "check_trace_store",
     "extra_missing_error",
     "flag_given",
     "manifest_dir",
     "manifest_report",
+    "print_closing_stops",
     "print_plan",
     "refuse_agentcore_flags_without_executor",
+    "refuse_omni_in_replay",
     "require_agentcore_extra",
     "require_agentcore_options",
     "target_fields",
@@ -91,8 +97,24 @@ class RecordsRuns(Protocol):
         ...
 
 
+class StopsOnClose(Protocol):
+    """What :func:`print_closing_stops` reads: the stops a close gave sessions left open.
+
+    The runtime executor has it.
+    """
+
+    @property
+    def closing_stops(self) -> Sequence[tuple[str, str]]:
+        """Each session given one more stop on close, with how that stop ended, in order."""
+        ...
+
+
 def refuse_agentcore_flags_without_executor(
-    args: argparse.Namespace, *, remedy: str, sent_by: str | None = None
+    args: argparse.Namespace,
+    *,
+    remedy: str,
+    sent_by: str | None = None,
+    allowed: frozenset[str] = frozenset(),
 ) -> None:
     """Refuse every flag only ``--executor agentcore`` reads when the command won't send with it.
 
@@ -108,6 +130,8 @@ def refuse_agentcore_flags_without_executor(
             ``--executor agentcore``, such as ``generate``'s ``--run``. With the executor named
             and this switch left out, the flags are refused too, naming it. ``None`` when the
             executor alone sends, as for ``probe``.
+        allowed: The flags (by parsed name) this run reads on its own route too, so they are
+            not refused, such as ``--yes`` on ``generate --run --multi-turn --executor strands``.
 
     Raises:
         CliError: Naming every such flag given, and ``--executor agentcore`` and ``remedy``, or,
@@ -120,7 +144,9 @@ def refuse_agentcore_flags_without_executor(
     if agentcore and sends:
         return
     given = [
-        flag for dest, flag in AGENTCORE_ONLY_FLAGS.items() if flag_given(getattr(args, dest, None))
+        flag
+        for dest, flag in AGENTCORE_ONLY_FLAGS.items()
+        if dest not in allowed and flag_given(getattr(args, dest, None))
     ]
     if not given:
         return
@@ -304,13 +330,16 @@ def print_plan(
     noun: str,
     reads_spans: bool,
     cassette: str | None = None,
+    billed_reads: int = 0,
+    waits_for_root: bool = False,
 ) -> None:
     """Print to stderr what a run that can call AWS will call; call it before any AWS call.
 
     The plan names the runtime ARN and qualifier, the configuration bundle when the target names
     one, and the most invocations the run sends, each billed and retried when the session is busy
-    or the runtime throttles. It says what is read
-    back, and what is kept when an invocation fails: the run stops there and stores no trace.
+    or the runtime throttles. It says what is read back (and, when the span reader's reads are
+    billed, the most billed queries one read makes), and what is kept when an invocation fails:
+    the run stops there and stores no trace.
 
     Args:
         command: The command's name, as the line's prefix, e.g. ``"generate"``.
@@ -322,6 +351,10 @@ def print_plan(
         reads_spans: True when a span reader reads each run's spans. False when none does, so
             the replies are stored as ``probed``, outcome-only traces.
         cassette: The cassette the runs are recorded in, which keeps them when one fails.
+        billed_reads: The most billed calls the span reader makes per ``noun``, as
+            :func:`billed_span_reads` gives them; 0 when its reads are not billed.
+        waits_for_root: True when each session is stopped only once its run's root span is in
+            the log store, as the probe adapter stops them (:func:`root_span_wait`).
     """
     sends = f"{count} {noun}" if count == 1 else f"{count} {noun}s"
     bundle = (
@@ -330,11 +363,18 @@ def print_plan(
         if target.config_bundle_arn is not None
         else ""
     )
-    reads = (
-        "the span reader reads each run's spans"
-        if reads_spans
-        else "no spans are read, so the replies are stored as probed, outcome-only traces"
-    )
+    if not reads_spans:
+        reads = "no spans are stored, so the replies are stored as probed, outcome-only traces"
+        if waits_for_root:
+            reads += f"; {root_span_wait()}"
+    elif billed_reads:
+        reads = (
+            f"the span reader reads each run's spans through CloudWatch Omni, whose queries are "
+            f"billed: up to {billed_reads} StartTelemetryQuery call(s) per {noun}, "
+            f"{billed_reads * count} in all"
+        )
+    else:
+        reads = "the span reader reads each run's spans"
     lost = (
         f"the traces of the {noun}s before it are then not stored"
         if reads_spans
@@ -354,6 +394,68 @@ def print_plan(
         file=sys.stderr,
         flush=True,
     )
+
+
+def root_span_wait(noun: str = "run") -> str:
+    """How the probe adapter stops each session, in the words its plans use.
+
+    Args:
+        noun: What one invocation is called, as in "each trial's session".
+    """
+    from calibrated_agent_evaluation.agentcore.runtime_probe import (
+        DEFAULT_SPAN_POLL_SECONDS,
+        DEFAULT_SPAN_WAIT_SECONDS,
+    )
+
+    return (
+        f"each {noun}'s session is stopped once its root span is in the log store, which "
+        "read-only FilterLogEvents reads of aws/spans and the endpoint's own log group check "
+        f"every {DEFAULT_SPAN_POLL_SECONDS:g} s for about {DEFAULT_SPAN_WAIT_SECONDS:g} s; a "
+        "session stopped without it is recorded as one whose spans may be incomplete"
+    )
+
+
+def incomplete_spans_note(runs: RecordsRuns) -> str | None:
+    """A line counting the runs stopped before their root span was seen, or ``None`` for none."""
+    unseen = [r for r in runs.run_records if getattr(r, "spans_incomplete", None)]
+    if not unseen:
+        return None
+    return (
+        f"{len(unseen)} of the {len(runs.run_records)} run(s) had their session stopped before "
+        "its root span reached the log store, so their spans in AWS may be incomplete; each one's "
+        "run record says why (spans_incomplete)"
+    )
+
+
+def billed_span_reads(*, use_omni: bool) -> int:
+    """The most billed calls the span reader of a live run makes for one run.
+
+    The reader the commands build reads through Logs Insights by default, which makes no billed
+    call; through CloudWatch Omni (``--omni``) each read makes up to 62.
+
+    Args:
+        use_omni: Whether the reader reads through CloudWatch Omni.
+    """
+    from calibrated_agent_evaluation.agentcore.span_reader import most_billed_calls_per_read
+
+    return most_billed_calls_per_read(use_omni=use_omni)
+
+
+def refuse_omni_in_replay(args: argparse.Namespace) -> None:
+    """Refuse ``--omni`` on a replay, which reads no span through any reader.
+
+    ``--omni`` only chooses how a live run reads its spans, so a replay given it would ignore it;
+    it is refused, as ``--judge`` is on a ``dataset run`` replay.
+
+    Raises:
+        UsageError: ``--omni`` was given.
+    """
+    if getattr(args, "omni", False):
+        raise UsageError(
+            "--omni has no effect in replay: it makes a live run read each run's spans through "
+            "CloudWatch Omni, and a replay reads the spans recorded in the cassette and makes no "
+            "AWS call. Replay without --omni, or pass it to a live or recording run"
+        )
 
 
 def billed_call_budget() -> BilledCallBudget:
@@ -414,6 +516,33 @@ def scoring_progress(stream: TextIO | None = None) -> Callable[[int, int], None]
             print(f"scored {scored} of {total} trace(s)", file=out, flush=True)
 
     return progress
+
+
+def print_closing_stops(command: str, runs: StopsOnClose, stream: TextIO | None = None) -> None:
+    """Print to stderr how each stop tried once more on close ended, naming its session.
+
+    A session is tried once more when an earlier stop did not end it, such as a failed
+    conversation's; without this line the user would only know the stop was to be tried again.
+
+    Args:
+        command: The command name the line opens with, such as ``dataset run``.
+        runs: What ran the sessions, the runtime executor once it has closed.
+        stream: Where to print; stderr when ``None``.
+    """
+    out = stream if stream is not None else sys.stderr
+    for session, result in runs.closing_stops:
+        if result == "stopped":
+            ended = "was stopped"
+        elif result == "already_gone":
+            ended = "had already ended"
+        else:
+            ended = "still could not be stopped, so it may stay billed until its idle timeout ends"
+        print(
+            f"calibrated-agent-evaluation {command}: runtime session {session}, which an earlier "
+            f"stop did not end, was tried once more as the run closed: it {ended}.",
+            file=out,
+            flush=True,
+        )
 
 
 def manifest_report(runs: RecordsRuns, manifest: Path) -> str:

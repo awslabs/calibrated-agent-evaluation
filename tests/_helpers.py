@@ -152,6 +152,32 @@ def reseal_dump(dump_dir: Path, *names: str) -> None:
     manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
 
 
+def parity_sha256(value: object) -> str:
+    """SHA-256 of ``value``'s canonical JSON, for comparing copies read from two stores or readers.
+
+    ``==`` on the parsed copies treats ``149`` and ``149.0`` as equal; their JSON does not, and
+    neither does anything built from it, such as a hash, a prompt, a cassette key or a request.
+    A Pydantic model is dumped in JSON mode first, inside lists and dicts too.
+    """
+    import hashlib
+
+    from pydantic import BaseModel
+
+    def plain(item: object) -> object:
+        if isinstance(item, BaseModel):
+            return item.model_dump(mode="json")
+        if isinstance(item, list | tuple):
+            return [plain(element) for element in item]
+        if isinstance(item, dict):
+            return {key: plain(element) for key, element in item.items()}
+        return item
+
+    text = json.dumps(
+        plain(value), sort_keys=True, separators=(",", ":"), ensure_ascii=False, allow_nan=False
+    )
+    return hashlib.sha256(text.encode("utf-8")).hexdigest()
+
+
 def structural_view(trace: Trace | dict[str, Any]) -> dict[str, Any]:
     """The corpus's structural standard (``fixtures/README.md``) for comparing to an oracle.
 

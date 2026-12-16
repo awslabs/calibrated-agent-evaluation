@@ -41,14 +41,17 @@ _RUNTIME_FLAGS = {
     "config_bundle_version": "--config-bundle-version",
     "read_timeout": "--read-timeout",
     "log_dir": "--log-dir",
+    "omni": "--omni",
 }
 
 
 def run_slice(args: argparse.Namespace) -> StageOutcome:
     """Run every scenario of the simulated slice ``args.slice`` and store one trace per scenario."""
     from calibrated_agent_evaluation.cli.agentcore_route import (
+        billed_span_reads,
         cassette_mode_from_env,
         check_trace_store,
+        refuse_omni_in_replay,
     )
     from calibrated_agent_evaluation.cli.backends import open_backend
     from calibrated_agent_evaluation.cli.conversation_route import (
@@ -86,13 +89,31 @@ def run_slice(args: argparse.Namespace) -> StageOutcome:
             "conversation, and replay makes no AWS call. Replay without --judge, or judge a live "
             "or recording run"
         )
+    if replay:
+        refuse_omni_in_replay(args)
     scenarios = [s for s in slice_.scenarios if isinstance(s, SimulatedScenario)]
+    if judge_file is not None:
+        # Known from the slice alone: a scenario the judge can't send is refused before the plan.
+        _require_judgeable(scenarios)
     most_turns = sum(s.max_turns for s in scenarios)
+    # What each turn on a runtime can bill beyond its invocation: its span read's queries under
+    # --omni (the default Logs Insights read bills none). A local agent's turns bill nothing.
+    billed_reads = (
+        billed_span_reads(use_omni=bool(getattr(args, "omni", False)))
+        if executor_flag == "agentcore"
+        else 0
+    )
     # Every billed call the run can make: each scenario's last possible turn on a runtime, and
     # one Evaluate per conversation when judging.
-    most_billed = (most_turns if executor_flag == "agentcore" else 0) + (
+    most_billed = (most_turns * (1 + billed_reads) if executor_flag == "agentcore" else 0) + (
         len(scenarios) if judge_file is not None else 0
     )
+    # What those calls are, as the budget refusal names them: only what this run makes.
+    billed_parts = [
+        *(["InvokeAgentRuntime for each possible turn"] if executor_flag == "agentcore" else []),
+        *(["each turn's span-read queries under --omni"] if billed_reads else []),
+        *(["one Evaluate per conversation for --judge"] if judge_file is not None else []),
+    ]
 
     with open_backend(args) as backend:
         # Before any call: a store that can't take the traces would lose every conversation.
@@ -105,14 +126,26 @@ def run_slice(args: argparse.Namespace) -> StageOutcome:
         if not replay and not getattr(args, "yes", False):
             if most_billed:
                 # Refused before the plan: a run that would be refused anyway is not planned.
-                _check_budget(most_billed)
-            _print_plan(len(scenarios), most_turns, describe, simulator, judge_file)
+                _check_budget(most_billed, billed_parts)
+            _print_plan(
+                len(scenarios),
+                most_turns,
+                describe,
+                simulator,
+                judge_file,
+                billed_reads=billed_reads,
+            )
             raise CliError(
                 "nothing has run: this run calls the agent and the simulated user's model, so it "
                 "needs --yes. Pass --yes to go ahead, or replay a cassette offline with "
                 "CALIBRATED_AGENT_EVALUATION_CASSETTE_MODE=replay and --cassette PATH"
             )
-        budget = _check_budget(most_billed) if most_billed and not replay else None
+        budget = _check_budget(most_billed, billed_parts) if most_billed and not replay else None
+        # Built from its evaluator (a GetEvaluator read, not billed) before any conversation runs,
+        # so an evaluator whose level the judge can't run is refused before anything is billed.
+        judge = (
+            None if judge_file is None else _build_judge(args, judge_file, budget, executor_flag)
+        )
         if executor_flag == "agentcore":
             executor, task_for = _agentcore_executor(args, mode, cassette, budget)
         else:
@@ -124,8 +157,8 @@ def run_slice(args: argparse.Namespace) -> StageOutcome:
             backend.put_trace(trace)
         judged = (
             []
-            if judge_file is None
-            else _judge(args, judge_file, traces, budget, backend, executor_flag)
+            if judge is None
+            else _judge(args, judge_file, judge, traces, budget, backend, executor_flag)
         )
 
     summary = [
@@ -219,13 +252,20 @@ def _agentcore_executor(
         region=target.region, profile=getattr(args, "profile", None), handlers=[budget]
     )
     executor = agentcore.AgentCoreRuntimeExecutor(
-        target, span_reader=reader_class(clients), clients=clients, **options
+        target,
+        span_reader=reader_class(clients, use_omni=bool(getattr(args, "omni", False))),
+        clients=clients,
+        **options,
     )
     return _ClosingWith(executor, clients), builder.build_conversation_turn
 
 
-def _check_budget(most_billed: int) -> Any:
+def _check_budget(most_billed: int, parts: list[str]) -> Any:
     """The billed-call budget, refused when it can't cover every billed call the run can make.
+
+    Args:
+        most_billed: The most billed calls the run can make.
+        parts: What those calls are, each as the refusal names it; only what this run makes.
 
     Raises:
         BilledCallBudgetExceeded: The budget allows fewer calls than the run can make.
@@ -235,9 +275,9 @@ def _check_budget(most_billed: int) -> Any:
 
     budget = billed_call_budget()
     if budget.remaining is not None and budget.remaining < most_billed:
+        what = parts[0] if len(parts) == 1 else f"{', '.join(parts[:-1])} and {parts[-1]}"
         raise BilledCallBudgetExceeded(
-            f"the run can make up to {most_billed} billed AgentCore call(s) (InvokeAgentRuntime "
-            "for each possible turn, and one Evaluate per conversation when judging), and the "
+            f"the run can make up to {most_billed} billed AgentCore call(s) ({what}), and the "
             f"billed-call budget allows {budget.remaining}; nothing was sent. Raise "
             "CALIBRATED_AGENT_EVALUATION_AGENTCORE_MAX_BILLED_CALLS or run fewer scenarios"
         )
@@ -273,19 +313,25 @@ def _judge_file(args: argparse.Namespace) -> Any:
     return judge_file
 
 
-def _judge(
-    args: argparse.Namespace,
-    judge_file: Any,
-    traces: list[Any],
-    budget: Any,
-    backend: Any,
-    executor_flag: str,
-) -> list[str]:
-    """Judge every stored conversation; store the verdicts once every result has mapped."""
-    from calibrated_agent_evaluation._model import replace
+def _require_judgeable(scenarios: list[Any]) -> None:
+    """Refuse a scenario whose assertions one ``Evaluate`` call can't carry, before any call.
+
+    Raises:
+        AgentCoreBlankAssertion: A scenario has a blank assertion.
+        AgentCoreEvaluateLimitExceeded: A scenario has more assertions than one call takes.
+    """
+    from calibrated_agent_evaluation.agentcore.evaluate_payload import require_sendable_assertions
+
+    for scenario in scenarios:
+        require_sendable_assertions(
+            scenario.assertions,
+            owner=f"scenario {scenario.scenario_id!r}, which --judge would send to the evaluator,",
+        )
+
+
+def _judge_clients(args: argparse.Namespace, budget: Any, executor_flag: str) -> Any:
+    """The AWS clients the judge calls on: the runtime's region with a runtime, else --region."""
     from calibrated_agent_evaluation.agentcore import AwsClients
-    from calibrated_agent_evaluation.agentcore.evaluate import run_agentcore_judge
-    from calibrated_agent_evaluation.agentcore.judge import build_agentcore_judge
 
     region = (
         args.runtime_arn.split(":")[3]
@@ -293,6 +339,43 @@ def _judge(
         else getattr(args, "region", None)
     )
     handlers = [budget] if budget is not None else []
+    return AwsClients.from_profile(
+        region=region, profile=getattr(args, "profile", None), handlers=handlers
+    )
+
+
+def _build_judge(args: argparse.Namespace, judge_file: Any, budget: Any, executor_flag: str) -> Any:
+    """The judge ``judge_file`` names, built from its evaluator before any conversation runs.
+
+    Raises:
+        AgentCoreEvaluatorLevelUnsupported: The evaluator is not a SESSION evaluator.
+        AgentCoreError: The account has no such evaluator, or the read failed.
+    """
+    from calibrated_agent_evaluation.agentcore.judge import build_agentcore_judge
+
+    with _judge_clients(args, budget, executor_flag) as clients:
+        return build_agentcore_judge(judge_file, clients=clients)
+
+
+def _judge(
+    args: argparse.Namespace,
+    judge_file: Any,
+    judge: Any,
+    traces: list[Any],
+    budget: Any,
+    backend: Any,
+    executor_flag: str,
+) -> list[str]:
+    """Judge every stored conversation; store the verdicts once every result has mapped.
+
+    Each verdict carries the judge file's failure mode and names the judge that made it
+    (``rater_id``, ``<judge_id>@<fingerprint>``), as ``judge`` stamps its verdicts, so
+    ``run --judge`` reads them as this judge's.
+    """
+    from calibrated_agent_evaluation._model import replace
+    from calibrated_agent_evaluation.agentcore.evaluate import run_agentcore_judge
+    from calibrated_agent_evaluation.judges import verdict_rater_id
+
     estimate_text: list[str] = []
 
     def confirm(estimate: Any) -> bool:
@@ -300,12 +383,12 @@ def _judge(
         estimate_text.append(estimate.describe())
         return True
 
-    with AwsClients.from_profile(
-        region=region, profile=getattr(args, "profile", None), handlers=handlers
-    ) as clients:
-        judge = build_agentcore_judge(judge_file, clients=clients)
+    with _judge_clients(args, budget, executor_flag) as clients:
         labels = run_agentcore_judge(judge, traces, clients=clients, confirm=confirm)
-    verdicts = [replace(label, failure_mode=judge_file.failure_mode) for label in labels]
+    rater = verdict_rater_id(judge)
+    verdicts = [
+        replace(label, failure_mode=judge_file.failure_mode, rater_id=rater) for label in labels
+    ]
     for label in verdicts:
         backend.put_score(label)
     by_trace = {label.trace_id: label for label in verdicts}
@@ -332,7 +415,11 @@ def _judge(
 
 
 class _ClosingWith:
-    """The executor, closed before the clients it was given (which the CLI built and owns)."""
+    """The executor, closed before the clients it was given (which the CLI built and owns).
+
+    Once the executor has closed, how each session stop it tried once more ended is printed to
+    stderr, so a failed conversation's error that says the stop is tried again is answered.
+    """
 
     def __init__(self, executor: Any, clients: Any) -> None:
         self.executor = executor
@@ -348,14 +435,25 @@ class _ClosingWith:
             raise
 
     def __exit__(self, *exc: Any) -> None:
+        from calibrated_agent_evaluation.cli.agentcore_route import print_closing_stops
+
         try:
             self.executor.__exit__(*exc)
         finally:
-            self._clients.__exit__(*exc)
+            try:
+                print_closing_stops("dataset run", self.executor)
+            finally:
+                self._clients.__exit__(*exc)
 
 
 def _print_plan(
-    scenarios: int, most_turns: int, describe: str, simulator: str, judge_file: Any
+    scenarios: int,
+    most_turns: int,
+    describe: str,
+    simulator: str,
+    judge_file: Any,
+    *,
+    billed_reads: int = 0,
 ) -> None:
     judging = (
         ""
@@ -364,12 +462,18 @@ def _print_plan(
         f"judge {judge_file.judge_id} ({judge_file.evaluator_id}); the cost estimate is printed "
         "when the judging starts."
     )
+    reads = (
+        f" Each turn's spans are read through CloudWatch Omni, whose queries are billed: up to "
+        f"{billed_reads} StartTelemetryQuery call(s) per turn, {billed_reads * most_turns} in all."
+        if billed_reads
+        else ""
+    )
     print(
         f"calibrated-agent-evaluation dataset run: plan (nothing has run): {scenarios} "
         f"scenario(s), up to {most_turns} "
         f"agent turn(s) on {describe}, and up to {max(most_turns - scenarios, 0)} simulated-user "
         f"model call(s) through the {simulator} simulator. A strands agent replays the whole "
-        f"history on each turn, so its model tokens grow with the turn count.{judging}",
+        f"history on each turn, so its model tokens grow with the turn count.{reads}{judging}",
         file=sys.stderr,
         flush=True,
     )

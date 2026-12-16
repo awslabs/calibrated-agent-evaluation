@@ -28,7 +28,6 @@ from __future__ import annotations
 
 import asyncio
 import contextvars
-import json
 import math
 from collections.abc import (
     AsyncGenerator,
@@ -50,42 +49,79 @@ from strands.types.exceptions import ContextWindowOverflowException
 from strands.types.streaming import StreamEvent
 from strands.types.tools import ToolChoice, ToolSpec
 
+from calibrated_agent_evaluation.agentcore.detectors.vocabulary import (
+    installed_detector,
+    verified_detector,
+)
 from calibrated_agent_evaluation.agentcore.errors import (
     DetectorCallError,
     DetectorCallLimitExceeded,
     DetectorConfigError,
     DetectorError,
+    DetectorLibraryMismatch,
     DetectorSessionTooLarge,
 )
 from calibrated_agent_evaluation.execute.cassette import (
+    MODE_ENV_VAR,
     Cassette,
     CassetteError,
     Mode,
     mode_from_env,
+    stamp_config,
 )
 from calibrated_agent_evaluation.execute.strands_cassette_model import CassetteModel, DeferredModel
 
 __all__ = [
-    "CONTEXT_SUBSTRINGS",
+    "INPUT_SIZE_SUBSTRINGS",
+    "OUTPUT_LIMIT_STOP_REASON",
+    "RECORD_MODE",
     "PreparedModel",
+    "cached_answer",
     "call_error",
     "detector_bedrock_model",
+    "overflow_cause",
     "prepare_model",
     "run_stream",
     "wrap_model",
 ]
 
-#: The message substrings the detector library reads as a context overflow, in lower case. It
-#: matches them against the lower-cased message of any exception a model call raises.
-CONTEXT_SUBSTRINGS: tuple[str, ...] = (
+#: The message substrings that say a model refused its input as over its limit, in lower case. A
+#: detection or a naming reads a model exception whose lower-cased message holds one as "too large".
+#: Each holds one of the substrings the detector library reads as a context overflow, which also
+#: match messages about other things: "max_tokens" alone names the output setting, and "too long"
+#: alone can be about a stop sequence or a wait. The last three are Bedrock's own messages about
+#: the input's size, as Strands' Bedrock model lists them among the ones it raises as a context
+#: window overflow.
+INPUT_SIZE_SUBSTRINGS: tuple[str, ...] = (
     "context window",
     "context length",
     "context_length",
-    "too long",
-    "max_tokens",
+    "input is too long",
+    "prompt is too long",
     "input_limit",
     "input too large",
+    "input length and `max_tokens` exceed context limit",
+    "too many total text bytes",
+    "input tokens exceeded",
 )
+
+#: The stop reason a Bedrock ``ConverseStream`` reply carries when the model stopped it at its
+#: output limit, before it was complete.
+OUTPUT_LIMIT_STOP_REASON = "max_tokens"
+
+#: How a refusal names the cassette mode that asks the model again: every answer a cassette holds
+#: is replayed in auto and replay mode, a refused one too, and record mode calls the model and
+#: records its new answer in place of the old one.
+RECORD_MODE = f"in record mode (cassette_mode='record', or {MODE_ENV_VAR}=record)"
+
+
+def cached_answer(cassette_path: Path) -> str:
+    """How a refusal says the answer it refused is cached in ``cassette_path``."""
+    return (
+        f"this answer is cached in the cassette {cassette_path}, which replays it in auto and "
+        "replay mode"
+    )
+
 
 # A local copy: the vendor-free types module, which names the levels too, may not import this one.
 _CONFIDENCE_LEVELS = ("low", "medium", "high")
@@ -171,9 +207,10 @@ class _CapturingModel(Model):
     After ``arm(expected_prompt)``, the next ``stream`` call goes through only if it is the first
     call since then and its messages are exactly one user message whose one content block is the
     text ``expected_prompt``. Any other call raises ``_CallRefused`` before it reaches the model.
-    ``text`` holds the call's joined text deltas and ``completed`` says whether its stream ended
-    without an error. A :class:`~calibrated_agent_evaluation.agentcore.DetectorError` from below
-    passes through; any other exception is carried as ``_CallFailed("stack")``.
+    ``text`` holds the call's joined text deltas, ``stop_reason`` the reason its ``messageStop``
+    event gave (``None`` without one), and ``completed`` says whether its stream ended without an
+    error. A :class:`~calibrated_agent_evaluation.agentcore.DetectorError` from below passes
+    through; any other exception is carried as ``_CallFailed("stack")``.
     """
 
     def __init__(self, inner: Model) -> None:
@@ -181,6 +218,7 @@ class _CapturingModel(Model):
         self._expected: str | None = None
         self._calls_since_arm = 0
         self.text = ""
+        self.stop_reason: str | None = None
         self.completed = False
 
     def arm(self, expected_prompt: str) -> None:
@@ -188,7 +226,13 @@ class _CapturingModel(Model):
         self._expected = expected_prompt
         self._calls_since_arm = 0
         self.text = ""
+        self.stop_reason = None
         self.completed = False
+
+    @property
+    def cut_off(self) -> bool:
+        """Whether the model stopped the call's answer at its output limit."""
+        return self.stop_reason == OUTPUT_LIMIT_STOP_REASON
 
     def get_config(self) -> Any:
         """The configuration of the stack below, which carries the resolved model id."""
@@ -235,6 +279,9 @@ class _CapturingModel(Model):
                     raise _CallFailed("stack", cause=exc) from exc
                 if text is not None:
                     chunks.append(text)
+                reason = _stop_reason(event)
+                if reason is not None:
+                    self.stop_reason = reason
                 yield event
         finally:
             # Recorded whether or not the stream finished; ``completed`` tells the two apart.
@@ -276,6 +323,7 @@ def detector_bedrock_model(
     region: str | None = None,
     timeout_seconds: float = _DEFAULT_TIMEOUT_SECONDS,
     temperature: float | None = None,
+    max_tokens: int | None = None,
 ) -> Model:
     """A Bedrock model for the detector or the namer, built only when a live call needs it.
 
@@ -290,14 +338,30 @@ def detector_bedrock_model(
         region: The AWS region of the Bedrock runtime; ``None`` uses the configured default.
         timeout_seconds: The connect and read timeout of the Bedrock client, in seconds.
         temperature: The sampling temperature; ``None`` leaves it out of the request.
+        max_tokens: The most tokens the model may write in one answer; ``None`` leaves it out of
+            the request, so the model's own limit applies. Raise it when an answer is refused as
+            cut off at the output limit.
 
     Returns:
         A strands ``Model`` whose configuration is ``{"model_id": model_id}``, plus
-        ``temperature`` when one is given.
+        ``temperature`` and ``max_tokens`` when they are given.
 
     Raises:
-        DetectorConfigError: ``timeout_seconds`` is not a positive, finite number.
+        DetectorConfigError: ``region`` is neither ``None`` nor a non-empty, lower-case string
+            with no whitespace; ``timeout_seconds`` is not a positive, finite number; or
+            ``max_tokens`` is neither ``None`` nor a whole number, 1 or more.
     """
+    # Checked here, not left to the first call: an empty region would silently fall back to the
+    # default one, and an upper-case or non-string one fails only once a billed call is attempted.
+    if region is not None and (
+        not isinstance(region, str)
+        or not region.islower()
+        or any(character.isspace() for character in region)
+    ):
+        raise DetectorConfigError(
+            f"region={region!r} is not an AWS region name: pass one in lower case, such as "
+            "'us-east-1', or leave region out to use the region your AWS configuration sets"
+        )
     if (
         isinstance(timeout_seconds, bool)
         or not isinstance(timeout_seconds, int | float)
@@ -308,9 +372,19 @@ def detector_bedrock_model(
             f"timeout_seconds={timeout_seconds!r} is not a usable timeout: pass a positive number "
             f"of seconds (the default is {_DEFAULT_TIMEOUT_SECONDS:g})"
         )
+    if max_tokens is not None and (
+        isinstance(max_tokens, bool) or not isinstance(max_tokens, int) or max_tokens < 1
+    ):
+        raise DetectorConfigError(
+            f"max_tokens={max_tokens!r} is not an output limit: pass a whole number of tokens, 1 "
+            "or more, or leave max_tokens out to use the model's own limit"
+        )
     # A null temperature is left out rather than sent: the models that refuse an explicit
-    # temperature refuse a null one too.
+    # temperature refuse a null one too. A limit left out is left to the model, and a recording
+    # made without one keeps replaying.
     decoding: dict[str, Any] = {} if temperature is None else {"temperature": temperature}
+    if max_tokens is not None:
+        decoding["max_tokens"] = max_tokens
 
     def build() -> Model:
         # Bounded connect and read, so an unreachable Bedrock endpoint raises within the window
@@ -371,6 +445,7 @@ class PreparedModel:
         model: The capturing wrapper at the top of the stack; arm it before each call.
         model_id: The model id resolved when the stack was built, which the stack stamps on every
             cassette entry and every result records.
+        cassette_path: The cassette every answer is recorded in or replayed from, or ``None``.
     """
 
     def __init__(
@@ -380,9 +455,11 @@ class PreparedModel:
         caller_model: Model,
         model_id: str,
         passed_model_id: str | None,
+        cassette_path: Path | None,
     ) -> None:
         self.model = stack
         self.model_id = model_id
+        self.cassette_path = cassette_path
         self._caller_model = caller_model
         self._passed_model_id = passed_model_id
 
@@ -498,7 +575,11 @@ def prepare_model(
         max_live_calls=max_live_calls,
     )
     prepared = PreparedModel(
-        stack, caller_model=checked, model_id=resolved_id, passed_model_id=model_id
+        stack,
+        caller_model=checked,
+        model_id=resolved_id,
+        passed_model_id=model_id,
+        cassette_path=path,
     )
     # Read once here too, so a configuration that cannot be recorded is refused before any call.
     prepared.config_sent()
@@ -520,17 +601,25 @@ def call_error(exc: BaseException, *, trace_id: str | None = None) -> DetectorEr
         ``exc`` itself when it is a :class:`~calibrated_agent_evaluation.agentcore.DetectorError`
         the stack raised in its own right, such as the live-call limit; for a detection, a
         :class:`~calibrated_agent_evaluation.agentcore.DetectorSessionTooLarge` when the model
-        reported a context overflow or the library asked for a call other than the one direct call;
+        refused its input as over its limit, and a
+        :class:`~calibrated_agent_evaluation.agentcore.DetectorLibraryMismatch` when the library
+        asked for a call other than the one direct call the detector checked it would make;
         otherwise a :class:`~calibrated_agent_evaluation.agentcore.DetectorCallError` chained from
         the original exception.
     """
     if isinstance(exc, _CallRefused):
         if trace_id is not None:
+            # The detector sized the prompt with the library's own check before the call, so a
+            # call other than the expected one means the library is not the one it checked.
             return _chained(
-                DetectorSessionTooLarge(
-                    f"trace {trace_id!r} is too large for one detector call: the detector library "
-                    "asked for a model call other than the one direct call, and it was refused "
-                    "before it was sent; detect a smaller trace, or use a model that reads more"
+                DetectorLibraryMismatch(
+                    f"the detector library asked for a model call for trace {trace_id!r} other "
+                    "than the one direct call it was checked to make, and the call was refused "
+                    f"before it was sent. The installed {installed_detector()} builds, sizes or "
+                    f"splits its prompt differently: install {verified_detector()}, the release "
+                    "Calibrated Agent Evaluation was checked against, or run the vendor surface "
+                    "check, tests/test_agentcore_detectors_surface.py in a checkout of Calibrated "
+                    "Agent Evaluation, to see what changed"
                 ),
                 exc,
             )
@@ -541,21 +630,40 @@ def call_error(exc: BaseException, *, trace_id: str | None = None) -> DetectorEr
             ),
             exc,
         )
+    overflow = overflow_cause(exc)
+    if trace_id is not None and overflow is not None:
+        return _chained(
+            DetectorSessionTooLarge(
+                f"trace {trace_id!r} is too large for the detector's model: the model refused "
+                f"it as over its input limit ({type(overflow).__name__}); detect a smaller "
+                "trace, or use a model that reads more"
+            ),
+            overflow,
+        )
     if isinstance(exc, _CallFailed):
         cause = exc.__cause__ if exc.__cause__ is not None else exc
-        if trace_id is not None and exc.origin == "model" and _reports_overflow(cause):
-            return _chained(
-                DetectorSessionTooLarge(
-                    f"trace {trace_id!r} is too large for the detector's model: the model refused "
-                    f"it as over its input limit ({type(cause).__name__}); detect a smaller "
-                    "trace, or use a model that reads more"
-                ),
-                cause,
-            )
         return _chained(DetectorCallError(_failed_message(cause, trace_id)), cause)
     if isinstance(exc, DetectorError):
         return exc
     return _chained(DetectorCallError(_failed_message(exc, trace_id)), exc)
+
+
+def overflow_cause(exc: BaseException) -> BaseException | None:
+    """The model's own exception, when a call through the stack failed with its input too large.
+
+    Only an exception the caller's model raised can mean that; one the cassette or the stack raised
+    cannot, whatever its message says.
+
+    Args:
+        exc: The exception the call raised, from the model stack or the detector library.
+
+    Returns:
+        The model's exception, when it is a ``ContextWindowOverflowException`` or its message is
+        about the input's size (see :data:`INPUT_SIZE_SUBSTRINGS`); otherwise ``None``.
+    """
+    if not isinstance(exc, _CallFailed) or exc.origin != "model" or exc.__cause__ is None:
+        return None
+    return exc.__cause__ if _reports_overflow(exc.__cause__) else None
 
 
 def run_stream(model: Model, messages: Messages) -> str:
@@ -614,6 +722,15 @@ def _is_one_user_prompt(messages: object, expected: str) -> bool:
         return False
     block = content[0]
     return isinstance(block, Mapping) and set(block) == {"text"} and block["text"] == expected
+
+
+def _stop_reason(event: object) -> str | None:
+    """The stop reason of a ``messageStop`` event, as Bedrock's ``ConverseStream`` sends it."""
+    if not isinstance(event, Mapping) or "messageStop" not in event:
+        return None
+    stop = event["messageStop"]
+    reason = stop.get("stopReason") if isinstance(stop, Mapping) else None
+    return reason if isinstance(reason, str) else None
 
 
 def _text_delta(event: object) -> str | None:
@@ -736,22 +853,26 @@ def _load_cassette(path: Path, mode: Mode) -> Cassette:
 
 
 def _json_safe(config: Mapping[str, Any]) -> dict[str, Any]:
-    # The same encoding the cassette applies to the config it stamps, so the two compare equal.
+    # The encoding the cassette applies to the config it stamps, so a result's recorded config and
+    # its cassette entry's stamp compare equal, and a config the stamp would refuse is refused here,
+    # when the detector or namer is built, rather than at the first call.
     try:
-        return json.loads(json.dumps(dict(config), default=str, sort_keys=True))
-    except (TypeError, ValueError) as exc:
+        return stamp_config(config)
+    except CassetteError as exc:
+        # Named by the encoder's own error, which says what JSON cannot hold, never a value.
+        cause = exc.__cause__ if exc.__cause__ is not None else exc
         raise DetectorConfigError(
-            f"the model's configuration cannot be recorded as JSON ({type(exc).__name__}: {exc}); "
-            "configure the model with plain JSON data under string keys"
-        ) from exc
+            f"the model's configuration cannot be recorded as JSON ({type(cause).__name__}: "
+            f"{cause}); configure the model with plain JSON data under string keys"
+        ) from cause
 
 
 def _reports_overflow(cause: BaseException) -> bool:
-    """Whether the model's exception says the input was over its limit, as the library reads it."""
+    """Whether the model's exception says its input was over the model's limit."""
     if isinstance(cause, ContextWindowOverflowException):
         return True
     message = str(cause).lower()
-    return any(substring in message for substring in CONTEXT_SUBSTRINGS)
+    return any(substring in message for substring in INPUT_SIZE_SUBSTRINGS)
 
 
 def _failed_message(cause: BaseException, trace_id: str | None) -> str:

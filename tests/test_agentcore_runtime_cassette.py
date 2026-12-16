@@ -601,7 +601,7 @@ def test_a_response_nested_254_levels_records_and_replays_but_257_is_refused_nam
     assert entry["response"]["values"] == [_deep_answer(254)]
     assert replayed == recorded
     assert to_dict(replayed) == to_dict(recorded)
-    assert replayed.output == {"text": _ANSWER}
+    assert replayed.output == {"answer": _ANSWER}
     failed, _ = executor.run_records
     assert (failed.session_id, failed.session_stop) == (session, "stopped")
     assert failed.error_code == "NestedTooDeepError"
@@ -708,7 +708,7 @@ def test_an_auto_mode_miss_goes_live(tmp_path: Path, cassette: Path, recorded: T
         [trace] = executor.run(_task(prompt=_OTHER_PROMPT))
 
     [sent] = clients.calls_to("InvokeAgentRuntime")
-    assert (trace.input, trace.output) == ({"prompt": _OTHER_PROMPT}, {"text": _ANSWER})
+    assert (trace.input, trace.output) == ({"prompt": _OTHER_PROMPT}, {"answer": _ANSWER})
     assert sorted(entry["request"]["prompt"] for entry in _entries(cassette)) == sorted(
         [_NARRATIVE, _OTHER_PROMPT]
     )

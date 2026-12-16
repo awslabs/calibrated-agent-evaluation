@@ -90,6 +90,8 @@ function makeEnv(opts = {}) {
     legendToggles: 0,
     toggleLegend() { env.legendToggles += 1; },
     notice(t) { env.notices.push(t); },
+    confirmations: [],
+    confirm(html) { env.confirmations.push(html); },
   };
   return env;
 }
@@ -192,6 +194,27 @@ test("a recorded response keeps the optimistic advance", async () => {
   labelPosts(env)[0].d.resolve(response("", "recorded"));
   await flush();
   assert.deepEqual(env.swaps, ["TRACE:B"]);
+  assert.deepEqual(env.confirmations, []);
+});
+
+test("a recorded response after an optimistic advance shows the server's save confirmation", async () => {
+  const env = makeEnv();
+  const c = await ready(env);
+  c.onKeydown(key("1"));
+  labelPosts(env)[0].d.resolve(response("SAVED:A", "recorded"));
+  await flush();
+  assert.deepEqual(env.swaps, ["TRACE:B"]); // the view stays on the next trace
+  assert.deepEqual(env.confirmations, ["SAVED:A"]);
+});
+
+test("a refused write after an optimistic advance shows no save confirmation", async () => {
+  const env = makeEnv();
+  const c = await ready(env);
+  c.onKeydown(key("1"));
+  labelPosts(env)[0].d.resolve(response("TRACE:A-with-notice", "refused"));
+  await flush();
+  assert.deepEqual(env.confirmations, []);
+  assert.equal(env.swaps.at(-1), "TRACE:A-with-notice");
 });
 
 test("an optimistic submit tells the server so; a blocking one does not", async () => {

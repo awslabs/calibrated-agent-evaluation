@@ -41,6 +41,7 @@ from calibrated_agent_evaluation.agentcore.readers import (
 )
 from calibrated_agent_evaluation.agentcore.runtime_errors import AgentReportedError
 from calibrated_agent_evaluation.agentcore.sources import AgentCoreSourceConfig, TimeWindow
+from calibrated_agent_evaluation.agentcore.span_groups import SHARED_SPANS_GROUP
 from calibrated_agent_evaluation.probe.errors import ProbeError
 from calibrated_agent_evaluation.probe.policy import (
     AgentErrorTrial,
@@ -69,7 +70,9 @@ __all__ = [
 ]
 
 _LOGS_SERVICE = "logs"
-_SPANS_LOG_GROUP = "aws/spans"
+# A Gateway writes its own spans, Policy decisions included, to aws/spans under either telemetry
+# layout, so this reader reads that group alone (see span_groups for a runtime's spans).
+_SPANS_LOG_GROUP = SHARED_SPANS_GROUP
 # Covers span timestamps that sit just outside the client's view of the call.
 READ_WINDOW_PADDING_SECONDS = 60
 # The wait for a battery's spans: a base, plus an allowance per trial, since one poll reads every
@@ -307,10 +310,10 @@ class AgentCorePolicyDecisionSource:
     settled through the Logs Insights index and straight from the log store. A trial settles when
     the two hold the same spans on two reads in a row, and is not read again. A trial with no span
     in either may simply not have reached the store yet, so it settles only at the bound, and then
-    counts as a trial with no decision. The wait is bounded
-    by ``settle_deadline_seconds``, by default :func:`settle_deadline_for` the number of trials;
-    a trial whose last read before the bound matched still gets its confirming read. Every read is
-    read-only, and none is billed.
+    counts as a trial with no decision. The wait lasts about ``settle_deadline_seconds``, by
+    default :func:`settle_deadline_for` the number of trials, and can end past it: the bound is
+    checked after each whole poll, and a trial whose last read before the bound matched still gets
+    its confirming read. Every read is read-only, and none is billed.
     """
 
     def __init__(

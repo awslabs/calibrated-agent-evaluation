@@ -63,6 +63,9 @@ class Spec:
     node_arms: Sequence[str | None] = ()
     half_node: dict[str, str] = field(default_factory=dict)
     every_span: dict[str, str] | None = None
+    # The session.id the agent's own spans carry: the trace's own id unless an inner session is
+    # named (an agent can run its own session inside the runtime's).
+    inner_session: str | None = None
 
     @property
     def trace_id(self) -> str:
@@ -102,8 +105,9 @@ def build(spec: Spec) -> dict[str, Any]:
         }
     )
     node_arms = list(spec.node_arms) or [None, None]
+    inner = spec.inner_session or tid
     for i, node_arm in enumerate(node_arms):
-        attrs: dict[str, Any] = {"session.id": tid}
+        attrs: dict[str, Any] = {"session.id": inner}
         if node_arm is not None:
             attrs.update(_stamp(spec.arn, node_arm))
         elif not spec.stamp_invocations_only:
@@ -117,7 +121,7 @@ def build(spec: Spec) -> dict[str, Any]:
                 "traceId": tid,
                 "spanId": "c" * 16,
                 "name": "agent.half",
-                "attributes": {"session.id": tid, **spec.half_node},
+                "attributes": {"session.id": inner, **spec.half_node},
             }
         )
     return {"resourceSpans": [{"resource": {"attributes": []}, "scopeSpans": [{"spans": spans}]}]}
@@ -179,16 +183,17 @@ def deliver(specs: Sequence[Spec], *, under: dict[str, str] | None = None) -> li
 
 # --- the same traces as span rows for the AgentCore ingest's two readers -----------------------
 
-RUNTIME = "fixture-runtime"
-CONTENT_GROUP = "/aws/bedrock-agentcore/runtimes/fixture-runtime-DEFAULT"
+RUNTIME = "fixture-runtime.DEFAULT"
+# The runtime's own log group: its content records, and its spans under unified telemetry.
+CONTENT_GROUP = "/aws/bedrock-agentcore/runtimes/fixture-runtime-a1b2c3d4e5-DEFAULT"
 _RESOURCE = {"attributes": {"service.name": RUNTIME, "aws.log.group.names": CONTENT_GROUP}}
 
 
 def span_records(specs: Sequence[Spec], order: str = "node-first") -> list[dict[str, Any]]:
     """The ``aws/spans`` records of ``specs``, in ``node-first`` or ``invocations-first`` row order.
 
-    Which row a reader meets first decides the session id the Logs Insights reader re-keys a
-    mixed-session trace to: a node span's (the trace's own id) or the runtime session.
+    Which row a reader meets first, a node span's (carrying the trace's own id as its session) or
+    the runtime's ``/invocations`` span, must not change the runtime session either reader finds.
     """
     out: list[dict[str, Any]] = []
     for spec in specs:
@@ -216,14 +221,21 @@ def content_records(specs: Sequence[Spec]) -> list[dict[str, Any]]:
     ]
 
 
-def insights_results(records: Sequence[dict[str, Any]]) -> dict[str, Any]:
-    """A completed Logs Insights result holding ``records`` as their ``@message``."""
+def insights_results(
+    records: Sequence[dict[str, Any]], *, stream: str | None = None
+) -> dict[str, Any]:
+    """A completed Logs Insights result holding ``records`` as their ``@message``.
+
+    ``stream`` is the ``@logStream`` each row comes from, as a runtime's own group serves them.
+    """
     import json
 
-    rows = [
-        [{"field": "@message", "value": json.dumps(r)}, {"field": "@ptr", "value": f"p{i}"}]
-        for i, r in enumerate(records)
-    ]
+    rows = []
+    for i, r in enumerate(records):
+        row = [{"field": "@message", "value": json.dumps(r)}, {"field": "@ptr", "value": f"p{i}"}]
+        if stream is not None:
+            row.append({"field": "@logStream", "value": stream})
+        rows.append(row)
     return {
         "results": rows,
         "statistics": {"recordsMatched": float(len(rows))},
@@ -253,14 +265,35 @@ def omni_content_rows(records: Sequence[dict[str, Any]]) -> list[dict[str, Any]]
     ]
 
 
+def runtime_group(spans: Sequence[dict[str, Any]]) -> str:
+    """The runtime group the spans name, as a split runtime's spans do, else the fixture's."""
+    for span in spans:
+        names = ((span.get("resource") or {}).get("attributes") or {}).get("aws.log.group.names")
+        if isinstance(names, str):
+            return names
+    return CONTENT_GROUP
+
+
 def stub_insights(
-    stub: Any, spans: Sequence[dict[str, Any]], content: Sequence[dict[str, Any]]
+    stub: Any,
+    spans: Sequence[dict[str, Any]],
+    content: Sequence[dict[str, Any]],
+    *,
+    discover: bool = True,
 ) -> None:
-    """Queue the Logs Insights reader's two queries: ``aws/spans``, then the content group."""
+    """Queue the Logs Insights reader's window read of a split runtime.
+
+    The runtime's own group found by listing (unless the caller names it, ``discover=False``),
+    then ``aws/spans`` holding the spans, then the runtime's group holding the content records.
+    """
+    if discover:
+        stub.add_response(
+            "describe_log_groups", {"logGroups": [{"logGroupName": runtime_group(spans)}]}
+        )
     stub.add_response("start_query", {"queryId": "q-spans"})
     stub.add_response("get_query_results", insights_results(spans))
     stub.add_response("start_query", {"queryId": "q-content"})
-    stub.add_response("get_query_results", insights_results(content))
+    stub.add_response("get_query_results", insights_results(content, stream="otel-rt-logs"))
 
 
 def _omni_round(stub: Any, rows: Sequence[dict[str, Any]]) -> None:
@@ -283,6 +316,22 @@ def stub_omni(
     """Queue the Omni reader's two query rounds: spans, then content."""
     _omni_round(stub, omni_span_rows(spans))
     _omni_round(stub, omni_content_rows(content))
+
+
+def stub_omni_counts(stub: Any, spans: Sequence[dict[str, Any]], *, discover: bool = True) -> None:
+    """Queue, on a CloudWatch Logs client, the Omni reader's check of its trace count.
+
+    The runtime's own group found by listing (unless named), then aws/spans holding ``spans``
+    and that group holding none, as on a split runtime.
+    """
+    if discover:
+        stub.add_response(
+            "describe_log_groups", {"logGroups": [{"logGroupName": runtime_group(spans)}]}
+        )
+    stub.add_response("start_query", {"queryId": "q-count-spans"})
+    stub.add_response("get_query_results", insights_results(spans))
+    stub.add_response("start_query", {"queryId": "q-count-group"})
+    stub.add_response("get_query_results", insights_results([], stream="spans"))
 
 
 STAMPED_DIR = "fixtures/raw/agentcore/abtest/stamped"

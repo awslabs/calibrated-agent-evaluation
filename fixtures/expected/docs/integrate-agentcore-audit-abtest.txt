@@ -1,7 +1,8 @@
-$ calibrated-agent-evaluation audit abtest --ab-test-id fixture-abtest-stopped --region us-west-2
+$ calibrated-agent-evaluation audit abtest --ab-test-id fixture-abtest-stopped --region us-west-2 --explain
 AgentCore reported (vendor claim, not evidence)
   A/B test fixture-abtest-stopped (fixture-abtest): status ACTIVE, execution STOPPED
   read at <time>; claim record abtest-<id>
+
   arm C (weight 50): bundle arn:aws:bedrock-agentcore:us-west-2:111122223333:configuration-bundle/fixture-bundle-AbCdEf1234 version 0a1b2c3d-0000-4000-8000-000000000001
   arm T1 (weight 50): bundle arn:aws:bedrock-agentcore:us-west-2:111122223333:configuration-bundle/fixture-bundle-AbCdEf1234 version 0a1b2c3d-0000-4000-8000-000000000002
   differs between the arms: component arn:aws:bedrock-agentcore:us-west-2:111122223333:runtime/fixture-runtime-AbCdEf1234: key sql_generator_system_prompt

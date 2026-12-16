@@ -9,6 +9,7 @@ import pytest
 
 from calibrated_agent_evaluation.agentcore.errors import (
     AgentCoreNoPassDirection,
+    AgentCoreScoreCategorical,
     AgentCoreScoreIncomplete,
     AgentCoreScoreOffScale,
 )
@@ -54,12 +55,25 @@ def test_a_result_with_no_explanation_still_gets_a_nonempty_critique() -> None:
     assert label.critique.strip()  # the schema would reject an empty critique
 
 
-def test_a_non_numeric_score_maps_without_a_type_error() -> None:
-    # A categorical evaluator reports a string score; it must not crash the comparison and, with no
-    # pass label, maps to a conservative FAIL rather than raising an untyped error.
-    label = result_to_label(_result(value="high", label=None))
-    assert label.outcome == "FAIL"
-    assert "value=high" in label.critique
+def test_a_categorical_result_read_with_no_judge_is_refused_as_unreadable() -> None:
+    # AgentCore sends a categorical scale's result as a label with no value. With no judge there is
+    # no scale saying which label passes, so "Good" is neither stored as FAIL nor guessed a PASS.
+    with pytest.raises(AgentCoreScoreCategorical) as refused:
+        result_to_label(_result(value=None, label="Good"))
+    message = str(refused.value)
+    assert "carries the label 'Good' and no value" in message
+    assert "counted as unreadable rather than stored as PASS or FAIL" in message
+    assert "numerical rating scale" in message
+    # read_scores maps each result the same way, so the stream refuses at that record.
+    with pytest.raises(AgentCoreScoreCategorical):
+        list(read_scores([_result(), _result(value=None, label="Bad")]))
+
+
+def test_a_label_with_no_value_from_a_judges_evaluator_is_read_against_the_pass_labels() -> None:
+    # A judge is never built on a categorical scale, so a label-only result on the judge path comes
+    # from a code-based evaluator, whose label is read as before.
+    assert result_to_label(_result(value=None, label="PASS"), inverted=False).outcome == "PASS"
+    assert result_to_label(_result(value=None, label="FAIL"), inverted=False).outcome == "FAIL"
 
 
 def test_a_trace_level_result_has_no_span_id() -> None:

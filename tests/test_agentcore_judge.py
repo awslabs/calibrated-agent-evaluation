@@ -20,6 +20,7 @@ from calibrated_agent_evaluation.agentcore.errors import (
     AgentCoreEvaluatorLevelUnsupported,
     AgentCoreNoPassDirection,
     AgentCoreRatingScaleMalformed,
+    AgentCoreRatingScaleUnsupported,
     AgentCoreScoreOffScale,
 )
 from calibrated_agent_evaluation.agentcore.judge import (
@@ -275,6 +276,72 @@ def test_an_advisory_only_evaluator_is_refused_at_certification() -> None:
     )
     with pytest.raises(AgentCoreAdvisoryOnly, match="'Builtin'"):
         require_calibratable(advisory)
+
+
+_NEXT_STEP = (
+    "Use a Custom evaluator, a CustomDerived one with a pinned model, or a CustomCode one pinned "
+    "to a qualified Lambda version to certify"
+)
+
+
+@pytest.mark.parametrize(
+    "qualifier", ["", ":$LATEST", ":live"], ids=["unqualified", "latest", "alias"]
+)
+def test_a_customcode_evaluator_on_an_unpublished_lambda_is_refused_naming_the_lambda_not_aws(
+    qualifier: str,
+) -> None:
+    fn = f"arn:aws:lambda:us-east-1:111122223333:function:scorer{qualifier}"
+    judge = judge_from_evaluator(
+        "code-judge",
+        _evaluator(
+            evaluatorId="code_unqualified",
+            evaluatorType="CustomCode",
+            evaluatorConfig={"codeBased": {"lambdaConfig": {"lambdaArn": fn}}},
+        ),
+    )
+    with pytest.raises(AgentCoreAdvisoryOnly) as refused:
+        require_calibratable(judge)
+    message = str(refused.value)
+    assert "AWS can change" not in message
+    assert "'code_unqualified'" in message
+    assert "not pinned to a published version" in message
+    assert "whoever owns the function can change its code" in message
+    assert message.endswith(_NEXT_STEP)
+
+
+@pytest.mark.parametrize(
+    "config",
+    [{}, {"codeBased": {}}, {"codeBased": {"lambdaConfig": {"lambdaArn": ""}}}],
+    ids=["no-code-config", "no-lambda-config", "empty-arn"],
+)
+def test_a_customcode_evaluator_naming_no_lambda_is_refused_saying_it_names_none(
+    config: dict[str, Any],
+) -> None:
+    judge = judge_from_evaluator(
+        "code-judge",
+        _evaluator(
+            evaluatorId="code_no_lambda", evaluatorType="CustomCode", evaluatorConfig=config
+        ),
+    )
+    with pytest.raises(AgentCoreAdvisoryOnly) as refused:
+        require_calibratable(judge)
+    assert str(refused.value) == (
+        "evaluator 'code_no_lambda' is 'CustomCode', but its configuration names no Lambda "
+        "function, so no published version pins the code that decides its verdicts; it stays "
+        f"advisory and cannot be certified or used as a gate. {_NEXT_STEP}"
+    )
+
+
+def test_the_builtin_advisory_reason_still_names_aws() -> None:
+    advisory = judge_from_evaluator(
+        "built-in-judge", _evaluator(evaluatorType="Builtin", evaluatorConfig={})
+    )
+    with pytest.raises(AgentCoreAdvisoryOnly) as refused:
+        require_calibratable(advisory)
+    assert str(refused.value) == (
+        "evaluator 'corr' is 'Builtin', which AWS can change without notice; it stays advisory "
+        f"and cannot be certified or used as a gate. {_NEXT_STEP}"
+    )
 
 
 def test_an_agentcore_judge_with_no_certifying_record_is_refused_by_the_score_gate() -> None:
@@ -556,6 +623,90 @@ def test_an_evaluator_without_a_numerical_scale_carries_an_empty_scale() -> None
         evaluatorConfig={"codeBased": {"lambdaConfig": {"lambdaArn": "arn:…:function:f:3"}}},
     )
     assert judge_from_evaluator("code-judge", codebased).rating_scale == ()
+
+
+# A categorical scale as GetEvaluator returns it: each label with its definition and no value.
+_GOOD_BAD = {
+    "categorical": [
+        {"label": "Good", "definition": "the answer follows the refund policy"},
+        {"label": "Bad", "definition": "the answer breaks the refund policy"},
+    ]
+}
+
+
+def test_a_judge_from_a_categorical_scale_evaluator_is_refused() -> None:
+    categorical = _with_llm(ratingScale=_GOOD_BAD)
+
+    with pytest.raises(AgentCoreRatingScaleUnsupported) as refused:
+        judge_from_evaluator("cat-judge", categorical)
+
+    message = str(refused.value)
+    assert "evaluator 'corr' cannot be a judge" in message
+    assert "a categorical rating scale (labels 'Good', 'Bad')" in message
+    assert "refused before any billed call" in message
+    assert "Use an evaluator with a numerical rating scale" in message
+    # Its labels go unread, so it is not classed calibratable either.
+    assert classify_evaluator(categorical) is CalibratabilityClass.ADVISORY_ONLY
+
+
+def test_a_judge_from_a_multi_dimensional_scale_evaluator_is_refused() -> None:
+    # Any scale but a numerical one is refused, whatever it holds.
+    multi = _with_llm(ratingScale={"multiDimensional": [{"name": "tone"}, {"name": "accuracy"}]})
+
+    with pytest.raises(AgentCoreRatingScaleUnsupported) as refused:
+        judge_from_evaluator("multi-judge", multi)
+
+    message = str(refused.value)
+    assert "a multiDimensional rating scale" in message
+    assert "a judge gives one verdict per trace" in message
+    assert "Use an evaluator with a numerical rating scale" in message
+    assert classify_evaluator(multi) is CalibratabilityClass.ADVISORY_ONLY
+
+
+def test_a_derived_judge_whose_base_has_a_categorical_scale_is_refused_naming_the_base() -> None:
+    base = _evaluator(
+        evaluatorId="refund-policy",
+        evaluatorConfig={"llmAsAJudge": {"instructions": "judge", "ratingScale": _GOOD_BAD}},
+    )
+
+    with pytest.raises(AgentCoreRatingScaleUnsupported, match="its base evaluator 'refund-policy'"):
+        judge_from_evaluator("my-derived", _derived_from("refund-policy"), base_evaluator=base)
+
+
+def test_an_agentcore_judge_file_on_a_categorical_evaluator_is_refused_when_built(
+    tmp_path: Path,
+) -> None:
+    from botocore.stub import Stubber
+
+    path = tmp_path / "refund-policy.json"
+    path.write_text(
+        json.dumps(
+            {
+                "backend": "agentcore",
+                "judge_id": "refund-policy-judge",
+                "evaluator_id": "refund-policy",
+                "failure_mode": "wrong_refund",
+            }
+        ),
+        encoding="utf-8",
+    )
+    categorical = _evaluator(
+        evaluatorId="refund-policy",
+        evaluatorArn="arn:aws:bedrock-agentcore:us-east-1:111122223333:evaluator/refund-policy",
+        evaluatorConfig={
+            "llmAsAJudge": {**_SERVICE_SCALE["llmAsAJudge"], "ratingScale": _GOOD_BAD}
+        },
+    )
+    clients = _control_clients()
+    stub = Stubber(clients.client("bedrock-agentcore-control"))
+    stub.add_response(
+        "get_evaluator", _get_evaluator_response(categorical), {"evaluatorId": "refund-policy"}
+    )
+
+    # Only GetEvaluator is stubbed: an Evaluate call would fail the test.
+    with stub, pytest.raises(AgentCoreRatingScaleUnsupported, match="categorical"):
+        build_agentcore_judge(load_agentcore_judge_file(path), clients=clients)
+    stub.assert_no_pending_responses()
 
 
 def test_a_new_lambda_version_changes_the_fingerprint_and_breaks_the_pin() -> None:

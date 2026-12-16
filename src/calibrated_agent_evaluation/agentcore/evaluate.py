@@ -110,8 +110,8 @@ class AgentCoreJudgeRun:
 
     Attributes:
         labels: The advisory labels, in trace order.
-        session_ids: The ``session.id`` each call's span documents carried, one per trace, in
-            trace order, read from the requests as sent.
+        session_ids: The ``session.id`` each call's span documents carried, one per call (one per
+            distinct trace, in the order first given), read from the requests as sent.
     """
 
     labels: tuple[Label, ...]
@@ -158,7 +158,9 @@ def run_agentcore_judge_with_sessions(
 
     Sends one ``Evaluate`` call per trace, carrying only that trace's spans and that trace as the
     only target: the service refuses an input whose spans belong to more than one session, and each
-    trace is its own session. Each result addresses a conforming id, mapped back to the original
+    trace is its own session. A trace given more than once is sent once and gets one verdict, and
+    the run logs a warning naming the repeats; two different traces under one trace id refuse the
+    run before any billed call. Each result addresses a conforming id, mapped back to the original
     trace and span id before the advisory label is built; when ``store`` is given, the labels are
     persisted after every call has mapped. Every target is serialized before the first call, so a
     trace that cannot be sent refuses the run at no cost. A trace sent with any synthetic time (its
@@ -173,7 +175,9 @@ def run_agentcore_judge_with_sessions(
     ends, as ``progress(scored, total)`` with ``scored`` strictly increasing. When a call fails, no
     further call is sent, the calls already in flight end and are counted in the usage log, and the
     first failure seen is raised; a ``ThrottlingException`` names the limit used and, above one call
-    at a time, the concurrency to lower (at one, to wait and run again). The
+    at a time, the concurrency to lower (at one, to wait and run again). A failed ``Evaluate`` call
+    names the calls billed before it and their cost, and that nothing from the run was stored; it
+    says the call failed before any verdict was produced only when none was billed. The
     session id each call carried is read from its span documents, so the ids returned are the ones
     AWS saw, whatever the serializer puts there.
 
@@ -182,8 +186,12 @@ def run_agentcore_judge_with_sessions(
     ``confirm`` receives the run's :class:`RunEstimate` (calls, approximate tokens, and the cost
     at the AWS Price List rates, or why there is none) and returns whether to go ahead; a declined
     run raises :class:`AgentCoreRunDeclined` and makes no call. A non-interactive approval is a
-    ``confirm`` that returns true. Once a billed call has been made, the tokens AgentCore reported
-    are logged when the run ends, whether it completed or was refused part-way.
+    ``confirm`` that returns true. Once a call has been sent, the usage is logged when the run
+    ends, whether it completed or was refused part-way: the tokens AgentCore reported over the
+    calls answered with results, with their cost, and, on a line of its own, how many calls failed
+    with no result (denied, a server error, a connection error or a read timeout), with no cost
+    figure, since AgentCore reported no tokens for them. The billed-call budget counts every call
+    sent, failed ones included.
 
     The estimate's cost is read from the AWS Price List API at the Tier1 rates. A built-in
     evaluator is priced per estimated token, model cost included; a custom evaluator is priced per
@@ -194,6 +202,7 @@ def run_agentcore_judge_with_sessions(
     :func:`~calibrated_agent_evaluation.agentcore.pricing.estimate_run`).
 
     Each of these refuses the run, and no label from it is written:
+    :class:`AgentCoreError` if two targets share a trace id but differ (before any billed call);
     :class:`AgentCoreContentUnserializable` if a trace cannot be sent, or its documents carry no
     session id, and :class:`AgentCoreMixedSession` if they carry several (before any billed call);
     :class:`AgentCoreError` if ``max_concurrency`` is outside 1 to :data:`MAX_CONCURRENCY` (before
@@ -243,7 +252,7 @@ def run_agentcore_judge_with_sessions(
     # content, partial timing, a parent outside an untimed trace, not a conversation) refuses the
     # run at no cost.
     requests: list[_Request] = []
-    for trace in targets:
+    for trace in _distinct(targets, judge_id=judge.judge_id):
         references: list[dict[str, Any]] = []
         if session:
             payload, references = conversation_to_evaluation_input(trace)
@@ -292,8 +301,11 @@ def run_agentcore_judge_with_sessions(
                 max_concurrency=max_concurrency,
                 progress=progress,
             )
+        except _EvaluateCallFailed as failed:
+            # Every call in flight has ended, so the calls billed so far are all counted.
+            raise _call_failure(judge, failed, usage, rates, no_rate_reason) from failed.cause
         finally:
-            if usage.calls:
+            if usage.any:
                 _log_usage(judge, usage, rates)
     # Store only once every call has mapped cleanly, so a run that raises (an unreachable account,
     # or a flagged, incomplete or off-scale result on a later call) leaves the store as it found
@@ -310,6 +322,38 @@ def run_agentcore_judge_with_sessions(
     return AgentCoreJudgeRun(
         labels=tuple(labels), session_ids=tuple(sent for _, _, _, sent, _ in requests)
     )
+
+
+def _distinct(targets: Sequence[Trace], *, judge_id: str) -> list[Trace]:
+    """Each target once, in the order first given, so a repeated trace is billed and stored once.
+
+    Raises :class:`AgentCoreError` when two targets share a trace id but differ, before any billed
+    call: the one verdict stored under that id could not say which of them it scored.
+    """
+    first: dict[str, Trace] = {}
+    repeated: dict[str, int] = {}
+    for trace in targets:
+        kept = first.get(trace.trace_id)
+        if kept is None:
+            first[trace.trace_id] = trace
+            continue
+        if kept is not trace and kept != trace:
+            raise AgentCoreError(
+                f"judge {judge_id!r}: two targets carry trace id {trace.trace_id!r} but differ, so "
+                "a verdict stored under that id could not say which one it scored; refused before "
+                "any billed call. Pass each trace once"
+            )
+        repeated[trace.trace_id] = repeated.get(trace.trace_id, 1) + 1
+    if repeated:
+        shown = ", ".join(f"{trace_id} (x{count})" for trace_id, count in repeated.items())
+        logger.warning(
+            "judge %s was given %d trace(s) more than once: %s; each is sent once and gets one "
+            "verdict",
+            judge_id,
+            len(repeated),
+            shown,
+        )
+    return list(first.values())
 
 
 def _session_of(trace: Trace, documents: list[dict[str, Any]]) -> str:
@@ -365,18 +409,35 @@ def _one_attempt(clients: AwsClients) -> Iterator[AwsClients]:
 
 
 class _Usage:
-    """The billed calls made so far and the tokens AgentCore reported for their results."""
+    """The calls made so far, answered or failed, and the tokens reported for the answered ones.
+
+    A failed call returned no result: the service answered with an error, the connection failed,
+    or the response timed out.
+    """
 
     def __init__(self) -> None:
         self.calls = 0
         self.input_tokens = 0
         self.output_tokens = 0
+        self.failed = 0
+        # Of the failed calls, those whose response timed out after the request was sent.
+        self.timed_out = 0
         # Calls run on several threads at once, and each updates these counts.
         self._lock = threading.Lock()
 
     def count_call(self) -> None:
         with self._lock:
             self.calls += 1
+
+    def count_failed(self, *, timed_out: bool) -> None:
+        with self._lock:
+            self.failed += 1
+            self.timed_out += timed_out
+
+    @property
+    def any(self) -> bool:
+        """Whether any call was sent, answered or not."""
+        return bool(self.calls or self.failed)
 
     def add(self, result: dict[str, Any]) -> None:
         # A count the service did not report as a whole number is left out, never guessed.
@@ -389,6 +450,67 @@ class _Usage:
                 count = reported.get(field)
                 if isinstance(count, int) and not isinstance(count, bool):
                     setattr(self, attribute, getattr(self, attribute) + count)
+
+
+class _EvaluateCallFailed(Exception):
+    """An ``Evaluate`` call that failed with no result, raised from the call's own thread.
+
+    The run's message is written once the calls still in flight have ended
+    (:func:`_call_failure`), since only then is it known how many were billed.
+    """
+
+    def __init__(self, cause: BaseException, *, throttle_advice: str | None = None) -> None:
+        super().__init__(str(cause))
+        self.cause = cause
+        self.throttle_advice = throttle_advice
+
+
+def _call_failure(
+    judge: AgentCoreJudge,
+    failed: _EvaluateCallFailed,
+    usage: _Usage,
+    rates: EvaluationRates | None,
+    no_rate_reason: str | None,
+) -> AgentCoreError:
+    """The refusal of a run an ``Evaluate`` call failed: what it cost so far, and nothing stored.
+
+    The calls answered with results were billed, and their verdicts are not stored, since a run
+    stores its verdicts only once every call has mapped. Only when none was billed does the
+    message say the call failed before any verdict was produced.
+    """
+    head = f"the AgentCore Evaluate call for judge {judge.judge_id!r}"
+    if failed.throttle_advice is not None:
+        head += f" was throttled (ThrottlingException): {failed.throttle_advice}. {failed.cause}"
+    if not usage.calls:
+        if failed.throttle_advice is not None:
+            return AgentCoreError(head)
+        return AgentCoreError(f"{head} failed before any verdict was produced: {failed.cause}")
+    cost = f"no cost figure: {no_rate_reason}"
+    if rates is not None:
+        amount, reason = usage_cost(
+            judge.evaluator_type,
+            rates,
+            usage.input_tokens,
+            usage.output_tokens,
+            evaluations=usage.calls,
+        )
+        cost = (
+            f"${amount:.4f} at the {rates.region} rates"
+            if amount is not None
+            else f"no cost figure: {reason}"
+        )
+    billed = f"{usage.calls} billed call(s) had returned verdicts ({cost})"
+    why = (
+        "a run stores its verdicts only once every call has mapped, so running it again bills "
+        "those calls again"
+    )
+    if failed.throttle_advice is not None:
+        return AgentCoreError(
+            f"{head}. Before it, {billed}; nothing from the run was stored: {why}"
+        )
+    return AgentCoreError(
+        f"{head} failed after {billed}: {failed.cause}. Nothing from the run was stored: {why}"
+    )
 
 
 def _require_budget(clients: AwsClients, *, calls: int, judge_id: str) -> None:
@@ -419,24 +541,45 @@ def _rates_for(
 
 
 def _log_usage(judge: AgentCoreJudge, usage: _Usage, rates: EvaluationRates | None) -> None:
-    cost = None
-    if rates is not None:
-        cost, _ = usage_cost(
-            judge.evaluator_type,
-            rates,
+    """Log the tokens and cost of the calls answered with results, then the calls that failed.
+
+    A failed call returned no result, so AgentCore reported no tokens for it and it gets no cost
+    figure, whatever the evaluator's rates; the billed-call budget still counts it.
+    """
+    if usage.calls:
+        cost = None
+        if rates is not None:
+            cost, _ = usage_cost(
+                judge.evaluator_type,
+                rates,
+                usage.input_tokens,
+                usage.output_tokens,
+                evaluations=usage.calls,
+            )
+        priced = f", ${cost:.4f} at the {rates.region} rates" if cost is not None and rates else ""
+        logger.info(
+            "AgentCore reported %d input and %d output tokens over %d billed call(s) for judge "
+            "%s%s",
             usage.input_tokens,
             usage.output_tokens,
-            evaluations=usage.calls,
+            usage.calls,
+            judge.judge_id,
+            priced,
         )
-    priced = f", ${cost:.4f} at the {rates.region} rates" if cost is not None and rates else ""
-    logger.info(
-        "AgentCore reported %d input and %d output tokens over %d billed call(s) for judge %s%s",
-        usage.input_tokens,
-        usage.output_tokens,
-        usage.calls,
-        judge.judge_id,
-        priced,
-    )
+    if usage.failed:
+        timed_out = (
+            f"; {usage.timed_out} of them timed out after the request was sent, so it may have "
+            "been billed"
+            if usage.timed_out
+            else ""
+        )
+        logger.info(
+            "%d failed Evaluate call(s) for judge %s: no result came back, so AgentCore reported "
+            "no tokens for them and no cost is given%s",
+            usage.failed,
+            judge.judge_id,
+            timed_out,
+        )
 
 
 def _score_all(
@@ -519,9 +662,10 @@ def _score_one(
         response = client.evaluate(**call)
         usage.count_call()
     except (ClientError, ReadTimeoutError) as exc:
-        # The request reached the service (it answered with an error, or its response timed
-        # out), so the call may have been billed; it counts in the usage log.
-        usage.count_call()
+        # The request reached the service: it answered with an error, or its response timed out
+        # (so it may have been billed). Either way no result came back, and the usage log names a
+        # failed call; the budget counted it before it was sent.
+        usage.count_failed(timed_out=isinstance(exc, ReadTimeoutError))
         code = exc.response.get("Error", {}).get("Code") if isinstance(exc, ClientError) else None
         if code == "ThrottlingException":
             if limit == 1:
@@ -531,19 +675,13 @@ def _score_one(
                     f"the run sent up to {limit} at a time; set {CONCURRENCY_ENV_VAR} (or "
                     f"max_concurrency) below {limit} and run it again"
                 )
-            raise AgentCoreError(
-                f"the AgentCore Evaluate call for judge {judge.judge_id!r} was throttled "
-                f"(ThrottlingException): {advice}. {exc}"
-            ) from exc
-        raise AgentCoreError(
-            f"the AgentCore Evaluate call for judge {judge.judge_id!r} failed before any "
-            f"verdict was produced: {exc}"
-        ) from exc
+            raise _EvaluateCallFailed(exc, throttle_advice=advice) from exc
+        raise _EvaluateCallFailed(exc) from exc
     except BotoCoreError as exc:
-        raise AgentCoreError(
-            f"the AgentCore Evaluate call for judge {judge.judge_id!r} failed before any "
-            f"verdict was produced: {exc}"
-        ) from exc
+        # Cut off before an answer (a connection error, say): logged as a failed call, as one the
+        # service answered with an error is; the budget counted it before it was sent.
+        usage.count_failed(timed_out=False)
+        raise _EvaluateCallFailed(exc) from exc
     # The request carries ids conformed to the Evaluate target's length. Each result is mapped
     # back against this call's own target and that trace's own spans, never run-wide.
     results = response.get("evaluationResults", [])

@@ -22,14 +22,20 @@ local stdlib sandbox by default (best-effort isolation, not a security boundary)
 Bedrock AgentCore Code Interpreter with
 ``--sandbox agentcore`` -- which is bounded: a billed-call budget (``--max-billed-calls``, else
 ``CALIBRATED_AGENT_EVALUATION_AGENTCORE_MAX_BILLED_CALLS``, else one call per scored trace) refuses
-the call past the cap before it is sent, and ``--role-arn`` adds an identity gate. ``sql`` always
-runs locally.
+the call past the cap before it is sent, and ``--role-arn`` adds an identity gate. It has no
+offline replay: ``score`` takes no ``--cassette``, so every ``--sandbox agentcore`` run calls the
+Code Interpreter. ``sql`` always runs locally. On the local sandbox, a resource limit the host
+refused (macOS refuses the memory cap) is named in the output.
 
 The expected output of a trace comes from its human labels by default: the ``expected`` a human
 recorded on a FAIL for this mode. ``--expected FILE`` reads it from JSONL instead, one
 ``{"trace_id": ..., "expected": {...}}`` per line. A trace in scope with no expected value (or two
 raters who recorded different ones) is counted and named and is not scored; with none in scope the
-command refuses. ``valid-json`` needs no expected value.
+command refuses. ``valid-json`` needs no expected value. In the same way, an execution scorer's
+trace whose output holds nothing it can run (no code or query, or code that is not Python) is
+counted, named and left unscored while the rest are stored, and with none it can run the command
+refuses. A failure that is not about one trace's output (a broken oracle, a sandbox that cannot
+run, the billed-call budget, the identity check) stops the whole run and stores nothing.
 
 Scoring before any human label exists is allowed, with the warning that error analysis comes
 first.
@@ -49,6 +55,7 @@ from calibrated_agent_evaluation.cli.dispatch import EXIT_OK, StageOutcome
 from calibrated_agent_evaluation.cli.errors import CliError, UsageError
 from calibrated_agent_evaluation.scenarios.labels import newest_per_rater, resolve_expected
 from calibrated_agent_evaluation.schema.types import Label, Trace
+from calibrated_agent_evaluation.scorers.errors import ScorerError, ScorerInputError
 
 SCORERS: tuple[str, ...] = (
     "exact",
@@ -64,6 +71,13 @@ _THRESHOLDED = frozenset({"levenshtein", "numeric", "json-diff"})
 _NEEDS_EXPECTED = frozenset(SCORERS) - {"valid-json"}
 _SHOW = 5
 _TIMEOUT_S = 30.0
+# The options only the Code Interpreter run reads, by parsed name; anywhere else they'd be ignored.
+_AGENTCORE_ONLY_FLAGS = {
+    "role_arn": "--role-arn",
+    "max_billed_calls": "--max-billed-calls",
+    "region": "--region",
+    "profile": "--profile",
+}
 
 NO_EXPECTED = "trace(s) with no expected value for this mode"
 CONFLICTING = "trace(s) whose raters recorded different expected values (adjudicate them first)"
@@ -116,10 +130,12 @@ def score_handler(args: argparse.Namespace) -> StageOutcome:
             scope += f" in the {frame} frame"
         if not traces:
             raise CliError(f"no stored traces to score on {scope}")
+        sandbox: Any = None
         if name == "code":
             # One billed Code Interpreter call per scored trace, so the budget ceiling is the
             # number of traces in scope (the local sandbox ignores the budget).
-            scorer = _code_execution_scorer(args, len(traces))
+            sandbox = _code_sandbox(args, len(traces))
+            scorer = _code_execution_scorer(sandbox)
         labels = {t.trace_id: backend.get_scores(t.trace_id) for t in traces}
         n_human = sum(1 for ls in labels.values() for lb in ls if lb.kind == "human")
         if name not in _NEEDS_EXPECTED:
@@ -141,16 +157,34 @@ def score_handler(args: argparse.Namespace) -> StageOutcome:
                 + _missing_text(missing)
             )
         verdicts = []
+        unscorable: dict[str, list[str]] = {}
         for trace in traces:
             if trace.trace_id not in expected:
                 continue
-            label = _score_trace(scorer, trace, expected[trace.trace_id])
+            try:
+                label = _score_trace(scorer, trace, expected[trace.trace_id])
+            except ScorerInputError as exc:
+                # This trace's own output holds nothing to run: name it and score the rest.
+                unscorable.setdefault(str(exc), []).append(trace.trace_id)
+                continue
+            except ScorerError as exc:
+                # A broken oracle or a sandbox that could not run is not one trace's content: the
+                # whole run stops before anything is written, naming the trace it stopped on.
+                raise ScorerError(
+                    f"could not score trace {trace.trace_id!r}, so nothing was stored: {exc}"
+                ) from exc
             verdicts.append(replace(label, failure_mode=mode, rater_id=rater_id))
+        if not verdicts:
+            raise CliError(
+                f"no trace on {scope} holds output the {name} scorer can run, so nothing was "
+                "stored" + _unscorable_text(unscorable)
+            )
         for label in verdicts:
             backend.put_score(label)
 
     outcomes = Counter(lb.outcome for lb in verdicts)
     n_missing = sum(len(ids) for ids in missing.values())
+    n_unscorable = sum(len(ids) for ids in unscorable.values())
     warning = warn_error_analysis_first(rater_id, n_human)
     summary = [
         f"Scored {len(verdicts)} trace(s) for {mode} with the {name} scorer: "
@@ -161,23 +195,30 @@ def score_handler(args: argparse.Namespace) -> StageOutcome:
             f"{n_missing} trace(s) in scope had no expected value to compare with and were not "
             "scored; --explain names them."
         )
+    if n_unscorable:
+        summary.append(
+            f"{n_unscorable} trace(s) in scope held no output the {name} scorer can run and "
+            "were not scored; --explain names them and says why."
+        )
     if unknown:
         summary.append(
             f"{len(unknown)} trace id(s) in {expected_file} are not in scope and were ignored."
         )
+    # Only the local sandbox sets limits of its own; a host can refuse one (macOS: memory).
+    unlimited = tuple(getattr(sandbox, "limits_not_applied", ()))
+    if unlimited:
+        summary.append(_limits_note(unlimited))
     if warning is not None:
         summary.append(f"Warning: {warning.message} {warning.nudge or ''}".rstrip())
-    summary.append(
-        "Next: gate these verdicts with `calibrated-agent-evaluation run --verdicts scorer` (they "
-        "are code verdicts, "
-        "not a judge's, so no calibration is involved)."
-    )
+    summary.append(_next_step(traces, verdicts))
     detail = [
         f"wrote {len(verdicts)} code verdict(s) as rater {rater_id!r} (parameters "
         f"{json.dumps(params, sort_keys=True)}) for mode {mode!r} on {scope}",
         f"  expected values from {expected_file or 'the human FAIL labels for the mode'}",
         *_missing_lines(missing),
+        *_unscorable_lines(unscorable),
         *([f"  ignored {len(unknown)} id(s) not in scope: {_shown(unknown)}"] if unknown else []),
+        *([f"  local sandbox limits not applied: {', '.join(unlimited)}"] if unlimited else []),
         *skip_lines(scan),
     ]
     from calibrated_agent_evaluation.cli import plain
@@ -186,6 +227,39 @@ def score_handler(args: argparse.Namespace) -> StageOutcome:
     return StageOutcome(
         stage="score", exit_code=EXIT_OK, summary="\n".join(summary), detail="\n".join(detail)
     )
+
+
+_GATED_FRAME = "production-representative"
+
+
+def _next_step(traces: list[Trace], verdicts: list[Label]) -> str:
+    """The gate hint, offered only when the gate will read some of these verdicts.
+
+    ``run --verdicts scorer`` reads production-representative traces only (a discovery trace was
+    hunted, so it is not a random draw); suggesting it for discovery verdicts sends the user to
+    a refusal.
+    """
+    frames = {t.trace_id: t.frame for t in traces}
+    gated = sum(1 for lb in verdicts if frames.get(lb.trace_id) == _GATED_FRAME)
+    skipped = len(verdicts) - gated
+    if not gated:
+        return (
+            f"Not gated: the {len(verdicts)} scored trace(s) are all in the discovery frame, and "
+            "the gate reads only production-representative traces (a random draw from "
+            "production). To gate code verdicts, score a production-representative sample, "
+            "for example one ingested with `calibrated-agent-evaluation ingest --frame "
+            "production-representative`."
+        )
+    hint = (
+        "Next: gate these verdicts with `calibrated-agent-evaluation run --verdicts scorer` (they "
+        "are code verdicts, not a judge's, so no calibration is involved)."
+    )
+    if skipped:
+        hint += (
+            f" It reads the {gated} production-representative verdict(s) and skips the {skipped} "
+            "discovery-frame one(s)."
+        )
+    return hint
 
 
 def _scorer(name: str, key: str | None, threshold: float | None) -> tuple[Any, dict[str, Any]]:
@@ -300,6 +374,19 @@ def _missing_text(missing: dict[str, list[str]]) -> str:
     return ("\n" + "\n".join(lines)) if lines else ""
 
 
+def _unscorable_lines(unscorable: dict[str, list[str]]) -> list[str]:
+    """One line per reason a trace's output could not be scored, naming the traces it holds for."""
+    return [
+        f"  not scored: {len(ids)} trace(s) whose output the scorer cannot run ({_shown(ids)}): "
+        f"{why}"
+        for why, ids in unscorable.items()
+    ]
+
+
+def _unscorable_text(unscorable: dict[str, list[str]]) -> str:
+    return "\n" + "\n".join(_unscorable_lines(unscorable))
+
+
 # ---- execution scorers (code / sql) ----------------------------------------------------------
 
 
@@ -312,6 +399,21 @@ def _check_execution_flags(args: argparse.Namespace, name: str) -> None:
             "locally, so drop --sandbox"
             + ("" if name != "sql" else " (SQL executes on in-process SQLite in v1)")
         )
+    if sandbox != "agentcore":
+        for dest, flag in _AGENTCORE_ONLY_FLAGS.items():
+            if getattr(args, dest, None) is None:
+                continue
+            if name == "code":
+                why = (
+                    "this run scores on the local sandbox; add --sandbox agentcore to run there, "
+                    f"or drop {flag}"
+                )
+            else:
+                why = f"--scorer {name} runs locally and never calls AWS; drop {flag}"
+            raise UsageError(
+                f"{flag} applies only to --sandbox agentcore (the Code Interpreter run of "
+                f"--scorer code), and {why}"
+            )
     if name in _EXECUTION_SCORERS:
         if getattr(args, "key", None) is not None:
             raise UsageError(f"--scorer {name} compares by executing, not by field; drop --key")
@@ -320,11 +422,12 @@ def _check_execution_flags(args: argparse.Namespace, name: str) -> None:
 
 
 def _score_trace(scorer: Any, trace: Trace, oracle: dict[str, Any] | None) -> Label:
-    """Score one trace: the candidate is the trace's output, the oracle is ``expected``.
+    """Score one trace: the candidate comes from the trace's output, the oracle from ``expected``.
 
-    Both execution scorers take the candidate from the output and the oracle from ``expected`` (for
-    ``code`` the oracle carries the tests, for ``sql`` the gold query + fixture). The output under
-    test never supplies its own oracle.
+    Both execution scorers take the candidate from the output (its ``code``/``sql``, or the agent's
+    reply under ``answer``/``text``; see ``scorers._candidate``) and the oracle from ``expected``
+    (for ``code`` the oracle carries the tests, for ``sql`` the gold query + fixture). The output
+    under test never supplies its own oracle.
     """
     return scorer.score(output=trace.output, expected=oracle, trace_id=trace.trace_id)
 
@@ -335,10 +438,21 @@ def _sql_execution_scorer() -> Any:
     return SqlExecutionScorer()
 
 
-def _code_execution_scorer(args: argparse.Namespace, n_traces: int) -> Any:
+def _code_execution_scorer(sandbox: Any) -> Any:
     from calibrated_agent_evaluation.scorers.execution import CodeExecutionScorer
 
-    return CodeExecutionScorer(_code_sandbox(args, n_traces), timeout_s=_TIMEOUT_S)
+    return CodeExecutionScorer(sandbox, timeout_s=_TIMEOUT_S)
+
+
+def _limits_note(names: tuple[str, ...]) -> str:
+    """Say which resource limits the local sandbox could not apply, and what still bounded it."""
+    listed = names[0] if len(names) == 1 else f"{', '.join(names[:-1])} and {names[-1]}"
+    noun, pronoun = ("limit", "it") if len(names) == 1 else ("limits", "them")
+    return (
+        f"The local sandbox could not apply its {listed} {noun} on this host, so the scored code "
+        f"ran without {pronoun}; each run still had the {_TIMEOUT_S:g}s timeout. Run with "
+        "--sandbox agentcore to score under the Code Interpreter's own limits."
+    )
 
 
 def _code_sandbox(args: argparse.Namespace, n_traces: int) -> Any:
@@ -355,20 +469,19 @@ def _agentcore_sandbox(args: argparse.Namespace, n_traces: int) -> Any:
     """Build the AgentCore Code Interpreter sandbox, bounded by budget and optional identity gate.
 
     The billed-call budget and (if ``--role-arn`` is given) ``require_role`` both refuse before a
-    request is sent. Lazy-imported: the local path never loads boto3, and without the
-    ``[agentcore]`` extra this raises ``AgentCoreExtraMissing``.
+    request is sent. The sandbox is built with no cassette, so every call is live: the CLI has no
+    offline replay of the Code Interpreter. Lazy-imported: the local path never loads boto3, and
+    without the ``[agentcore]`` extra this raises ``AgentCoreExtraMissing``.
     """
     from calibrated_agent_evaluation.agentcore import AwsClients, CodeInterpreterSandbox
+    from calibrated_agent_evaluation.agentcore.aws_messages import no_region
 
     clients = AwsClients.from_profile(
         region=getattr(args, "region", None), profile=getattr(args, "profile", None)
     )
     region = clients.region
     if not region:
-        raise CliError(
-            "--sandbox agentcore needs an AWS region; pass --region or set AWS_REGION (or "
-            "configure one on the profile)"
-        )
+        raise CliError(no_region("--sandbox agentcore"))
     return CodeInterpreterSandbox(
         region=region,
         clients=clients,

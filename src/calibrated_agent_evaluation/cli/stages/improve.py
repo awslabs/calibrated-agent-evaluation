@@ -293,7 +293,7 @@ def evaluate_store(args: argparse.Namespace, metric: str) -> StageOutcome:
         raise _no_guard_slice(metric, source, paired)
     # The after store is where the fix's output was reviewed; a human label in the before store
     # is a verdict on the old agent's output, not on whether the fix worked.
-    adjudications = _adjudications(pairs, after, metric) if judged else {}
+    adjudications = _adjudications(pairs, after, metric, source) if judged else {}
     confirmation = tuple(p.trace_id for p in pairs)
     verify_heads(ledger, _stamped_heads(root, before_root, after_root))
     crew_view = (
@@ -363,7 +363,7 @@ def evaluate_store(args: argparse.Namespace, metric: str) -> StageOutcome:
                 f"  paired {len(pairs)} trace(s) by id between {before_root} (before) and "
                 f"{after_root} (after), {source_name(source)}",
                 *_exclusion_lines(metric, paired),
-                *_adjudication_lines(pairs, adjudications),
+                *_adjudication_lines(pairs, adjudications, source),
                 _order_line(verdict, after_started, no_time),
                 *(crew_view.detail_lines(verdict) if crew_view is not None else []),
                 "  guard slices:",
@@ -411,8 +411,19 @@ def _no_guard_slice(metric: str, source: str, paired: Any) -> CliError:
     )
 
 
-def _adjudications(pairs: Any, labels: Mapping[str, Sequence[Any]], metric: str) -> dict[str, Any]:
-    """The human verdict on each judge-scored discordant pair's after-run output for ``metric``.
+# How the adjudication output names the flips a source's verdicts made, and whose verdict a human's
+# replaced. A request file's judge-produced pairs read as the judge's.
+_FLIPS = {"judge": "judge-scored", "scorer": "code-scorer"}
+_REPLACED = {"judge": "the judge's", "scorer": "the code scorer's"}
+
+
+def _adjudications(
+    pairs: Any, labels: Mapping[str, Sequence[Any]], metric: str, source: str = "judge"
+) -> dict[str, Any]:
+    """The human verdict on each discordant pair's after-run output for ``metric``.
+
+    Only the pairs whose verdicts a judge or a code scorer produced (``source``) are
+    adjudicated.
 
     Among a trace's trace-level human labels that speak to ``metric``, each rater's newest counts.
     Raters who disagree are refused, naming the traces: picking one would decide the pair by
@@ -444,7 +455,8 @@ def _adjudications(pairs: Any, labels: Mapping[str, Sequence[Any]], metric: str)
         adjudications[pair.trace_id] = usable[-1]
     if split:
         raise AdjudicationRequiredError(
-            f"the human raters disagree about {metric!r} on {len(split)} judge-scored flip(s): "
+            f"the human raters disagree about {metric!r} on {len(split)} {_FLIPS[source]} "
+            "flip(s): "
             f"{'; '.join(split[:5])}. Settle each (one rater relabels, or a third adjudicates and "
             "the others' labels are replaced) before evaluating the fix."
         )
@@ -459,13 +471,15 @@ def _adjudication_inputs(pairs: Any, adjudications: Mapping[str, Any]) -> dict[s
     }
 
 
-def _adjudication_lines(pairs: Any, adjudications: Mapping[str, Any]) -> list[str]:
+def _adjudication_lines(
+    pairs: Any, adjudications: Mapping[str, Any], source: str = "judge"
+) -> list[str]:
     if not adjudications:
         return []
     overturned = _overturned(pairs, adjudications)
     return [
-        f"  {len(adjudications)} judge-scored flip(s) adjudicated by a human, whose verdict on the "
-        f"after run replaced the judge's; {len(overturned)} overturned"
+        f"  {len(adjudications)} {_FLIPS[source]} flip(s) adjudicated by a human, whose verdict "
+        f"on the after run replaced {_REPLACED[source]}; {len(overturned)} overturned"
         + (f" ({_shown(overturned)})" if overturned else "")
     ]
 

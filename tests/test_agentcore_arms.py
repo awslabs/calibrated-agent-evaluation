@@ -180,7 +180,8 @@ def test_a_span_with_one_arm_attribute_refuses_its_trace() -> None:
 def test_traces_the_source_could_not_deliver_as_otlp_are_unread() -> None:
     mixed_session = (
         "trace 'x' carries 2 session ids (a, b); AgentCore Evaluate rejects a mixed-session "
-        "trace. Pass --rekey-sessions to collapse them to the runtime session id"
+        "trace. Pass --rekey-sessions to store it with the runtime session its /invocations span "
+        "names as its session"
     )
     items = [
         *deliver(MAIN),
@@ -223,6 +224,55 @@ def test_a_window_with_no_arm_stamps_is_refused() -> None:
     assert ARM_VARIANT_ATTRIBUTE in message
     assert "fixture-runtime" in message
     assert "BedrockAgentCoreApp" in message
+
+
+_GROUPS = ("aws/spans", "/aws/bedrock-agentcore/runtimes/fixture-runtime-a1b2c3d4e5-DEFAULT")
+
+
+def test_traces_delivered_but_none_stamped_keeps_the_bedrockagentcoreapp_line() -> None:
+    with pytest.raises(AgentCoreArmsMissing) as refused:
+        _read(deliver([_MAIN["unstamped"]]), groups_read=lambda: _GROUPS)
+
+    message = str(refused.value)
+    assert "BedrockAgentCoreApp" in message
+    assert "was read in window" not in message
+
+
+@pytest.mark.parametrize(
+    ("omni", "path", "instead"),
+    [
+        (False, "Logs Insights", "then read the window again with --omni"),
+        # The Omni read and its Logs Insights count both found none: no read path is left.
+        (True, "CloudWatch Omni", "both read paths found none"),
+    ],
+)
+def test_an_arms_read_that_delivered_no_trace_says_so_naming_where_it_read(
+    omni: bool, path: str, instead: str
+) -> None:
+    with pytest.raises(AgentCoreArmsMissing) as refused:
+        _read([], omni=omni, groups_read=lambda: _GROUPS)
+
+    message = str(refused.value)
+    window = Window()
+    assert (
+        f"no trace of runtime 'fixture-runtime' was read in window {window.start} to {window.end}"
+        in message
+    )
+    assert f"{path} read" in message
+    assert all(group in message for group in _GROUPS)
+    assert instead in message
+    assert "another window" in message
+    assert "BedrockAgentCoreApp" not in message
+    assert ARM_ARN_ATTRIBUTE not in message
+    if omni:
+        assert "without --omni" not in message
+
+
+def test_an_omni_arms_read_with_no_count_read_still_suggests_logs_insights() -> None:
+    with pytest.raises(AgentCoreArmsMissing) as refused:
+        _read([], omni=True, groups_read=lambda: ())
+
+    assert "read the window again without --omni" in str(refused.value)
 
 
 def test_a_window_whose_traces_came_back_unread_names_them_instead_of_the_gateway() -> None:
@@ -468,33 +518,34 @@ def _through_f029(specs: list[Spec], *, rekey: bool, monkeypatch: pytest.MonkeyP
         runtime="fixture-runtime",
         window=config.window,
         rekey_sessions=rekey,
-        rekey_collisions=(lambda: log.collisions(source.rekeyed)) if rekey else None,
     )
     return read, log
 
 
-def test_a_rekey_collision_is_refused_as_one_assignment_whichever_turn_the_ingest_kept(
+def test_rekeying_two_turns_of_one_session_reads_each_turn_whichever_comes_first(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    # Two turns of runtime session s-r keep their own trace ids: one is assigned and the other,
+    # half-stamped, is refused for that alone, whichever the ingest's reader yields first.
     r1 = Spec("r-1", "C", sessions=["s-r"])
     r2 = Spec("r-2", "C", sessions=["s-r"], half_node={ARM_ARN_ATTRIBUTE: AB_TEST_ARN})
     r3 = Spec("r-3", "T1", sessions=["s-r3"])
-    results = []
+    reads = []
     for order in ([r1, r2, r3], [r2, r1, r3]):
         read, log = _through_f029(order, rekey=True, monkeypatch=monkeypatch)
         by_id = {a.trace_id: a for a in read.assignments}
-        shared = by_id["s-r"]
-        assert shared.shared_id == "rekey-collision"
-        assert shared.otlp_trace_ids == tuple(sorted([r1.trace_id, r2.trace_id]))
-        assert not any(a.status == "unread" for a in read.assignments)
-        assert by_id["s-r3"].variant == "T1"
+        assert set(by_id) == {r1.trace_id, r2.trace_id, r3.trace_id}
+        assert (by_id[r1.trace_id].variant, by_id[r1.trace_id].runtime_session_id) == ("C", "s-r")
+        assert by_id[r2.trace_id].status == "refused"
+        assert by_id[r2.trace_id].spans_half_stamped == 1
+        assert by_id[r3.trace_id].variant == "T1"
+        assert all(a.shared_id is None for a in read.assignments)
         assert "/aws/bedrock-agentcore/runtimes/fixture-runtime-DEFAULT" in log.groups_read()
-        results.append(shared)
-    assert results[0] == results[1]
-    assert results[0].spans_half_stamped == 1
+        reads.append(read.assignments)
+    assert reads[0] == reads[1]
 
 
-def test_without_rekeying_f029s_mixed_session_traces_come_back_unread(
+def test_without_rekeying_the_ingests_mixed_session_traces_come_back_unread(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     with pytest.raises(AgentCoreArmsMissing) as refused:
@@ -536,7 +587,6 @@ def test_a_real_trace_without_a_gateway_carries_no_arm(monkeypatch: pytest.Monke
             runtime="fixture-runtime",
             window=config.window,
             rekey_sessions=True,
-            rekey_collisions=lambda: log.collisions(source.rekeyed),
         )
     invocation = next(s for s in spans if s.get("name") == "POST /invocations")
     assert log.kept[0].spans_stamped == 0

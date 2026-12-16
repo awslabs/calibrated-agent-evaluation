@@ -83,6 +83,15 @@ def test_zero_human_labels_warns() -> None:
     assert decision.nudge is not None
 
 
+def test_the_warning_names_the_rater_without_calling_it_a_judge() -> None:
+    """The warning fires for any rater (a code scorer as much as a judge), so it names the rater
+    by its id and does not call it a judge."""
+    decision = warn_error_analysis_first("scorer:code@fe26a62c", human_label_count=0)
+    assert decision is not None
+    assert decision.message.startswith("scoring with 'scorer:code@fe26a62c' before any human")
+    assert "judge" not in decision.message
+
+
 def test_existing_labels_do_not_warn() -> None:
     # Negative: once error analysis has produced labels, no warning fires.
     assert warn_error_analysis_first("orderbot-refund", human_label_count=12) is None

@@ -27,13 +27,9 @@ import re
 from collections.abc import Callable
 from typing import Any, Literal
 
-# A fenced block: an opening fence at the start of a line with an optional info string, the
-# body, and a closing fence alone on a later line. Rule 2 counts only blocks whose info string is
-# ``json`` or empty.
-_FENCE = re.compile(
-    r"^[ \t]*```(?P<info>[^\n`]*)\n(?P<body>.*?)^[ \t]*```[ \t]*$",
-    re.MULTILINE | re.DOTALL,
-)
+from calibrated_agent_evaluation._fences import FENCE as _FENCE
+
+# Rule 2 counts only fenced blocks whose info string is ``json`` or empty.
 _JSON_INFO = frozenset({"", "json"})
 _OPENERS = frozenset({"{", "["})
 

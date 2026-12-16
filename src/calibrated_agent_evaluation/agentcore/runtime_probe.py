@@ -5,15 +5,26 @@
 
 :class:`RuntimeProbeAdapter` is a :class:`~calibrated_agent_evaluation.probe.adapter.ProbeAdapter`,
 so :func:`~calibrated_agent_evaluation.probe.harness.probe_with` can send the probe's prompts
-through it and build the probe's report from the replies. It reads only each reply, never the
+through it and build the probe's report from the replies. It stores only each reply, never the
 agent's spans, so the probe stores outcome-only ``probed`` traces.
 
 Each prompt is one run of its own, as one task is for the executor: a new runtime session ID and
 W3C trace context, a request body in the named payload format, a read-only preflight before the
 first invocation, one invocation (retrying only a busy session or throttling, with the same IDs
-and body), the reply decoded and checked, the session stopped, and one
+and body), the reply decoded and checked, a wait for the run's root span to reach the log store,
+the session stopped, and one
 :class:`~calibrated_agent_evaluation.agentcore.run_manifest.RunRecord` added to the log directory's
-run manifest whatever the outcome. The reply's trace is named
+run manifest whatever the outcome.
+
+The wait is there because stopping a session ends the runtime before its exporter sends the
+spans it still holds, and the root span, which ends last, is among them: a probed session stopped
+at once leaves AWS a trace with no root and few spans, which a later ingest, evaluation or online
+config reads as cut off. So after a reply, the adapter reads the run's trace from the log store of
+``aws/spans`` and of the endpoint's own log group with ``FilterLogEvents`` (unbilled; see
+:mod:`~calibrated_agent_evaluation.agentcore.span_groups`) until the root span is there, then
+stops the session. At the wait's deadline, or when the log store can't be read, it stops the
+session anyway and records on the run record that the run's spans may be incomplete. A prompt
+that failed is stopped at once. The reply's trace is named
 ``probe-<fingerprint>-<W3C trace ID>``, where the fingerprint is the endpoint fingerprint of the
 adapter's :attr:`~RuntimeProbeAdapter.target_label`, ``<runtime ARN>@<qualifier>``, so each run
 record points at exactly one stored trace. Pass that label to
@@ -38,14 +49,17 @@ they never carry a prompt, a request body, a reply or an agent's error text.
 
 from __future__ import annotations
 
+import logging
+import math
 import time
 from collections.abc import Callable
-from datetime import datetime
+from datetime import datetime, timedelta
 from pathlib import Path
 from types import TracebackType
 from typing import TYPE_CHECKING, Self
 
 from calibrated_agent_evaluation.agentcore.endpoint_label import endpoint_label
+from calibrated_agent_evaluation.agentcore.errors import AgentCoreError
 from calibrated_agent_evaluation.agentcore.run_manifest import RunRecord
 from calibrated_agent_evaluation.agentcore.runtime import RuntimeTarget, new_run_ids, request_body
 from calibrated_agent_evaluation.agentcore.runtime_boundary import (
@@ -73,7 +87,40 @@ from calibrated_agent_evaluation.probe.fingerprint import endpoint_fingerprint
 if TYPE_CHECKING:
     from calibrated_agent_evaluation.agentcore.session import AwsClients
 
-__all__ = ["RuntimeProbeAdapter"]
+__all__ = [
+    "DEFAULT_SPAN_POLL_SECONDS",
+    "DEFAULT_SPAN_WAIT_SECONDS",
+    "RuntimeProbeAdapter",
+    "span_wait_polls",
+]
+
+logger = logging.getLogger(__name__)
+
+DEFAULT_SPAN_WAIT_SECONDS = 60.0
+"""How long a probe waits, after a reply, for the run's root span to reach the log store.
+
+Measured live: a run's spans reach the log store within about 15 seconds of its reply, and every
+run stopped 15 or 60 seconds after its reply kept all its spans, where one stopped at once lost
+its root and most of the rest.
+"""
+
+DEFAULT_SPAN_POLL_SECONDS = 5.0
+"""How often the probe reads the log store for the run's root span while it waits."""
+
+# Padding on each side of the invocation for the log store reads, as the span reader pads its
+# reads: a span stamped just after the client saw the reply, or clock skew, stays in the read.
+_STORE_WINDOW_SLACK_SECONDS = 60
+
+
+def span_wait_polls(wait_seconds: float, poll_seconds: float) -> int:
+    """The most log store reads one wait makes: one now, then one every ``poll_seconds``."""
+    return 1 + math.ceil(wait_seconds / poll_seconds)
+
+
+def _sleep(seconds: float) -> None:
+    # Looked up on each call rather than bound at import, so the process's own sleep is used.
+    time.sleep(seconds)
+
 
 # The request shapes a probe can send; a custom builder's body is not one of them.
 _PROBE_FORMATS: tuple[str, ...] = tuple(payload_format.name for payload_format in PAYLOAD_FORMATS)
@@ -108,15 +155,21 @@ class RuntimeProbeAdapter:
             positive, finite number of seconds of at most ``threading.TIMEOUT_MAX``, the longest
             a socket can wait.
         attempt_limit: The most attempts one prompt's invocation may send, the first included.
-        sleep: Waits between retried attempts.
+        sleep: Waits between retried attempts, and between the log store reads of a wait for a
+            run's root span.
         clock: The current time, timezone-aware; it times every prompt's run.
+        span_wait_seconds: About how long, after a reply, to wait for the run's root span to
+            reach the log store before stopping the session anyway: 0 or more seconds. 0 reads
+            the store once.
+        span_poll_seconds: How long to wait between those reads: more than 0 seconds.
 
     Raises:
         RuntimeInvocationError: Raised before any client is built: the payload format is
             ``custom`` or not one of the probe's four, which the message lists; ``clients`` are
             for another region than the runtime ARN's, both named; the read timeout is not a
             positive, finite number of seconds of at most ``threading.TIMEOUT_MAX`` (a bool is
-            not one); or the attempt limit is below 1. Each message names the value.
+            not one); the attempt limit is below 1; or the span wait or its poll interval is not
+            a finite number of seconds in range. Each message names the value.
     """
 
     def __init__(
@@ -127,9 +180,13 @@ class RuntimeProbeAdapter:
         log_dir: Path,
         read_timeout_seconds: float = DEFAULT_READ_TIMEOUT_SECONDS,
         attempt_limit: int = DEFAULT_ATTEMPT_LIMIT,
-        sleep: Callable[[float], object] = time.sleep,
+        sleep: Callable[[float], object] = _sleep,
         clock: Callable[[], datetime] = utc_now,
+        span_wait_seconds: float = DEFAULT_SPAN_WAIT_SECONDS,
+        span_poll_seconds: float = DEFAULT_SPAN_POLL_SECONDS,
     ) -> None:
+        from calibrated_agent_evaluation.agentcore.span_groups import runtime_log_group_for_arn
+
         _check_format(target)
         if clients.region != target.region:
             raise RuntimeInvocationError(
@@ -138,6 +195,15 @@ class RuntimeProbeAdapter:
                 f"{target.region!r}"
             )
         check_limits(read_timeout_seconds, attempt_limit)
+        _check_span_wait(span_wait_seconds, span_poll_seconds)
+        self._clients = clients
+        self._sleep = sleep
+        self._span_polls = span_wait_polls(span_wait_seconds, span_poll_seconds)
+        self._span_wait = float(span_wait_seconds)
+        self._span_poll = float(span_poll_seconds)
+        # The endpoint's own log group, where a unified runtime writes its spans; the wait reads
+        # it beside aws/spans.
+        self._runtime_group = runtime_log_group_for_arn(target.runtime_arn, target.qualifier)
         self._target = target
         self._log_dir = Path(log_dir)
         self._label = endpoint_label(target.runtime_arn, target.qualifier)
@@ -224,8 +290,10 @@ class RuntimeProbeAdapter:
         target's payload format before any AWS call. Before the first invocation the runtime is
         checked with read-only calls, and only a check that succeeded is kept for later prompts.
         A busy session or throttling is retried with the same IDs and body. Once a request may
-        have reached the service, the session is stopped before this returns or raises. The run
-        record goes to the run manifest of the log directory, whatever the outcome.
+        have reached the service, the session is stopped before this returns or raises: after a
+        reply, once the run's root span is in the log store or the wait for it ends (the run
+        record then says its spans may be incomplete); after an invocation that got no reply, at
+        once. The run record goes to the run manifest of the log directory, whatever the outcome.
 
         Args:
             prompt: The probe prompt, a non-empty string.
@@ -271,17 +339,28 @@ class RuntimeProbeAdapter:
         session = run.ids.session_id
         # Built before any AWS call, so a body that can't be made costs nothing.
         body = request_body(self._target, prompt, session)
+        failed: list[RuntimeInvocationError] = []
 
         def reply(invocation: Invocation) -> tuple[tuple[DecodedValue, ...], str, bool]:
-            # Read inside the boundary's guard, so a reply that fails here still has its session
-            # stopped and its run recorded as failed.
             content_type = invocation.response.content_type or ""
-            values = decode(content_type, invocation.response.lines, session_id=session)
-            check_errors(values, session_id=session, trace_id=run.trace_id)
-            text = final_text(values, content_type, session_id=session)
+            try:
+                values = decode(content_type, invocation.response.lines, session_id=session)
+                check_errors(values, session_id=session, trace_id=run.trace_id)
+                text = final_text(values, content_type, session_id=session)
+            except RuntimeInvocationError as exc:
+                # The runtime ran and answered, so its spans are waited for as any reply's are;
+                # the reply's failure is raised once the session is stopped, and the run is
+                # recorded as failed.
+                failed.append(exc)
+                return (), "", False
             return values, text, is_event_stream(content_type)
 
-        _, (values, text, streamed) = self._boundary.call(run, body, reply)
+        def before_stop(invocation: Invocation) -> None:
+            self._await_root_span(run, invocation)
+
+        _, (values, text, streamed) = self._boundary.call(run, body, reply, before_stop=before_stop)
+        if failed:
+            raise failed[0]
         objects = tuple(value for value in values if isinstance(value, dict))
         return ProbeResponse(
             status=200,
@@ -293,8 +372,117 @@ class RuntimeProbeAdapter:
             trace_id=run.trace_id,
         )
 
+    def _await_root_span(self, run: RunState, invocation: Invocation) -> None:
+        """Wait until the run's root span is in the log store, so stopping its session loses none.
+
+        Reads the run's trace from ``aws/spans`` and the endpoint's own log group with
+        ``FilterLogEvents`` now and then every poll interval, up to the wait's number of reads.
+        When the root span never shows, or the store can't be read, ``run.spans_incomplete``
+        says why, a warning names the run, and the session is stopped all the same.
+        """
+        from calibrated_agent_evaluation.agentcore.sources import AgentCoreSourceConfig, TimeWindow
+        from calibrated_agent_evaluation.agentcore.span_groups import (
+            SHARED_SPANS_GROUP,
+            read_span_groups_from_store,
+            root_span,
+        )
+
+        slack = timedelta(seconds=_STORE_WINDOW_SLACK_SECONDS)
+        config = AgentCoreSourceConfig(
+            runtime=self._target.runtime_arn.rsplit("/", 1)[-1],
+            window=TimeWindow(
+                start=(invocation.started - slack).isoformat(),
+                end=(invocation.ended + slack).isoformat(),
+            ),
+            log_group=self._runtime_group,
+        )
+        groups = f"{SHARED_SPANS_GROUP} or {self._runtime_group}"
+        try:
+            for poll in range(self._span_polls):
+                if poll:
+                    self._sleep(self._span_poll)
+                try:
+                    # Each read is of the run's own minutes, padded, never of a whole group.
+                    read = read_span_groups_from_store(
+                        self._clients.client("logs"),
+                        self._runtime_group,
+                        config,
+                        run.ids.w3c_trace_id,
+                    )
+                except AgentCoreError as exc:
+                    self._spans_unconfirmed(
+                        run,
+                        f"the log store of {groups} could not be read for its root span "
+                        f"({_cause_named(exc)}), so its session was stopped without seeing it",
+                    )
+                    return
+                # The run's root is the span the probe's traceparent made the child of its own:
+                # the /invocations span, or the agent's on a runtime without one.
+                if root_span(read.spans, caller_span_id=run.ids.parent_span_id) is not None:
+                    return
+        except BaseException as exc:
+            # Ctrl-C, or anything else that ends the wait: the session is still stopped (the
+            # boundary stops it whatever the wait raises), and the record says the wait ended.
+            self._spans_unconfirmed(
+                run,
+                f"the wait for its root span in the log store of {groups} was interrupted "
+                f"({type(exc).__name__}), so its session was stopped without seeing it",
+            )
+            raise
+        self._spans_unconfirmed(
+            run,
+            f"its root span was not in the log store of {groups} about {self._span_wait:g} s "
+            "after the reply, so its session was stopped, possibly before the runtime sent its "
+            "last spans",
+        )
+
+    @staticmethod
+    def _spans_unconfirmed(run: RunState, reason: str) -> None:
+        run.spans_incomplete = f"spans may be incomplete: {reason}"
+        logger.warning(
+            "the spans of probe run %s (session %s) may be incomplete: %s",
+            run.trace_id,
+            run.session_id,
+            reason,
+        )
+
 
 # --- helpers ----------------------------------------------------------------------------------
+
+
+def _cause_named(exc: BaseException) -> str:
+    """The AWS error code in ``exc``'s cause chain, else its cause's type name, never any text."""
+    link: BaseException | None = exc
+    while link is not None:
+        response = getattr(link, "response", None)
+        error = response.get("Error") if isinstance(response, dict) else None
+        code = error.get("Code") if isinstance(error, dict) else None
+        if isinstance(code, str) and code:
+            return code
+        link = link.__cause__
+    return type(exc.__cause__ or exc).__name__
+
+
+def _seconds(value: object) -> float | None:
+    """``value`` as a finite number of seconds, or ``None`` when it is not one (a bool is not)."""
+    if isinstance(value, bool) or not isinstance(value, int | float) or not math.isfinite(value):
+        return None
+    return float(value)
+
+
+def _check_span_wait(wait_seconds: object, poll_seconds: object) -> None:
+    """Refuse a span wait or poll interval that is not a finite number of seconds in range."""
+    wait, poll = _seconds(wait_seconds), _seconds(poll_seconds)
+    if wait is None or wait < 0:
+        raise RuntimeInvocationError(
+            f"span_wait_seconds={wait_seconds!r} is not a finite number of seconds, 0 or more; "
+            "pass one"
+        )
+    if poll is None or poll <= 0:
+        raise RuntimeInvocationError(
+            f"span_poll_seconds={poll_seconds!r} is not a finite number of seconds, more than 0; "
+            "pass one"
+        )
 
 
 def _check_format(target: RuntimeTarget) -> None:

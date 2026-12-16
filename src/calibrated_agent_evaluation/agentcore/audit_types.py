@@ -33,6 +33,7 @@ __all__ = [
     "BundleVersionRef",
     "ComponentDigest",
     "EvaluatorClaim",
+    "IngestRefusal",
     "JsonPathRef",
     "KeyDigest",
     "RecommendationClaimRecord",
@@ -44,11 +45,13 @@ __all__ = [
     "dump_abtest_claims",
     "dump_arm_assignments",
     "dump_audit_records",
+    "dump_ingest_refusals",
     "dump_recommendation_claims",
     "dump_run_provenance",
     "load_abtest_claims",
     "load_arm_assignments",
     "load_audit_records",
+    "load_ingest_refusals",
     "load_recommendation_claims",
     "load_run_provenance",
     "sha256_text",
@@ -247,6 +250,8 @@ class ArmAssignment(_AuditModel):
     window_end: str
     omni: bool
     rekey_sessions: bool
+    # "rekey-collision" is only on reads stored when --rekey-sessions keyed a trace by its runtime
+    # session, so two turns of one session shared an id; a re-keyed trace now keeps its own id.
     shared_id: Literal["repeated-source-id", "rekey-collision"] | None = None
     status: ArmStatus
     experiment_arn: str | None
@@ -378,6 +383,22 @@ class RunProvenance(_AuditModel):
     schema_version: str = AUDIT_SCHEMA_VERSION
 
 
+class IngestRefusal(_AuditModel):
+    """A trace an AgentCore window ingest refused or skipped, so its root does not hold it.
+
+    The root keeps one per trace left out, so a re-test that takes the root as its development set
+    can tell the set is missing traces rather than take the stored ones as all of it.
+    """
+
+    source_id: str
+    status: Literal["refused", "skipped"]
+    runtime: str
+    window_start: str
+    window_end: str
+    reason: str
+    schema_version: str = AUDIT_SCHEMA_VERSION
+
+
 class AuditRecord(_AuditModel):
     """One re-test of an A/B test's or a recommendation's change, and everything it rested on."""
 
@@ -438,14 +459,19 @@ class AuditRecord(_AuditModel):
         return self
 
 
-def _store(model: type[_AuditModel], stem: str, noun: str) -> RecordStore[_AuditModel]:
+def _store(
+    model: type[_AuditModel],
+    stem: str,
+    noun: str,
+    rerun: str = "calibrated-agent-evaluation audit",
+) -> RecordStore[_AuditModel]:
     return RecordStore(
         model,
         stem=stem,
         schema_version=AUDIT_SCHEMA_VERSION,
         error=AgentCoreError,
         noun=noun,
-        rerun="calibrated-agent-evaluation audit",
+        rerun=rerun,
     )
 
 
@@ -456,6 +482,12 @@ _RECOMMENDATION_STORE = _store(
 )
 _AUDIT_STORE = _store(AuditRecord, "agentcore_audit_record", "audit record")
 _PROVENANCE_STORE = _store(RunProvenance, "agentcore_run_provenance", "run provenance record")
+_REFUSAL_STORE = _store(
+    IngestRefusal,
+    "agentcore_ingest_refusal",
+    "ingest refusal record",
+    rerun="calibrated-agent-evaluation ingest --source agentcore",
+)
 
 
 def dump_abtest_claims(
@@ -534,3 +566,15 @@ def dump_run_provenance(
 def load_run_provenance(path: str | Path, fmt: str = "csv") -> list[RunProvenance]:
     """Read run provenance records back from ``path``; a missing file is an empty store."""
     return [r for r in _PROVENANCE_STORE.load(path, fmt) if isinstance(r, RunProvenance)]
+
+
+def dump_ingest_refusals(
+    records: Sequence[IngestRefusal], path: str | Path, fmt: str = "csv"
+) -> None:
+    """Write ingest refusal records under ``path``."""
+    _REFUSAL_STORE.dump(records, path, fmt)
+
+
+def load_ingest_refusals(path: str | Path, fmt: str = "csv") -> list[IngestRefusal]:
+    """Read ingest refusal records back from ``path``; a missing file is an empty store."""
+    return [r for r in _REFUSAL_STORE.load(path, fmt) if isinstance(r, IngestRefusal)]

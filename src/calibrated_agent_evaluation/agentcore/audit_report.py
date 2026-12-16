@@ -4,7 +4,9 @@
 """The lines ``audit`` prints: an A/B test's vendor claim, and an arms read's traffic.
 
 Vendor-free; reads records only. AgentCore's figures are printed under a vendor-claim heading as
-returned: they feed no Calibrated Agent Evaluation verdict.
+returned: they feed no Calibrated Agent Evaluation verdict. Each command's block marks which lines
+plain output prints (the claim's state and what qualifies it, what the read found) and which only
+``--explain`` adds, so explain mode prints every line once.
 """
 
 from __future__ import annotations
@@ -26,16 +28,46 @@ if TYPE_CHECKING:
 
 __all__ = [
     "VENDOR_CLAIM_HEADING",
+    "AuditLines",
     "ReadSummary",
-    "arms_lines",
+    "arms_output",
+    "assigned_any",
     "bundle_differences",
     "claim_lines",
+    "claim_output",
     "read_summary",
     "recommendation_lines",
+    "recommendation_output",
     "render_report",
 ]
 
 VENDOR_CLAIM_HEADING = "AgentCore reported (vendor claim, not evidence)"
+
+
+@dataclass
+class AuditLines:
+    """A command's lines in print order, each marked as plain or shown only under ``--explain``."""
+
+    entries: list[tuple[str, bool]] = field(default_factory=list)
+
+    def add(self, line: str, *, plain: bool = False) -> None:
+        """Append ``line``; a ``plain`` line is printed without ``--explain`` too."""
+        self.entries.append((line, plain))
+
+    @property
+    def lines(self) -> list[str]:
+        """Every line, in print order."""
+        return [line for line, _ in self.entries]
+
+    @property
+    def plain(self) -> list[str]:
+        """The lines plain output prints."""
+        return [line for line, plain in self.entries if plain]
+
+    @property
+    def explained(self) -> list[str]:
+        """The lines ``--explain`` adds to the plain ones."""
+        return [line for line, plain in self.entries if not plain]
 
 
 def bundle_differences(control: BundleVersionRef, treatment: BundleVersionRef) -> list[str]:
@@ -62,60 +94,76 @@ def _fmt(value: float | None) -> str:
 
 
 def claim_lines(record: AbTestClaimRecord) -> list[str]:
-    """The vendor-claim block for one A/B test read."""
-    lines = [
-        VENDOR_CLAIM_HEADING,
+    """The vendor-claim block for one A/B test read, every line."""
+    return claim_output(record).lines
+
+
+def claim_output(record: AbTestClaimRecord) -> AuditLines:
+    """The vendor-claim block for one A/B test read.
+
+    Plain output prints the heading, the test's state and read time, and what qualifies the
+    claim: that it is provisional (with the analysis time), that the arms are an A/A comparison,
+    or that AgentCore reported no results. The arms and the figures are explained lines.
+    """
+    out = AuditLines()
+    out.add(VENDOR_CLAIM_HEADING, plain=True)
+    out.add(
         f"  A/B test {record.ab_test_id} ({record.name}): status {record.status}, execution "
         f"{record.execution_status}",
-        f"  read at {record.read_at}; claim record {record.record_id}",
-    ]
+        plain=True,
+    )
+    out.add(f"  read at {record.read_at}; claim record {record.record_id}", plain=True)
     if record.provisional:
-        lines.append(
+        out.add(
             f"  provisional: the test is {record.execution_status}; analysis time "
-            f"{record.analysis_timestamp or 'none yet'}"
+            f"{record.analysis_timestamp or 'none yet'}",
+            plain=True,
         )
     for variant in record.variants:
         if variant.bundle is not None:
             what = f"bundle {variant.bundle.bundle_arn} version {variant.bundle.version_id}"
         else:
             what = f"gateway target {variant.target_name}"
-        lines.append(f"  arm {variant.name} (weight {variant.weight}): {what}")
+        out.add(f"  arm {variant.name} (weight {variant.weight}): {what}")
     bundles = [v.bundle for v in record.variants if v.bundle is not None]
     if record.identical_arms:
-        lines.append("  A/A comparison: both arms' bundle versions have identical components")
+        out.add(
+            "  A/A comparison: both arms' bundle versions have identical components", plain=True
+        )
     elif len(bundles) == 2:
         for diff in bundle_differences(bundles[0], bundles[1]):
-            lines.append(f"  differs between the arms: {diff}")
+            out.add(f"  differs between the arms: {diff}")
     if not record.evaluator_claims:
-        lines.append(
+        out.add(
             f"  AgentCore reported no results (status {record.status}, execution "
-            f"{record.execution_status})"
+            f"{record.execution_status})",
+            plain=True,
         )
     else:
-        lines.append(
+        out.add(
             f"  {len(record.evaluator_claims)} evaluator comparison(s) by an undocumented test, "
             "with no documented correction across them"
         )
     for claim in record.evaluator_claims:
-        lines.append(f"  evaluator {claim.evaluator_arn}")
+        out.add(f"  evaluator {claim.evaluator_arn}")
         c = claim.control
-        lines.append(
+        out.add(
             f"    {c.variant_name}: mean {_fmt(c.mean)}, sample size {c.sample_size} "
             "(the number of sessions evaluated)"
         )
         for v in claim.variants:
-            lines.append(
+            out.add(
                 f"    {v.variant_name}: mean {_fmt(v.mean)}, sample size {v.sample_size}; change "
                 f"{_fmt(v.absolute_change)} ({_fmt(v.percent_change)}%), interval "
                 f"[{_fmt(v.ci_lower)}, {_fmt(v.ci_upper)}] (level not stated by AgentCore), "
                 f"p {_fmt(v.p_value)}, significant {v.is_significant}"
             )
     if record.error_details:
-        lines.append(f"  error details: {'; '.join(record.error_details)}")
-    return lines
+        out.add(f"  error details: {'; '.join(record.error_details)}")
+    return out
 
 
-def arms_lines(
+def arms_output(
     *,
     read_id: str,
     counts: Mapping[str, int],
@@ -124,21 +172,37 @@ def arms_lines(
     rekey_sessions: bool,
     missing_from_store: Sequence[str] | None = None,
     arns_seen: Iterable[str] = (),
-) -> list[str]:
-    """The summary of one arms read."""
+    store: str = "this root's trace store",
+) -> AuditLines:
+    """The summary of one arms read.
+
+    ``missing_from_store`` is the assigned trace ids ``store`` does not hold, or ``None`` when the
+    store was not checked. Plain output prints the counts per arm, that no trace was assigned when
+    none was, and the missing-from-store count; the breakdowns are explained lines.
+    """
     path = "Omni" if omni else "Logs Insights"
-    lines = [
-        f"arms read {read_id}: {stored} assignment(s) stored"
-        if stored
-        else f"arms read {read_id}: unchanged, nothing stored",
-    ]
+    assigned = (
+        f"{counts.get('C.traces', 0)} trace(s) assigned to C and {counts.get('T1.traces', 0)} to "
+        f"T1, {counts.get('refused', 0)} refused"
+    )
+    kept = f"{stored} assignment(s) stored" if stored else "unchanged, nothing stored"
+    out = AuditLines()
+    out.add(f"arms read {read_id}: {assigned}; {kept}", plain=True)
+    if not assigned_any(counts):
+        out.add(
+            "  no trace was assigned to either arm, so no re-test can use this read; it is kept "
+            "with each trace's reason, which `calibrated-agent-evaluation audit report` lists. "
+            "Check the window and the runtime, and any --applied-bundle-attribute or "
+            "--applied-bundle-require value",
+            plain=True,
+        )
     for arm in ("C", "T1"):
-        lines.append(
+        out.add(
             f"  {arm}: {counts.get(f'{arm}.traces', 0)} trace(s), "
             f"{counts.get(f'{arm}.runtime_sessions', 0)} runtime session(s), "
             f"{counts.get(f'{arm}.without_session', 0)} without a session"
         )
-    lines.append(
+    out.add(
         f"  refused {counts.get('refused', 0)} (shared source id "
         f"{counts.get('refused.shared_id', 0)}, half-stamped "
         f"{counts.get('refused.half_stamped', 0)}), unassigned {counts.get('unassigned', 0)}, "
@@ -146,20 +210,26 @@ def arms_lines(
     )
     others = list(arns_seen)
     if counts.get("other-experiment", 0) and others:
-        lines.append(f"  experiments seen: {', '.join(others)}")
+        out.add(f"  experiments seen: {', '.join(others)}")
     if counts.get("content_missing", 0):
-        lines.append(
+        out.add(
             f"  {counts['content_missing']} trace(s) came back without their message content, "
             "which the ingest refuses; their arms were read from their spans' stamps, and they "
             "cannot be replayed or re-tested from this window"
         )
     if missing_from_store is not None:
-        lines.append(
-            f"  {len(missing_from_store)} assigned trace id(s) not in this root's trace store "
+        out.add(
+            f"  {len(missing_from_store)} assigned trace id(s) not in {store} "
             f"(read path {path}, re-key sessions {'on' if rekey_sessions else 'off'})"
-            + (f": {', '.join(missing_from_store)}" if missing_from_store else "")
+            + (f": {', '.join(missing_from_store)}" if missing_from_store else ""),
+            plain=True,
         )
-    return lines
+    return out
+
+
+def assigned_any(counts: Mapping[str, int]) -> bool:
+    """Whether an arms read's counts assign at least one trace to an arm."""
+    return counts.get("C.traces", 0) + counts.get("T1.traces", 0) > 0
 
 
 AppliedBundle = Literal["none", "version-named", "version-and-value"]
@@ -195,6 +265,49 @@ def read_summary(assignments: Sequence[ArmAssignment]) -> ReadSummary:
     )
 
 
+def _sample_warnings(claim: AbTestClaimRecord, counts: Mapping[str, int]) -> list[str]:
+    """A warning per arm whose AgentCore sampleSize is above the sessions the arms read counted."""
+    lines: list[str] = []
+    for arm in ("C", "T1"):
+        sizes = [
+            s.sample_size
+            for c in claim.evaluator_claims
+            for s in (c.control, *c.variants)
+            if s.variant_name == arm
+        ]
+        sessions = counts.get(f"{arm}.runtime_sessions", 0)
+        if sizes and max(sizes) > sessions:
+            lines.append(
+                f"    warning: AgentCore's sampleSize for {arm} ({max(sizes)}) is above the "
+                f"{sessions} runtime session(s) this arms read counted, so the claim counts "
+                "sessions the read did not see: outside its window, or another test's on the "
+                "same online evaluation configuration"
+            )
+    return lines
+
+
+def _shared_config_lines(
+    claim: AbTestClaimRecord, others: Sequence[AbTestClaimRecord]
+) -> list[str]:
+    """A note per online evaluation configuration another stored A/B test's claim also names."""
+    lines: list[str] = []
+    for arn in claim.evaluation_config_arns:
+        sharing = sorted(
+            {
+                o.ab_test_id
+                for o in others
+                if o.ab_test_id != claim.ab_test_id and arn in o.evaluation_config_arns
+            }
+        )
+        if sharing:
+            lines.append(
+                f"  note: A/B test(s) {', '.join(sharing)} also evaluate through online "
+                f"evaluation configuration {arn}; if their variant names match this test's, "
+                "AgentCore's figures for an arm may include their sessions"
+            )
+    return lines
+
+
 def _traffic_lines(claim: AbTestClaimRecord, summary: ReadSummary) -> list[str]:
     if summary.read_id is None:
         return [
@@ -222,6 +335,7 @@ def _traffic_lines(claim: AbTestClaimRecord, summary: ReadSummary) -> list[str]:
             f"    {arm}: {counts.get(f'{arm}.traces', 0)} trace(s) in "
             f"{counts.get(f'{arm}.runtime_sessions', 0)} runtime session(s){beside}"
         )
+    lines.extend(_sample_warnings(claim, counts))
     lines.append(
         f"    traces without a runtime session: "
         f"{sum(counts.get(f'{arm}.without_session', 0) for arm in ('C', 'T1'))}"
@@ -243,34 +357,45 @@ def _traffic_lines(claim: AbTestClaimRecord, summary: ReadSummary) -> list[str]:
 
 
 def recommendation_lines(record: RecommendationClaimRecord) -> list[str]:
-    """The vendor-claim block for one recommendation read."""
-    lines = [
-        VENDOR_CLAIM_HEADING,
+    """The vendor-claim block for one recommendation read, every line."""
+    return recommendation_output(record).lines
+
+
+def recommendation_output(record: RecommendationClaimRecord) -> AuditLines:
+    """The vendor-claim block for one recommendation read.
+
+    Plain output prints the heading, the recommendation's type, state and read time, and that it
+    has no result bundle version or an error when it has; the bundles and texts are explained.
+    """
+    out = AuditLines()
+    out.add(VENDOR_CLAIM_HEADING, plain=True)
+    out.add(
         f"  recommendation {record.recommendation_id} ({record.name}): {record.type}, status "
         f"{record.status}",
-        f"  read at {record.read_at}; claim record {record.record_id}",
-    ]
+        plain=True,
+    )
+    out.add(f"  read at {record.read_at}; claim record {record.record_id}", plain=True)
     if record.input_bundle is not None:
         bundle = record.input_bundle
-        lines.append(f"  input: bundle {bundle.bundle_arn} version {bundle.version_id}")
+        out.add(f"  input: bundle {bundle.bundle_arn} version {bundle.version_id}")
     else:
-        lines.append(f"  input: {len(record.input_inline)} inline text(s), no bundle version")
+        out.add(f"  input: {len(record.input_inline)} inline text(s), no bundle version")
     if record.result_bundle is not None:
         bundle = record.result_bundle
         parents = ", ".join(bundle.parent_version_ids) or "none"
-        lines.append(
+        out.add(
             f"  result: bundle version {bundle.version_id} (parents {parents}, created by "
             f"{bundle.created_by or 'unknown'})"
         )
     else:
-        lines.append("  result: no bundle version")
+        out.add("  result: no bundle version", plain=True)
     for text in record.explanations:
         who = f"tool {text.tool_name}" if text.tool_name else "the system prompt"
-        lines.append(f"  explanation for {who}: {text.length} characters")
-    lines.append(f"  agent traces: {record.traces_source}")
+        out.add(f"  explanation for {who}: {text.length} characters")
+    out.add(f"  agent traces: {record.traces_source}")
     if record.error_code:
-        lines.append(f"  error: {record.error_code}")
-    return lines
+        out.add(f"  error: {record.error_code}", plain=True)
+    return out
 
 
 _UNITS = (
@@ -333,10 +458,19 @@ def render_report(
     audit: AuditRecord | None = None,
     improve: ImproveRecord | None = None,
     retest_hint: str = "calibrated-agent-evaluation audit retest",
+    other_claims: Sequence[AbTestClaimRecord] = (),
 ) -> list[str]:
-    """The side-by-side report: AgentCore's claim, and the library's re-test when one is stored."""
+    """The side-by-side report: AgentCore's claim, and the library's re-test when one is stored.
+
+    ``other_claims`` are the root's other stored A/B claim records; one of another test that
+    names the same online evaluation configuration is noted under the claim.
+    """
     if isinstance(claim, AbTestClaimRecord):
-        lines = [*claim_lines(claim), *_traffic_lines(claim, summary)]
+        lines = [
+            *claim_lines(claim),
+            *_shared_config_lines(claim, other_claims),
+            *_traffic_lines(claim, summary),
+        ]
     else:
         lines = recommendation_lines(claim)
     lines.append(_UNITS)

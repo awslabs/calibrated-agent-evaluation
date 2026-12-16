@@ -18,11 +18,12 @@ from datetime import datetime
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal
 
-from calibrated_agent_evaluation.cli.dispatch import EXIT_OK, StageOutcome
+from calibrated_agent_evaluation.cli.dispatch import EXIT_DOMAIN_ERROR, EXIT_OK, StageOutcome
 from calibrated_agent_evaluation.cli.errors import CliError, UsageError
 
 if TYPE_CHECKING:
     from calibrated_agent_evaluation.agentcore.arms import ArmRead
+    from calibrated_agent_evaluation.agentcore.audit_report import AuditLines
     from calibrated_agent_evaluation.agentcore.audit_types import (
         AbTestClaimRecord,
         ArmAssignment,
@@ -301,32 +302,36 @@ def _root(args: argparse.Namespace) -> Path:
     return local_root(args)
 
 
+def _outcome(lines: AuditLines, exit_code: int = EXIT_OK) -> StageOutcome:
+    """The plain lines as the summary, and only the rest as the ``--explain`` detail."""
+    return StageOutcome(
+        stage="audit",
+        exit_code=exit_code,
+        summary="\n".join(lines.plain),
+        detail="\n".join(lines.explained),
+    )
+
+
 def _abtest(args: argparse.Namespace) -> StageOutcome:
     from calibrated_agent_evaluation.agentcore import optimization
-    from calibrated_agent_evaluation.agentcore.audit_report import claim_lines
+    from calibrated_agent_evaluation.agentcore.audit_report import claim_output
     from calibrated_agent_evaluation.cli.records import append_records
 
     with optimization.audit_clients(args.region, args.profile) as clients:
         record = optimization.read_ab_test(clients, str(args.ab_test_id))
     append_records(_root(args), "agentcore-abtest", [record])
-    lines = claim_lines(record)
-    return StageOutcome(
-        stage="audit", exit_code=EXIT_OK, summary="\n".join(lines[:3]), detail="\n".join(lines)
-    )
+    return _outcome(claim_output(record))
 
 
 def _recommendation(args: argparse.Namespace) -> StageOutcome:
     from calibrated_agent_evaluation.agentcore import optimization
-    from calibrated_agent_evaluation.agentcore.audit_report import recommendation_lines
+    from calibrated_agent_evaluation.agentcore.audit_report import recommendation_output
     from calibrated_agent_evaluation.cli.records import append_records
 
     with optimization.audit_clients(args.region, args.profile) as clients:
         record = optimization.read_recommendation(clients, str(args.recommendation_id))
     append_records(_root(args), "agentcore-recommendation", [record])
-    lines = recommendation_lines(record)
-    return StageOutcome(
-        stage="audit", exit_code=EXIT_OK, summary="\n".join(lines[:3]), detail="\n".join(lines)
-    )
+    return _outcome(recommendation_output(record))
 
 
 def _require_pairs(values: Sequence[str] | None) -> list[tuple[str, str]]:
@@ -342,27 +347,39 @@ def _require_pairs(values: Sequence[str] | None) -> list[tuple[str, str]]:
     return pairs
 
 
-def _store_ids(root: Path) -> set[str] | None:
-    """The trace ids the root's local trace store holds, or ``None`` when it holds none."""
-    if not (root / "store.sqlite3").exists():
-        return None
-    from calibrated_agent_evaluation.backends.local import LocalBackend
+def _store_ids(args: argparse.Namespace) -> tuple[set[str], str]:
+    """The trace ids the selected trace store holds, and how the arms summary names that store.
 
-    with LocalBackend(root) as backend:
-        ids = {t.trace_id for t in backend.all_traces()}
-    return ids or None
+    Read through the ``--backend`` store, so under ``--backend langfuse`` the ids are Langfuse's,
+    not those of a local store beside the records. A local root with no store holds none, and is
+    not created by the read.
+    """
+    from calibrated_agent_evaluation.backends.base import scan_traces
+    from calibrated_agent_evaluation.backends.local import store_file
+    from calibrated_agent_evaluation.cli.backends import local_root, open_backend
+
+    if str(getattr(args, "backend", "local")) == "langfuse":
+        name = "the Langfuse trace store"
+    else:
+        name = "this root's trace store"
+        if not store_file(local_root(args)).exists():
+            return set(), name
+    with open_backend(args) as backend:
+        scan = scan_traces(backend)
+    return {t.trace_id for t in scan.traces} | {s.trace_id for s in scan.skipped}, name
 
 
 def _arms(args: argparse.Namespace) -> StageOutcome:
     from calibrated_agent_evaluation.agentcore import optimization
     from calibrated_agent_evaluation.agentcore.arms import RawTraceLog, merge_arms_read, read_arms
-    from calibrated_agent_evaluation.agentcore.audit_report import arms_lines
+    from calibrated_agent_evaluation.agentcore.audit_report import arms_output, assigned_any
     from calibrated_agent_evaluation.agentcore.readers import LogsInsightsReader, OmniReader
     from calibrated_agent_evaluation.agentcore.sources import (
         AgentCoreSourceConfig,
         AgentCoreTraceSource,
         TimeWindow,
     )
+    from calibrated_agent_evaluation.cli.backends import check_backend
     from calibrated_agent_evaluation.cli.records import (
         append_records,
         load_records_of,
@@ -381,6 +398,9 @@ def _arms(args: argparse.Namespace) -> StageOutcome:
         rekey_sessions=bool(args.rekey_sessions),
     )
     versions = {v.name: v.bundle.version_id for v in claim.variants if v.bundle is not None}
+    # The read is stored before the store is counted against it, so a store that cannot be opened
+    # is refused before the read, not after it was paid for and stored.
+    check_backend(args)
     with optimization.audit_clients(args.region, args.profile) as clients:
         reader = (
             OmniReader(clients, config) if config.uses_omni else LogsInsightsReader(clients, config)
@@ -394,28 +414,20 @@ def _arms(args: argparse.Namespace) -> StageOutcome:
             window=config.window,
             omni=config.omni,
             rekey_sessions=config.rekey_sessions,
-            rekey_collisions=(
-                (lambda: log.collisions(source.rekeyed)) if config.rekey_sessions else None
-            ),
             contentless=lambda: log.contentless(source.rekeyed),
             applied_bundle_attribute=args.applied_bundle_attribute,
             applied_bundle_require=require,
             bundle_versions=versions,
+            groups_read=log.groups_read,
         )
     with records_lock(root, "agentcore-arms"):
         new = merge_arms_read(load_records_of(root, "agentcore-arms"), read)
         stored = append_records(root, "agentcore-arms", new, locked=True) if new else 0
-    held = _store_ids(root)
-    missing = (
-        None
-        if held is None
-        else sorted(
-            a.trace_id
-            for a in read.assignments
-            if a.status == "assigned" and a.trace_id not in held
-        )
+    held, store = _store_ids(args)
+    missing = sorted(
+        a.trace_id for a in read.assignments if a.status == "assigned" and a.trace_id not in held
     )
-    lines = arms_lines(
+    lines = arms_output(
         read_id=read.read_id,
         counts=read.counts,
         stored=stored,
@@ -423,10 +435,12 @@ def _arms(args: argparse.Namespace) -> StageOutcome:
         rekey_sessions=config.rekey_sessions,
         missing_from_store=missing,
         arns_seen=[a for a in read.arns_seen if a != claim.ab_test_arn],
+        store=store,
     )
-    return StageOutcome(
-        stage="audit", exit_code=EXIT_OK, summary="\n".join(lines[:1]), detail="\n".join(lines)
-    )
+    if log.read_note:
+        lines.add(f"  [read] {log.read_note}", plain=True)
+    # The read is stored either way: it records why each trace has no arm.
+    return _outcome(lines, EXIT_OK if assigned_any(read.counts) else EXIT_DOMAIN_ERROR)
 
 
 # --- the re-test ------------------------------------------------------------------------------
@@ -473,11 +487,37 @@ def _ab_subject(
     read = resolve_arms_read(
         load_records_of(root, "agentcore-arms"), claim.ab_test_arn, args.arms_read
     )
+    if read is not None:
+        _refuse_empty_read(read)
     development = root_development(args.development_root)
     before, after = arms["C"].bundle, arms["T1"].bundle
     if before is None or after is None:  # both checked above; keeps the types exact
         raise AgentCoreNotReplayable(f"A/B test {test_id!r} has an arm with no bundle version")
     return claim, before, after, read, development
+
+
+def _refuse_empty_read(read: list[ArmAssignment]) -> None:
+    """Refuse an arms read that assigned no trace to either arm, before anything is stored.
+
+    Raises:
+        AgentCoreArmsMissing: The read assigned none; the audit record's arms side would be empty.
+    """
+    from calibrated_agent_evaluation.agentcore.arms import arm_counts
+    from calibrated_agent_evaluation.agentcore.audit_report import assigned_any
+    from calibrated_agent_evaluation.agentcore.errors import AgentCoreArmsMissing
+
+    counts = arm_counts(read)
+    if assigned_any(counts):
+        return
+    first = read[0]
+    raise AgentCoreArmsMissing(
+        f"arms read {first.read_id} ({first.window_start} to {first.window_end}) assigned no "
+        f"trace to either arm: {counts.get('refused', 0)} refused, "
+        f"{counts.get('unassigned', 0)} unassigned, {counts.get('other-experiment', 0)} another "
+        f"experiment's, {counts.get('unread', 0)} unread. An audit record resting on it would "
+        "count no traffic in either arm; read the arms again with `calibrated-agent-evaluation "
+        "audit arms` and name the read that assigns traces with --arms-read"
+    )
 
 
 def _recommendation_subject(
@@ -606,6 +646,10 @@ def _retest(args: argparse.Namespace) -> StageOutcome:
     verdict_source = str(getattr(args, "verdicts", None) or "judge")
     args.verdicts = verdict_source
     root = _root(args)
+    # Ahead of every check: a later one opens the stores, and a mistyped path would surface as a
+    # pairing problem, or as a development store that holds no trace.
+    before_root, after_root = _replay_root(args, "before"), _replay_root(args, "after")
+    _development_root(args)
     read: list[Any] | None = None
     if getattr(args, "ab_test_id", None):
         claim, before_arm, after_arm, read, development = _ab_subject(args, root)
@@ -613,7 +657,6 @@ def _retest(args: argparse.Namespace) -> StageOutcome:
     else:
         claim, before_arm, after_arm, development = _recommendation_subject(args, root, metric)
         subject, subject_arn = "recommendation", claim.recommendation_arn
-    before_root, after_root = Path(str(args.before_root)), Path(str(args.after_root))
     check = check_replay(
         before_root,
         after_root,
@@ -630,6 +673,7 @@ def _retest(args: argparse.Namespace) -> StageOutcome:
             if verdict_source == "judge"
             else ((), ())
         ),
+        record_root=root,
     )
     audit_id = f"audit-{secrets.token_hex(6)}"
     improve_id = f"improve-{audit_id[6:]}"
@@ -681,6 +725,27 @@ def _retest(args: argparse.Namespace) -> StageOutcome:
             f"be written ({type(exc).__name__}: {exc}); the held-out slice now counts as decided, "
             f"and the development ids it was checked against are in {dev_file}"
         ) from exc
+
+
+def _replay_root(args: argparse.Namespace, side: Literal["before", "after"]) -> Path:
+    """The ``--before-root`` or ``--after-root`` store, refused unless it is a directory."""
+    path = Path(str(getattr(args, f"{side}_root")))
+    if not path.is_dir():
+        raise CliError(
+            f"--{side}-root {path} is not a directory; pass the local store root the {side} arm "
+            "was replayed into"
+        )
+    return path
+
+
+def _development_root(args: argparse.Namespace) -> None:
+    """Refuse a ``--development-root`` that is not a directory; one not given is checked later."""
+    given = getattr(args, "development_root", None)
+    if given and not Path(str(given)).is_dir():
+        raise CliError(
+            f"--development-root {given} is not a directory; pass the local store root that "
+            "holds the traces the change was developed on"
+        )
 
 
 def _record_audit(
@@ -770,8 +835,11 @@ def _record_audit(
     return StageOutcome(
         stage="audit",
         exit_code=outcome.exit_code,
-        summary=outcome.summary,
-        detail=f"{outcome.detail}\nrecorded audit {audit_id} for {subject_arn}",
+        summary=(
+            f"{outcome.summary}\nRecorded audit {audit_id} (improve record {improve_id}) for "
+            f"{subject_arn}."
+        ),
+        detail=outcome.detail,
     )
 
 
@@ -825,7 +893,7 @@ def _report(args: argparse.Namespace) -> StageOutcome:
                 claims, str(args.recommendation_id), args.claim_record
             )
             summary = ReadSummary(read_id=None)
-        lines = render_report(claim, summary, retest_hint=hint)
+        lines = render_report(claim, summary, retest_hint=hint, other_claims=_ab_claims(claims))
         return StageOutcome(stage="audit", exit_code=EXIT_OK, summary="\n".join(lines), detail="")
     for flag, named, own in (
         ("--claim-record", args.claim_record, audit.claim_record_id),
@@ -856,5 +924,19 @@ def _report(args: argparse.Namespace) -> StageOutcome:
         counts=dict(audit.arm_counts),
         applied_bundle_checked=audit.applied_bundle_checked,
     )
-    lines = render_report(claim, summary, audit=audit, improve=improve, retest_hint=hint)
+    lines = render_report(
+        claim,
+        summary,
+        audit=audit,
+        improve=improve,
+        retest_hint=hint,
+        other_claims=_ab_claims(claims),
+    )
     return StageOutcome(stage="audit", exit_code=EXIT_OK, summary="\n".join(lines), detail="")
+
+
+def _ab_claims(claims: Sequence[Any]) -> list[AbTestClaimRecord]:
+    """The A/B test claim records among ``claims`` (none, for a recommendation's report)."""
+    from calibrated_agent_evaluation.agentcore.audit_types import AbTestClaimRecord
+
+    return [c for c in claims if isinstance(c, AbTestClaimRecord)]

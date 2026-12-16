@@ -173,6 +173,35 @@ def test_probe_interactive_collects_inputs_and_probes(seeded_local_root, monkeyp
     assert [t for t in backend.query() if t.ownership == "probed"]
 
 
+def test_ctrl_c_at_an_interactive_probe_prompt_keeps_the_probes_own_refusal(
+    seeded_local_root, monkeypatch, capsys
+):
+    """Probe's setup handles Ctrl-C itself, so the CLI-wide interrupt line doesn't replace it."""
+
+    def _no_send(url, headers, body, timeout):
+        pytest.fail("an aborted setup sends nothing")
+
+    _install_stub_transport(monkeypatch, _no_send)
+    answers = iter(["https://stub.local/invoke"])
+
+    def _answer(*_a, **_k):
+        try:
+            return next(answers)
+        except StopIteration:
+            raise KeyboardInterrupt from None  # Ctrl-C at the auth-type prompt
+
+    monkeypatch.setattr(sys.stdin, "isatty", lambda: True)
+    monkeypatch.setattr("builtins.input", _answer)
+
+    rc = main(["probe"])
+
+    assert rc == EXIT_DOMAIN_ERROR
+    err = capsys.readouterr().err
+    assert "interactive probe setup aborted; nothing sent." in err
+    assert "interrupted (Ctrl-C)" not in err
+    assert "Traceback" not in err
+
+
 def test_probe_interactive_secret_not_leaked_into_stored_traces(seeded_local_root, monkeypatch):
     """The credential is referenced by env-var name and never appears in a stored trace."""
     _install_stub_transport(monkeypatch, _sse_transport)

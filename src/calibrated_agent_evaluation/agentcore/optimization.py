@@ -65,9 +65,11 @@ AUDIT_READ_OPERATIONS: frozenset[Operation] = frozenset(
 # The trace reads the AgentCore ingest's readers make on the paths the audit uses. The ingest
 # exports no such list and builds no guard of its own, so the audit holds it. The Omni session
 # stop is easy to miss: the ingest calls it in a ``finally`` that swallows errors, so a list
-# without it fails no read and leaves the session open.
+# without it fails no read and leaves the session open. DescribeLogGroups finds the runtime's own
+# log groups (span_groups.discover_runtime_log_groups).
 INGEST_READ_OPERATIONS: frozenset[Operation] = frozenset(
     {
+        ("logs", "DescribeLogGroups"),
         ("logs", "StartQuery"),
         ("logs", "GetQueryResults"),
         ("logs", "FilterLogEvents"),
@@ -142,15 +144,45 @@ def _shaped(operation: str) -> Callable[[Callable[_P, _R]], Callable[_P, _R]]:
 
 
 def _call(operation: str, resource: str, call: Any, **params: Any) -> dict[str, Any]:
-    from botocore.exceptions import BotoCoreError, ClientError
+    from botocore.exceptions import (
+        BotoCoreError,
+        ClientError,
+        ConnectTimeoutError,
+        CredentialRetrievalError,
+        EndpointConnectionError,
+        NoCredentialsError,
+        PartialCredentialsError,
+        ReadTimeoutError,
+        SSOError,
+        TokenRetrievalError,
+    )
+
+    from calibrated_agent_evaluation.agentcore.aws_messages import (
+        expired_credentials,
+        no_credentials,
+    )
 
     try:
         response = call(**params)
     except ClientError as exc:
         code = exc.response.get("Error", {}).get("Code") or type(exc).__name__
         raise AgentCoreError(f"{operation} failed for {resource!r}: {code}") from exc
+    except (NoCredentialsError, PartialCredentialsError, CredentialRetrievalError) as exc:
+        # A profile missing half its keys, or a credential process that failed, leaves the call
+        # with no usable credentials, as having none does.
+        raise no_credentials(operation, resource) from exc
+    except (SSOError, TokenRetrievalError) as exc:
+        raise expired_credentials(exc, operation, resource) from exc
+    except (EndpointConnectionError, ConnectTimeoutError, ReadTimeoutError) as exc:
+        # The SDK's message names the endpoint URL.
+        raise AgentCoreError(
+            f"{operation} for {resource!r} could not reach AgentCore ({type(exc).__name__}: "
+            f"{exc}); check the network and the region, then run again"
+        ) from exc
     except BotoCoreError as exc:
-        raise AgentCoreError(f"{operation} failed for {resource!r}: {type(exc).__name__}") from exc
+        raise AgentCoreError(
+            f"{operation} failed for {resource!r}: {type(exc).__name__}: {exc}"
+        ) from exc
     return dict(response)
 
 

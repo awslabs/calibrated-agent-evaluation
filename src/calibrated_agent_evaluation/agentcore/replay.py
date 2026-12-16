@@ -14,6 +14,7 @@ and one an executor sent match when they ask the same question.
 from __future__ import annotations
 
 import json
+import shlex
 import tempfile
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field
@@ -173,6 +174,9 @@ def _labels_of(root: Path) -> dict[str, list[Label]]:
     from calibrated_agent_evaluation.backends.local import LocalBackend
     from calibrated_agent_evaluation.schema.serde import latest_verdicts
 
+    # Opening a store root that does not exist would create it; a root with no store has no label.
+    if not (root / "store.sqlite3").exists():
+        return {}
     with LocalBackend(root=root) as backend:
         return {
             t.trace_id: latest_verdicts(backend.get_scores(t.trace_id)) for t in backend.query()
@@ -182,8 +186,13 @@ def _labels_of(root: Path) -> dict[str, list[Label]]:
 def root_development(root: str | Path) -> DevelopmentSet:
     """Every trace of the store at ``root``, as a change's development set.
 
+    A trace an AgentCore ingest into the root refused or skipped is recorded under
+    ``records/agentcore-refused``; while the store does not hold it, the stored traces are not the
+    whole development set, so the root is refused naming it.
+
     Raises:
-        AgentCoreDevelopmentInputMissing: The store holds no trace.
+        AgentCoreDevelopmentInputMissing: The store holds no trace, or the root's ingest left out
+            a trace it still does not hold.
     """
     path = Path(root)
     traces = _traces_of(path)
@@ -192,7 +201,34 @@ def root_development(root: str | Path) -> DevelopmentSet:
             f"the development store {path} holds no trace, so nothing can show the confirmation "
             "slice is held out from it"
         )
+    _refuse_left_out(path, traces)
     return DevelopmentSet(source=f"root:{path}", traces=traces)
+
+
+def _refuse_left_out(path: Path, traces: Mapping[str, Trace]) -> None:
+    from calibrated_agent_evaluation.agentcore.audit_types import load_ingest_refusals
+
+    directory = path / "records" / "agentcore-refused"
+    if not directory.exists():
+        return
+    missing: dict[str, str] = {}
+    for refusal in load_ingest_refusals(directory, fmt="json"):
+        if refusal.source_id not in traces:
+            missing.setdefault(
+                refusal.source_id,
+                f"{refusal.source_id} ({refusal.status} from {refusal.runtime}, window "
+                f"{refusal.window_start} to {refusal.window_end})",
+            )
+    if missing:
+        listed = "; ".join(missing[s] for s in sorted(missing))
+        raise AgentCoreDevelopmentInputMissing(
+            f"the development store {path} does not hold {len(missing)} trace(s) its AgentCore "
+            f"ingest left out: {listed}. The held-out check can't compare a confirmation "
+            "question with a trace it does not hold, so the slice can't be shown to be held out. "
+            f"Their reasons are in {directory}; ingest a window that stores them (one that ends "
+            "after they did, for a trace cut off at the window's end), or pass a development "
+            "root whose ingest stored every trace"
+        )
 
 
 class ProvenanceStore:
@@ -360,8 +396,13 @@ def _check_judges(
     stores: Sequence[tuple[Path, Mapping[str, Sequence[Label]]]],
     calibration: Sequence[CalibrationRecord],
     bias: Sequence[BiasBatteryRecord],
+    record_root: Path | None = None,
 ) -> dict[str, str]:
-    """The one certified rater of every judged failure mode, or a typed refusal."""
+    """The one certified rater of every judged failure mode, or a typed refusal.
+
+    ``record_root`` is where ``calibration`` and ``bias`` were read, named in the refusal.
+    """
+    searched = f"the record root {record_root}" if record_root is not None else "the records given"
     raters: dict[str, dict[str, list[Path]]] = {}
     for store, labels in stores:
         for trace_id in sorted(labels):
@@ -394,7 +435,7 @@ def _check_judges(
     for mode in sorted(raters):
         [(rater, stores_of)] = raters[mode].items()
         judge, _, fingerprint = rater.rpartition("@")
-        where = f"failure mode {mode!r}, rater {rater}, in {stores_of[0]}"
+        where = f"failure mode {mode!r}, rater {rater}, judged in {stores_of[0]}"
         for kind, records, wanted, field_name in (
             ("calibration", calibration, "CERTIFIED", "result"),
             ("bias", bias, "CLEAR", "verdict"),
@@ -402,16 +443,25 @@ def _check_judges(
             newest = _newest(records, judge, fingerprint)
             if newest is None:
                 carried = sorted({str(r.judge_fingerprint) for r in records if r.judge_id == judge})
+                # Each step names the record root, so it writes the records this check reads.
+                into = f" --root {shlex.quote(str(record_root))}" if record_root is not None else ""
+                stage = (
+                    "calibrate --judge FILE"
+                    if kind == "calibration"
+                    else "bias --judge FILE --probes DIR --thresholds FILE"
+                )
                 raise AgentCoreUncertifiedJudge(
-                    f"{where}: no {kind} record for this judge and fingerprint"
+                    f"{where}: no {kind} record for this judge and fingerprint in {searched}"
                     + (f" (its records carry {', '.join(carried)})" if carried else "")
-                    + "; run `calibrated-agent-evaluation "
-                    + f"{'calibrate' if kind == 'calibration' else 'bias'}` first"
+                    + ". If the judge was certified in another root, load its records into this "
+                    "one: `calibrated-agent-evaluation --root OTHER dump DIR --judges-only --judge "
+                    f"FILE` there, then `calibrated-agent-evaluation{into} load DIR`. Otherwise "
+                    f"run `calibrated-agent-evaluation{into} {stage}` for it first"
                 )
             value = getattr(newest, field_name)
             if value != wanted:
                 raise AgentCoreUncertifiedJudge(
-                    f"{where}: its newest {kind} record is {value}, not {wanted}"
+                    f"{where}: its newest {kind} record in {searched} is {value}, not {wanted}"
                 )
         out[mode] = rater
     return out
@@ -430,6 +480,7 @@ def check_replay(
     prior_improves: Sequence[ImproveRecord],
     verdict_source: str,
     judge_records: tuple[Sequence[CalibrationRecord], Sequence[BiasBatteryRecord]] = ((), ()),
+    record_root: str | Path | None = None,
 ) -> ReplayCheck:
     """Check, in order, that two replay stores can decide a change, before it is evaluated.
 
@@ -441,7 +492,8 @@ def check_replay(
     6. No confirmation prompt was in an earlier re-test, and no earlier improve evaluation used
        this slice.
     7. With judge verdicts, each judged mode has one rater across both stores, with a current
-       ``CERTIFIED`` calibration record and ``CLEAR`` bias record.
+       ``CERTIFIED`` calibration record and ``CLEAR`` bias record among ``judge_records``, read
+       from ``record_root``, which the refusal names.
 
     Raises:
         AgentCoreReplayProvenanceError: Checks 1, 3 or 4.
@@ -462,8 +514,8 @@ def check_replay(
         if before_digests[trace_id] != after_digests[trace_id]:
             raise AgentCoreReplayProvenanceError(
                 f"trace {trace_id!r} asks a different prompt in the two replays (digests "
-                f"{before_digests[trace_id][:12]} and {after_digests[trace_id][:12]}), so its two "
-                "runs are not one input"
+                f"{before_digests[trace_id]} and {after_digests[trace_id]}), so its two runs are "
+                "not one input"
             )
     confirmation = {**after_digests, **before_digests}
     by_digest = {d: t for t, d in dev_digests.items()}
@@ -498,6 +550,7 @@ def check_replay(
             [(before_path, _labels_of(before_path)), (after_path, _labels_of(after_path))],
             calibration,
             bias,
+            Path(record_root) if record_root is not None else None,
         )
     return ReplayCheck(
         trace_ids=trace_ids,

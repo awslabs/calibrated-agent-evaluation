@@ -21,12 +21,16 @@ from typing import TYPE_CHECKING
 
 from calibrated_agent_evaluation.backends.base import (
     LabelBackend,
+    LabelScan,
+    LabelScanningBackend,
     ScanningBackend,
+    SkippedLabel,
     SkippedTrace,
     SourceTrace,
     TraceScan,
     TraceSource,
     TraceStoreBackend,
+    scan_labels,
     scan_traces,
 )
 from calibrated_agent_evaluation.backends.factory import (
@@ -51,11 +55,14 @@ __all__ = [
     "DEFAULT_LOCAL_ROOT",
     "DashboardSink",
     "LabelBackend",
+    "LabelScan",
+    "LabelScanningBackend",
     "LangfuseBackend",
     "LangfuseDashboardSink",
     "LocalBackend",
     "LocalDashboardSink",
     "ScanningBackend",
+    "SkippedLabel",
     "SkippedTrace",
     "SourceTrace",
     "TraceScan",
@@ -63,6 +70,7 @@ __all__ = [
     "TraceStoreBackend",
     "backend_session",
     "get_backend",
+    "scan_labels",
     "scan_traces",
 ]
 

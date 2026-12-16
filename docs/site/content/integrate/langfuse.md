@@ -46,7 +46,14 @@ refused, and a trace that cannot be read at all is reported
 as skipped while the rest of the project still comes in. The command exits 1 if anything was
 refused or skipped.
 
-Traces the library itself stored in Langfuse come back exactly as they were written.
+Traces the library itself stored in Langfuse come back exactly as they were written, and so do
+their labels: the human, judge and scorer verdicts on each ingested trace are copied into the store
+beside it. A label the store already holds is not written again, so ingesting the project twice
+adds nothing, and the summary line counts the labels copied. A dry run copies none, and a refused
+trace's labels stay in Langfuse with it. A label whose Langfuse score can't be read, such as one
+whose envelope was damaged, stays in Langfuse too: a `[label not copied]` line names its trace and
+why, the traces and the other labels come in, and the command exits 1. When Langfuse can't be read
+for the labels at all, the ingest stops with nothing stored; run it again once Langfuse answers.
 
 ## Use Langfuse as the store
 
@@ -61,6 +68,15 @@ calibrated-agent-evaluation --backend langfuse run --ci               # gate ove
 An unreachable host fails at once with an error that names the host, before any command reads an
 empty result from it. Langfuse writes are asynchronous; a command waits for each write to become readable before the
 next command depends on it.
+
+The library keeps each trace, span and label in Langfuse metadata as one string,
+`calibrated-agent-evaluation-json:` followed by its JSON, and the Langfuse UI shows it as that
+string. Langfuse parses a metadata value that is plain JSON and returns a whole-number float, such
+as an `amount_usd` of `149.0`, as `149`. The prefix keeps the value as written, so a trace read
+from Langfuse hashes, prompts and replays the same as the local copy. Traces and labels that an
+earlier version stored still read, with such numbers as integers. Put a trace again to store it
+exactly. Such a label still matches the label you wrote: retracting it with `149.0` removes it,
+and putting it again replaces it with one that holds `149.0`.
 
 From Python:
 

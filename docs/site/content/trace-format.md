@@ -19,6 +19,12 @@ input and output, no spans.
 Every artifact (traces, labels, scores, records) round-trips to plain CSV and JSON through
 `calibrated-agent-evaluation dump` and `calibrated-agent-evaluation load`.
 
+Both work on the local store only. The Langfuse store can't list every trace and label it holds,
+so `dump` and `load` refuse `--backend langfuse`. To export traces kept in Langfuse, copy them into
+a local store with `calibrated-agent-evaluation ingest --from-langfuse PROJECT` and dump that. A
+judges-only dump (`dump --judges-only`) and its load carry only the local root's records, so they
+work with either backend.
+
 `dump` writes `dump-manifest.json` after every other file. It lists each data file the dump wrote
 with its record count and sha256. `load` stops, having read nothing, when a directory does not match
 its manifest: a dump that was interrupted (no manifest), a file changed after the dump or left by

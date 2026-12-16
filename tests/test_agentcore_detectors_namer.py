@@ -30,6 +30,7 @@ from strands.types.exceptions import ContextWindowOverflowException
 
 from _detector_fakes import ScriptedModel, spy_connections, unset_aws_env
 from _helpers import load_corpus_labels, make_label
+from calibrated_agent_evaluation.agentcore.detectors import namer as namer_module
 from calibrated_agent_evaluation.agentcore.detectors._payload import PayloadPickError
 from calibrated_agent_evaluation.agentcore.detectors.models import detector_bedrock_model
 from calibrated_agent_evaluation.agentcore.detectors.namer import DetectorDraftNamer
@@ -39,7 +40,10 @@ from calibrated_agent_evaluation.agentcore.errors import (
     DetectorCallError,
     DetectorCallLimitExceeded,
     DetectorConfigError,
+    DetectorOutputCutOff,
+    DetectorOutputError,
     DraftNamingError,
+    DraftNamingTooLarge,
 )
 from calibrated_agent_evaluation.cluster import (
     build_draft,
@@ -242,6 +246,96 @@ def test_a_bad_namer_response_is_refused_and_no_draft_is_built(
     assert namer.results == []
 
 
+RECORD_AGAIN = (
+    "in record mode (cassette_mode='record', or CALIBRATED_AGENT_EVALUATION_CASSETTE_MODE=record)"
+)
+
+
+@pytest.mark.parametrize(
+    "rejected",
+    [
+        pytest.param(lambda names: "not json", id="no-array"),
+        pytest.param(lambda names: _answer(names[0]), id="too-few-names"),
+        pytest.param(lambda names: _answer(names[0], "made-up-category"), id="an-unknown-name"),
+    ],
+)
+def test_a_rejected_namer_answer_in_a_cassette_says_it_is_cached_and_how_to_record_it_again(
+    tmp_path: Path, vocabulary: FailureVocabulary, rejected: Callable[[tuple[str, ...]], str]
+) -> None:
+    path = tmp_path / "namer.cassette.json"
+    names = vocabulary.names()
+    clusters = [["the agent refunded twice"], ["the agent invented an order"]]
+    scripted = ScriptedModel([rejected(names), _answer(names[0], names[1])])
+    first = _namer(scripted, vocabulary, cassette_path=path, cassette_mode=Mode.AUTO)
+
+    with pytest.raises(DraftNamingError) as refused:
+        first.name_clusters(clusters)
+    message = str(refused.value)
+    assert f"this answer is cached in the cassette {path}" in message
+    assert f"name the clusters again {RECORD_AGAIN} to ask the model again" in message
+
+    # In auto mode the cassette replays the answer, the same namer's and a fresh one's.
+    with pytest.raises(DraftNamingError):
+        first.name_clusters(clusters)
+    unasked = ScriptedModel([_answer(names[0], names[1])])
+    with pytest.raises(DraftNamingError):
+        _namer(unasked, vocabulary, cassette_path=path, cassette_mode=Mode.AUTO).name_clusters(
+            clusters
+        )
+    assert (len(scripted.calls), unasked.calls) == (1, [])
+
+    # Following the advice asks the model again, and its answer replaces the cached one.
+    asked = ScriptedModel([_answer(names[0], names[1])])
+    recorder = _namer(asked, vocabulary, cassette_path=path, cassette_mode=Mode.RECORD)
+    assert recorder.name_clusters(clusters) == [names[0], names[1]]
+    assert len(asked.calls) == 1
+    replayer = _namer(
+        ScriptedModel([]), vocabulary, cassette_path=path, cassette_mode=Mode.AUTO, max_live_calls=0
+    )
+    assert replayer.name_clusters(clusters) == [names[0], names[1]]
+    assert len(_cassette_entries(path)) == 1
+
+
+def test_a_rejected_namer_answer_without_a_cassette_says_to_name_the_clusters_again(
+    vocabulary: FailureVocabulary,
+) -> None:
+    namer = _namer(ScriptedModel(["not json"]), vocabulary)
+
+    with pytest.raises(DraftNamingError) as refused:
+        namer.name_clusters([["the agent refunded twice"]])
+
+    assert str(refused.value).endswith("No draft names were made: name the clusters again")
+
+
+@pytest.mark.parametrize(
+    "response",
+    [
+        pytest.param(
+            lambda names: f'["{names[0]}", "{names[1]}", "{names[2][:9]}',
+            id="cut-off-inside-the-array",
+        ),
+        pytest.param(lambda names: _answer(*names[:3]), id="cut-off-after-a-whole-array"),
+    ],
+)
+def test_a_namer_reply_cut_off_at_max_tokens_is_reported_as_cut_off(
+    vocabulary: FailureVocabulary, response: Callable[[tuple[str, ...]], str]
+) -> None:
+    scripted = ScriptedModel([response(vocabulary.names())], stop_reason="max_tokens")
+    namer = _namer(scripted, vocabulary)
+
+    with pytest.raises(DetectorOutputCutOff) as refused:
+        namer.name_clusters([["one"], ["two"], ["three"]])
+
+    message = str(refused.value)
+    assert isinstance(refused.value, DetectorOutputError)
+    assert "for 3 clusters was cut off at the model's output limit" in message
+    assert "detector_bedrock_model(model_id, max_tokens=...)" in message
+    assert "pass fewer clusters" in message
+    assert "cannot be read as cluster names" not in message
+    assert len(scripted.calls) == 1
+    assert namer.results == []
+
+
 def test_a_wrapped_name_array_parses_like_a_bare_one(vocabulary: FailureVocabulary) -> None:
     names = vocabulary.names()[2:5]
     bare = _answer(*names)
@@ -346,18 +440,12 @@ def _failing_runtime_model(
     return _namer(ScriptedModel([secret]), vocabulary)
 
 
-def _context_overflow_model(
+def _configuration_error_model(
     tmp_path: Path, vocabulary: FailureVocabulary, clusters: list[list[str]]
 ) -> DetectorDraftNamer:
-    overflow = ContextWindowOverflowException("the request is over the model's input limit")
-    return _namer(ScriptedModel([overflow]), vocabulary)
-
-
-def _too_long_message_model(
-    tmp_path: Path, vocabulary: FailureVocabulary, clusters: list[list[str]]
-) -> DetectorDraftNamer:
-    too_long = RuntimeError("Input is too long for requested model; max_tokens exceeded")
-    return _namer(ScriptedModel([too_long]), vocabulary)
+    # About the output setting, not the prompt's size, though it names max_tokens.
+    refused = RuntimeError("ValidationException: max_tokens: 64000 > 32000, the most allowed")
+    return _namer(ScriptedModel([refused]), vocabulary)
 
 
 def _replay_miss(
@@ -395,11 +483,7 @@ def _replay_under_another_model(
     ("build", "cause_type"),
     [
         pytest.param(_failing_runtime_model, RuntimeError, id="model-raises"),
-        # Only a detection reads an overflow as "too large"; a naming call reports the failure.
-        pytest.param(
-            _context_overflow_model, ContextWindowOverflowException, id="model-context-overflow"
-        ),
-        pytest.param(_too_long_message_model, RuntimeError, id="model-says-too-long"),
+        pytest.param(_configuration_error_model, RuntimeError, id="model-names-max-tokens"),
         pytest.param(_replay_miss, CassetteMiss, id="cassette-miss"),
         pytest.param(_replay_under_another_model, CassetteModelMismatch, id="other-model"),
     ],
@@ -422,6 +506,102 @@ def test_namer_model_and_cassette_failures_become_detector_call_errors(
     assert critique not in message
     assert vocabulary.entries[0].definition not in message
     assert "ASIAEXAMPLESECRET0042" not in message
+
+
+def _wordy_clusters(count: int, *, critiques: int = 10) -> list[list[str]]:
+    """``count`` clusters of long critiques, numbered so no two are alike."""
+    return [
+        [f"cluster {c} critique {i}: " + "the agent went wrong " * 50 for i in range(critiques)]
+        for c in range(count)
+    ]
+
+
+def test_a_namer_prompt_over_the_size_check_is_refused_before_any_call(
+    vocabulary: FailureVocabulary,
+) -> None:
+    # Sixty clusters of ten critiques of about a thousand characters each: over 600,000
+    # characters, past the library's estimate of 170,000 tokens at three characters a token.
+    clusters = _wordy_clusters(60)
+    scripted = ScriptedModel([_answer(*[vocabulary.names()[0]] * 60)])
+    namer = _namer(scripted, vocabulary)
+
+    with pytest.raises(DraftNamingTooLarge) as refused:
+        namer.name_clusters(clusters)
+
+    message = str(refused.value)
+    assert "the namer's prompt for 60 clusters" in message
+    assert "max_critiques_per_cluster=10" in message
+    assert "nothing was sent" in message
+    assert clusters[0][0] not in message
+    assert scripted.calls == []
+    assert namer.results == []
+
+    # Following the advice: one critique of each makes the same clusters fit in one call.
+    fewer = _namer(scripted, vocabulary, max_critiques_per_cluster=1)
+    assert fewer.name_clusters(clusters) == [
+        vocabulary.names()[0],
+        *(f"{vocabulary.names()[0]} #{n}" for n in range(2, 61)),
+    ]
+    assert len(scripted.calls) == 1
+
+
+@pytest.mark.parametrize(
+    "overflow",
+    [
+        pytest.param(
+            ContextWindowOverflowException("the request is over the model's input limit"),
+            id="context-window-overflow",
+        ),
+        pytest.param(
+            RuntimeError(
+                "validationException: This model's maximum context length is 8192 tokens. "
+                "Please reduce the length of the prompt"
+            ),
+            id="context-length-message",
+        ),
+        pytest.param(
+            RuntimeError("Input is too long for requested model"), id="too-long-input-message"
+        ),
+    ],
+)
+def test_a_namer_overflow_is_a_typed_too_large_error(
+    vocabulary: FailureVocabulary, overflow: Exception
+) -> None:
+    clusters = _wordy_clusters(3, critiques=4)
+    scripted = ScriptedModel([overflow])
+    namer = _namer(scripted, vocabulary, max_critiques_per_cluster=4)
+
+    with pytest.raises(DraftNamingTooLarge) as refused:
+        namer.name_clusters(clusters)
+
+    message = str(refused.value)
+    assert refused.value.__cause__ is overflow
+    assert "the namer's prompt for 3 clusters" in message
+    assert "max_critiques_per_cluster=4" in message
+    assert f"refused by the model as over its input limit ({type(overflow).__name__})" in message
+    assert clusters[0][0] not in message
+    assert len(scripted.calls) == 1
+    assert namer.results == []
+
+
+def test_a_failure_while_the_namer_prompt_is_sized_says_no_call_was_made(
+    vocabulary: FailureVocabulary, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    broken = ValueError("the token estimate broke")
+
+    def raises(*_args: Any, **_kwargs: Any) -> bool:
+        raise broken
+
+    monkeypatch.setattr(namer_module, "would_exceed_context", raises)
+    scripted = ScriptedModel([_answer(vocabulary.names()[0])])
+
+    with pytest.raises(DetectorCallError) as refused:
+        _namer(scripted, vocabulary).name_clusters([["the agent refunded twice"]])
+
+    assert refused.value.__cause__ is broken
+    assert "estimating the size of the namer's prompt failed (ValueError)" in str(refused.value)
+    assert "no model call was made" in str(refused.value)
+    assert scripted.calls == []
 
 
 _Unusable = tuple[dict[str, Any], dict[str, Any]]
@@ -460,6 +640,10 @@ def _replay_variable_without_cassette(tmp_path: Path, monkeypatch: pytest.Monkey
     return {"model_id": "m-1"}, {}
 
 
+def _object_in_the_config(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> _Unusable:
+    return {"model_id": "m-1", "client": object()}, {}
+
+
 @pytest.mark.parametrize(
     ("unusable", "problem"),
     [
@@ -475,6 +659,9 @@ def _replay_variable_without_cassette(tmp_path: Path, monkeypatch: pytest.Monkey
             _replay_variable_without_cassette,
             "no cassette_path",
             id="replay-variable-without-cassette",
+        ),
+        pytest.param(
+            _object_in_the_config, "cannot be recorded as JSON", id="config-value-not-json"
         ),
     ],
 )

@@ -25,6 +25,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+from calibrated_agent_evaluation._model import replace
 from calibrated_agent_evaluation._provenance import ProvenanceStamp
 from calibrated_agent_evaluation._recordstore import atomic_write_text
 from calibrated_agent_evaluation.agentcore.audit_types import (
@@ -55,7 +56,7 @@ from calibrated_agent_evaluation.review.record import (
     ProposedModeRecord,
 )
 from calibrated_agent_evaluation.run.judge_check import JudgeCheckRecord
-from calibrated_agent_evaluation.run.report import ModeKey, RunRecord
+from calibrated_agent_evaluation.run.report import ModeGate, ModeKey, RunRecord
 from calibrated_agent_evaluation.schema.errors import CalibratedAgentEvaluationDataError
 from calibrated_agent_evaluation.subjective.store import PreferenceRecord
 
@@ -236,7 +237,37 @@ def _run_rows(r: RunRecord) -> list[Estimate]:
             )
             for name, iv in deltas
         )
+    rows.extend(_gate_row(gm, provenance=r.provenance, source=src) for gm in r.gate_modes)
     return rows
+
+
+# The run gate's bound: the one-sided 95% Wilson lower bound on a mode's pass rate.
+_GATE_LEVEL = 0.95
+
+
+def _gate_row(gm: ModeGate, *, provenance: ProvenanceStamp, source: str) -> Estimate:
+    """One gated mode as a row: its pass rate, the lower bound the gate compared, and the bar.
+
+    The bar is that mode's own threshold (a per-mode override, or the run's default), so the row's
+    ``thresholds`` carry it rather than only the run's default.
+    """
+    stamp = replace(provenance, thresholds={**provenance.thresholds, "gate": gm.threshold})
+    return Estimate(
+        estimand="gate_pass_rate",
+        slice=_mode_label(gm.mode),
+        point=(gm.n_total - gm.n_fail) / gm.n_total,
+        lo=gm.lower_bound,
+        hi=1.0,
+        level=_GATE_LEVEL,
+        sided="lower",
+        method=METHOD_WILSON,
+        n=gm.n_total,
+        n_resamples=None,
+        seed=None,
+        refusal_reason=None,
+        provenance=stamp,
+        source=source,
+    )
 
 
 def _improve_rows(r: ImproveRecord) -> list[Estimate]:

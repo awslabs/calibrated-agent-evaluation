@@ -88,6 +88,25 @@ opt-in:
 
 The variables are listed under [Environment variables](#environment-variables).
 
+### Recording AgentCore span reads
+
+The AgentCore reader tests build their spans with helpers. `scripts/record_agentcore_spans.py`
+records the real reads those spans stand for, from a test account, into `fixtures/raw/agentcore/`:
+a window of a runtime's spans from `aws/spans` and from the runtime's own log group
+(`spans split`, `spans unified` or `spans multi-agent`, checked against the layout it names), or an
+A/B test with its arms' bundle versions (`abtest`). It makes read-only calls only, replaces
+account ids, access key ids and AWS-internal hosts, and refuses a file that would still hold the
+account id or a credential. It writes nothing without `--write`, so run it once without to see
+what it would write:
+
+```bash
+uv run --all-extras python scripts/record_agentcore_spans.py spans unified \
+    --runtime NAME.ENDPOINT --since 2026-11-20T10:00:00+00:00 --until 2026-11-20T10:15:00+00:00
+```
+
+Message content, prompts and bundle configurations are kept as recorded, so read a recording
+before you commit it, and say where it came from in a `PROVENANCE.md` beside it.
+
 ## The checks
 
 Run the full local gate before opening a pull request:
@@ -105,7 +124,7 @@ Individually:
 | `just fix`       | Ruff autofix + format                                    |
 | `just typecheck` | Pyright (standard mode)                                  |
 | `just fmt-check` | Ruff format check, no changes                            |
-| `just license-scan` | fail on any copyleft node in the resolved tree        |
+| `just license-scan` | fail on any unreviewed copyleft node in the resolved tree |
 | `just no-ids`    | fail on a requirement or ticket id in code, tests, scripts, corpus, fixture prose, skills or config |
 | `just matrix`    | the full test matrix across Python 3.11–3.14 (nox)       |
 | `just test-extras` | install each extra alone from the built wheel and import what it enables |
@@ -183,10 +202,16 @@ license such as MIT, BSD or Apache-2.0. Copyleft licenses (GPL, LGPL, AGPL) are 
 anywhere in the shipped tree. A weak-copyleft dependency (MPL, EPL, CDDL) or one with no declared
 license needs a review entry in `scripts/license_scan.py` (`REVIEWED_WEAK_COPYLEFT` or
 `REVIEWED_UNKNOWN`) naming the license string and why it is acceptable; certifi and tqdm, both
-MPL-2.0 and used unmodified, are the reviewed weak-copyleft entries today. Two checks enforce this:
+MPL-2.0 and used unmodified, are the reviewed weak-copyleft entries today.
+
+One exception to the copyleft rule is reviewed: scipy's wheels bundle the GCC runtime (libgfortran,
+libgcc, GPL-3.0-or-later with the GCC Runtime Library Exception, which allows its use from non-GPL
+software) and libquadmath (LGPL-2.1-or-later), unmodified, as separate shared libraries.
+`REVIEWED_BUNDLED_COPYLEFT` accepts scipy only when every copyleft mention in its license text is
+one of those bundled sections; any other copyleft text fails. Two checks enforce these rules:
 
 - `just license-scan` resolves the default install and each extra and fails on any copyleft
-  node, or any unreviewed weak-copyleft or unknown-license node. It runs in `just check`, and in
+  node outside that review, or any unreviewed weak-copyleft or unknown-license node. It runs in `just check`, and in
   the pre-commit hook whenever `pyproject.toml` or `uv.lock` changes.
 - The dependency review workflow checks the dependency changes in every pull request.
 
@@ -224,6 +249,9 @@ uses only as the name of an auth token (`CALIBRATED_AGENT_EVALUATION_TOKEN`, `CA
 | `CALIBRATED_AGENT_EVALUATION_READ_WAIT_SECONDS` | CLI | How long a command waits for earlier Langfuse writes to become readable (default 30). |
 | `CALIBRATED_AGENT_EVALUATION_CASSETTE_MODE` | package, corpus | `replay`, `record` or `auto` for model-call cassettes. |
 | `CALIBRATED_AGENT_EVALUATION_AGENTCORE_MAX_BILLED_CALLS` | package | Cap on billed AgentCore calls in one process. |
+| `CALIBRATED_AGENT_EVALUATION_AGENTCORE_MAX_RUN_SECONDS` | package | The longest an agent run lasts (default 900): an AgentCore window read reaches this far back before `--since`. |
+| `CALIBRATED_AGENT_EVALUATION_AGENTCORE_SCORE_WAIT_SECONDS` | package | How long after `--until` AgentCore evaluator results can still land (default 1200); `ingest --with-scores` reads results that far past the window. |
+| `CALIBRATED_AGENT_EVALUATION_AGENTCORE_SETTLE_SECONDS` | package | Seconds after a window's end before an AgentCore window read (default 300); a read sooner than 300 seconds after the end is read again until it settles. |
 | `CALIBRATED_AGENT_EVALUATION_BEDROCK_MODEL_ID` | corpus, flagship script, live tests | Bare Bedrock model id for live runs (default `global.anthropic.claude-sonnet-4-6`). Inspect callers add the `bedrock/` prefix themselves; an id that already has it is refused, and the retired `CALIBRATED_AGENT_EVALUATION_BEDROCK_MODEL` is refused rather than ignored. |
 | `CALIBRATED_AGENT_EVALUATION_JUDGE_LIVE` | live tests | `1` runs the live judge test. |
 | `CALIBRATED_AGENT_EVALUATION_DETECTOR_LIVE` | live tests | `1` runs the live failure-detector test, one billed Bedrock call through `AWS_PROFILE` (`tests/integration/test_detectors_live.py`). |

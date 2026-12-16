@@ -73,6 +73,14 @@ h4 { font-size: 1rem; margin: 1rem 0 .35rem; color: var(--hd-muted); }
 .hd-tools { list-style: none; margin: .25rem 0; padding-left: .5rem; }
 .hd-tool { margin: .25rem 0; }
 
+/* A simulated conversation: one box per message, the agent's indented from the customer's. */
+.hd-dialogue { list-style: none; margin: 0 0 .75rem; padding: 0; }
+.hd-message { border: 1px solid var(--hd-border); border-radius: 6px; padding: .45rem .65rem;
+  margin: .35rem 0; }
+.hd-message.hd-agent { margin-left: 1.5rem; background: var(--hd-code-bg); }
+.hd-message-head { font-size: .85rem; color: var(--hd-muted); }
+.hd-message-text { white-space: pre-wrap; word-break: break-word; }
+
 /* Labeling form: critique is the prominent, primary input.
  * Pinned to the bottom of the window, but capped at 40% of its height with its own scroll. A crew
  * trace's form (critique, verdict, four attribution fields, expected output) is about 700px tall,
@@ -116,6 +124,8 @@ h4 { font-size: 1rem; margin: 1rem 0 .35rem; color: var(--hd-muted); }
   padding: .6rem .8rem; margin-bottom: .75rem; }
 .hd-notice { background: #fff4f5; border: 1px solid #f3c0c8; color: #8a1f2d;
   border-radius: 6px; padding: .6rem .8rem; margin-bottom: .75rem; }
+.hd-saved { background: #effaf3; border: 1px solid #b7e4c7; color: #1b6b3a;
+  border-radius: 6px; padding: .4rem .8rem; margin-bottom: .75rem; font-size: .875rem; }
 
 /* Completion state. */
 .hd-complete { text-align: center; padding: 3rem 1rem; color: var(--hd-muted); }

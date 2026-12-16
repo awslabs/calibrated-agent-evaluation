@@ -74,6 +74,49 @@ def test_pull_refuses_unsupported_schemas() -> None:
     account.done()
 
 
+def _simulated_slice() -> DatasetSlice:
+    return DatasetSlice(
+        form="simulated",
+        scenarios=[
+            SimulatedScenario(
+                scenario_id="angry-late-refund",
+                actor_profile=ActorProfile(
+                    context="Order A-7781 arrived 51 days ago", goal="Get a refund"
+                ),
+                input="Where is my refund?!",
+                max_turns=6,
+                assertions=["Agent explains the 30-day return window"],
+            )
+        ],
+    )
+
+
+@pytest.mark.parametrize(
+    "original", [a_slice(2), _simulated_slice()], ids=["predefined", "simulated"]
+)
+def test_a_version_whose_schema_agentcore_leaves_out_is_read_from_its_examples(original) -> None:
+    # Seen live: GetDataset and the ListDatasets summary can carry no schemaType at all.
+    account = Account().without_schema_type().get(version="1")
+    account.examples(listed([encode_example(s) for s in original.scenarios]), version="1")
+    account.versions(1)
+
+    pulled = pull(account.clients, DATASET_ID, "1")
+
+    assert pulled.form == original.form
+    assert pulled.scenarios == original.scenarios
+    account.done()
+
+
+def test_examples_of_neither_schema_are_refused_when_agentcore_leaves_the_schema_out() -> None:
+    account = Account().without_schema_type().get(version="1")
+    account.examples(
+        listed([{"scenario_id": "x", "prompt": "a field neither form has"}]), version="1"
+    )
+
+    with pytest.raises(DatasetSchemaUnsupported, match="reported no schema type.*fit neither"):
+        pull(account.clients, DATASET_ID, "1")
+
+
 def test_missing_or_deleted_versions_are_named() -> None:
     captured = json.loads((CAPTURED / "get_dataset_missing_version_error.json").read_text())
     error = captured["Error"]

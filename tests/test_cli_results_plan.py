@@ -88,6 +88,22 @@ def test_results_with_no_records_is_refused(tmp_path, capsys):
     assert not out.exists()
 
 
+def test_results_over_a_run_record_whose_gated_mode_has_no_verdicts_is_refused(tmp_path, capsys):
+    from test_results_table import _gated_run, _refund_gate
+
+    root = tmp_path / "root"
+    damaged_gate = _refund_gate().model_copy(update={"n_total": 0, "n_fail": 0})
+    record = _gated_run(_refund_gate()).model_copy(update={"gate_modes": (damaged_gate,)})
+    append_records(root, "run", [record])
+    out = tmp_path / "results.csv"
+
+    assert main(["--root", str(root), "results", "--out", str(out)]) == EXIT_DOMAIN_ERROR
+    err = capsys.readouterr().err
+    assert "RunRecord(run_id='r-scorer') gate_modes" in err
+    assert "has n_total=0" in err
+    assert not out.exists()
+
+
 def test_results_into_a_directory_is_refused(tmp_path, capsys):
     root = tmp_path / "root"
     store_calibration(root, certified_calibration())

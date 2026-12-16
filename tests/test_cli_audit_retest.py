@@ -219,6 +219,42 @@ def test_audit_retest_reads_the_run_manifest_the_executor_leaves_in_a_replay_roo
     )
 
 
+def test_dump_then_load_of_an_executor_replay_root_retests_to_the_same_decision(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from _helpers import parity_sha256
+
+    h1 = _H1(tmp_path)
+    as_run_manifest(h1.before)
+    as_run_manifest(h1.after)
+    here = _ab_root(tmp_path, monkeypatch, "here")
+    assert _retest(here, h1.args(), "--verdicts", "human") == EXIT_OK
+
+    moved: list[Path] = []
+    for side, replay in (("before", h1.before), ("after", h1.after)):
+        dumped, reloaded = tmp_path / f"{side}-dump", tmp_path / f"{side}-reloaded"
+        assert main(["--root", str(replay), "dump", str(dumped)]) == EXIT_OK
+        assert main(["--root", str(reloaded), "load", str(dumped)]) == EXIT_OK
+        assert not (reloaded / "records" / "agentcore-run-provenance").exists()
+        moved.append(reloaded)
+    there = _ab_root(tmp_path, monkeypatch, "there")
+    assert _retest(there, _args(moved[0], moved[1], h1), "--verdicts", "human") == EXIT_OK
+
+    def decision(root: Path) -> list[Any]:
+        [improve] = _improves(root)
+        [audit] = _audits(root)
+        return [
+            improve.verdict,
+            improve.paired,
+            improve.panel,
+            audit.before_provenance_sha256,
+            audit.after_provenance_sha256,
+            audit.confirmation_prompt_digests,
+        ]
+
+    assert parity_sha256(decision(there)) == parity_sha256(decision(here))
+
+
 def test_a_failed_audit_write_names_the_stored_improve_record_and_the_decided_slice(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
@@ -300,6 +336,74 @@ def test_audit_retest_reaches_the_same_verdict_as_improve_evaluate(
     assert via_audit.schema_version == via_improve.schema_version == IMPROVE_SCHEMA_VERSION
 
 
+def _through_langfuse(replay: Path, dest: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    """``replay``'s traces and labels written to a Langfuse project, then ingested into ``dest``.
+
+    The project is the real Langfuse backend over the stub client, which hands metadata back the
+    way the server does. The run provenance is a record of the local root, not a Langfuse object,
+    so it is carried across as a record.
+    """
+    from types import SimpleNamespace
+    from typing import cast
+
+    import calibrated_agent_evaluation.cli.backends as cli_backends
+    from calibrated_agent_evaluation.backends.langfuse import LangfuseBackend, LangfuseLike
+    from calibrated_agent_evaluation.backends.local import LocalBackend
+    from test_backends_langfuse import StubLangfuseClient
+
+    client = StubLangfuseClient()
+    client.api.projects = SimpleNamespace(  # type: ignore[attr-defined]
+        get=lambda: SimpleNamespace(data=[SimpleNamespace(id="proj", name="replay")])
+    )
+    project = LangfuseBackend(cast("LangfuseLike", client))
+    with LocalBackend(root=replay) as local:
+        for trace in local.query():
+            project.put_trace(trace)
+            for label in local.get_scores(trace.trace_id):
+                project.put_score(label)
+    real = cli_backends.backend_from_flag
+    monkeypatch.setattr(
+        cli_backends,
+        "backend_from_flag",
+        lambda flag, **kw: project if flag == "langfuse" else real(flag, **kw),
+    )
+    monkeypatch.setenv("LANGFUSE_PUBLIC_KEY", "pk-test")
+    assert main(["--root", str(dest), "ingest", "--from-langfuse", "replay"]) == EXIT_OK
+    kind = "agentcore-run-provenance"
+    append_records(dest, kind, load_records_of(replay, kind))
+    return dest
+
+
+def test_retest_over_roots_ingested_from_langfuse_reaches_the_local_decision(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from _helpers import parity_sha256
+
+    h1 = _H1(tmp_path)
+    local_root = _ab_root(tmp_path, monkeypatch, "local-records")
+    assert _retest(local_root, h1.args(), "--verdicts", "human") == EXIT_OK
+
+    before = _through_langfuse(h1.before, tmp_path / "lf-before", monkeypatch)
+    after = _through_langfuse(h1.after, tmp_path / "lf-after", monkeypatch)
+    lf_root = _ab_root(tmp_path, monkeypatch, "langfuse-records")
+    assert _retest(lf_root, _args(before, after, h1), "--verdicts", "human") == EXIT_OK
+
+    def decision(root: Path) -> dict[str, Any]:
+        [improve] = _improves(root)
+        [audit] = _audits(root)
+        return {
+            "verdict": improve.verdict,
+            "paired": improve.paired,
+            "panel": improve.panel,
+            "slice": improve.confirmation_slice_id,
+            "provenance": (audit.before_provenance_sha256, audit.after_provenance_sha256),
+            "digests": audit.confirmation_prompt_digests,
+            "raters": (audit.target_rater, audit.guard_modes, audit.unguarded_modes),
+        }
+
+    assert parity_sha256(decision(lf_root)) == parity_sha256(decision(local_root))
+
+
 def test_an_improve_refusal_leaves_no_audit_record(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
@@ -344,6 +448,86 @@ def test_an_ab_retest_needs_a_development_root_that_holds_traces(
     assert _audits(root) == []
 
 
+class _LateWindow:
+    """An AgentCore window read holding one trace, delivered as the outcome-only copy or whole."""
+
+    rekeyed: tuple[tuple[str, str], ...] = ()
+
+    def __init__(self, *, whole: bool) -> None:
+        self.whole = whole
+
+    def pull(self) -> Any:
+        from calibrated_agent_evaluation.backends.base import SourceTrace
+        from calibrated_agent_evaluation.schema.types import Span, Trace
+
+        question = {"question": "Which regions grew fastest last quarter?"}
+        spans = [
+            Span(
+                span_id="sp-1",
+                trace_id="late-1",
+                agent="nl_sql_agent",
+                role="specialist",
+                parent=None,
+                seq=0,
+                status="completed",
+                input=question,
+                output={"answer": "EMEA"},
+            )
+        ]
+        yield SourceTrace(
+            source_id="late-1",
+            trace=Trace(
+                trace_id="late-1",
+                frame="production-representative",
+                ownership="owned" if self.whole else "probed",
+                input=question,
+                output={"answer": "EMEA"},
+                taxonomy_cell={"feature": "analytics"},
+                spans=spans if self.whole else [],
+            ),
+        )
+
+    def read_scores(self) -> Any:
+        return iter(())
+
+
+def _ingest_window(root: Path, monkeypatch: pytest.MonkeyPatch, *, whole: bool) -> int:
+    import calibrated_agent_evaluation.agentcore as agentcore
+
+    monkeypatch.setattr(agentcore, "agentcore_source", lambda _c, _cfg: _LateWindow(whole=whole))
+    window = ["--since", "2026-10-30T09:00:00+00:00", "--until", "2026-10-30T10:00:00+00:00"]
+    source = ["--source", "agentcore", "--runtime", "fixture-runtime", *window]
+    return main(["--root", str(root), "ingest", *source, "--require-owned"])
+
+
+def test_a_development_root_whose_ingest_refused_traces_is_refused(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    root = _ab_root(tmp_path, monkeypatch)
+    h1 = _H1(tmp_path)
+    capsys.readouterr()
+
+    assert _ingest_window(h1.development, monkeypatch, whole=False) == EXIT_DOMAIN_ERROR
+    out = capsys.readouterr()
+    assert "[REFUSED] agentcore:late-1" in out.err
+    assert "[recorded] the 1 trace(s) left out" in out.err
+
+    assert _retest(root, h1.args(), "--verdicts", "human") == EXIT_DOMAIN_ERROR
+    err = capsys.readouterr().err
+    assert "AgentCoreDevelopmentInputMissing" in err
+    assert "does not hold 1 trace(s) its AgentCore ingest left out" in err
+    assert "late-1 (refused from fixture-runtime, window 2026-10-30T09:00:00+00:00" in err
+    assert str(h1.development / "records" / "agentcore-refused") in err
+    assert _improves(root) == []
+    assert _audits(root) == []
+
+    # A later ingest that stores the trace leaves nothing out of the development set.
+    assert _ingest_window(h1.development, monkeypatch, whole=True) == EXIT_OK
+    assert _retest(root, h1.args(), "--verdicts", "human") == EXIT_OK
+    [audit] = _audits(root)
+    assert audit.development_digest_count == 11
+
+
 @pytest.mark.parametrize(
     ("frozen", "order"),
     [
@@ -367,6 +551,44 @@ def test_the_pre_registration_order_is_recorded_not_enforced_for_ab_tests(
         audit.prereg_order["ab_test_started_at"],
         audit.prereg_order["analysis_timestamp"],
     ) == order
+
+
+def test_a_retest_on_an_arms_read_with_no_assigned_trace_is_refused(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    from calibrated_agent_evaluation.agentcore.arms import read_arms
+
+    root = _ab_root(tmp_path, monkeypatch)
+    # A required bundle value no trace carries: the read assigns none and refuses the rest.
+    empty = read_arms(
+        Double(deliver(MAIN)),
+        ab_test_arn=AB_TEST_ARN,
+        runtime="fixture-runtime",
+        window=Window(),
+        bundle_versions=VERSIONS,
+        applied_bundle_attribute="config.bundle_version",
+        applied_bundle_require=[("config.source", "no-such-source")],
+    )
+    append_records(root, "agentcore-arms", list(empty.assignments))
+    h1 = _H1(tmp_path)
+    capsys.readouterr()
+
+    args = [*h1.args(), "--arms-read", empty.read_id]
+    assert _retest(root, args, "--verdicts", "human") == EXIT_DOMAIN_ERROR
+
+    err = capsys.readouterr().err
+    assert "AgentCoreArmsMissing" in err
+    assert f"arms read {empty.read_id}" in err
+    assert f"assigned no trace to either arm: {empty.counts['refused']} refused" in err
+    assert "--arms-read" in err
+    assert _improves(root) == []
+    assert _audits(root) == []
+    assert not list((root / "records" / "agentcore-audit").glob("development/*.txt"))
+
+    # The read that assigns traces still re-tests.
+    [stored] = {a.read_id for a in load_records_of(root, "agentcore-arms")} - {empty.read_id}
+    args = [*h1.args(), "--arms-read", stored]
+    assert _retest(root, args, "--verdicts", "human") == EXIT_OK
 
 
 def test_a_target_variant_test_cannot_be_retested(
@@ -610,6 +832,11 @@ def test_judge_verdicts_need_the_records_calibrated_agent_evaluation_judge_admit
         assert GUARD in err
         assert GUARD_JUDGE in err
         assert expected in err
+        # The records are looked for in the record root, not in the store the verdict is in.
+        assert f"in the record root {case_root}" in err
+        if expected == "no bias record":
+            step = f"calibrated-agent-evaluation --root {case_root} bias --judge FILE --probes DIR"
+            assert step in " ".join(err.split())
         assert _improves(case_root) == []
         assert _audits(case_root) == []
 
@@ -652,6 +879,79 @@ def test_judge_verdicts_need_the_records_calibrated_agent_evaluation_judge_admit
         assert GUARD in err
         assert str(before) in err
         assert repr(rater or "none") in err
+
+
+def test_a_judge_certified_only_in_the_replay_root_names_the_record_root_and_the_dump_load_step(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    root, h1 = _judged(tmp_path, monkeypatch, None)
+    # The judges were certified where the before arm was judged, not in the record root.
+    build_records(f"{H1_JUDGED}/records-certified", h1.before)
+    capsys.readouterr()
+
+    assert _retest(root, h1.args(), "--verdicts", "judge") == EXIT_DOMAIN_ERROR
+
+    err = " ".join(capsys.readouterr().err.split())
+    assert "AgentCoreUncertifiedJudge" in err
+    assert f"no calibration record for this judge and fingerprint in the record root {root}" in err
+    assert "If the judge was certified in another root, load its records into this one" in err
+    assert "dump DIR --judges-only --judge FILE" in err
+    assert f"calibrated-agent-evaluation --root {root} load DIR" in err
+    # The calibrate step names the record root, so pasted it writes where this check reads.
+    assert (
+        f"Otherwise run `calibrated-agent-evaluation --root {root} calibrate --judge FILE` for it "
+        "first" in err
+    )
+    assert _improves(root) == []
+
+    # Loading the records into the record root is the way out that needs no new gold labels.
+    dumped = tmp_path / "certified-dump"
+    assert main(["--root", str(h1.before), "dump", str(dumped)]) == EXIT_OK
+    assert main(["--root", str(root), "load", str(dumped)]) == EXIT_OK
+    assert _retest(root, h1.args(), "--verdicts", "judge") == EXIT_OK
+
+
+@pytest.mark.parametrize("verdicts", [["--verdicts", "human"], ["--verdicts", "judge"], []])
+@pytest.mark.parametrize("side", ["before", "after"])
+def test_a_before_or_after_root_that_does_not_exist_is_refused_naming_it_and_is_not_created(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    side: str,
+    verdicts: list[str],
+) -> None:
+    # Certified judges, so every check before the replay roots are read would pass.
+    root, h1 = _judged(tmp_path, monkeypatch, "records-certified")
+    missing = tmp_path / "no-such-root"
+    before, after = (missing, h1.after) if side == "before" else (h1.before, missing)
+    capsys.readouterr()
+
+    assert _retest(root, _args(before, after, h1), *verdicts) == EXIT_DOMAIN_ERROR
+
+    err = capsys.readouterr().err
+    assert f"--{side}-root {missing} is not a directory" in err
+    assert "different traces" not in err
+    assert not missing.exists()
+    assert _improves(root) == []
+    assert _audits(root) == []
+
+
+def test_a_development_root_that_does_not_exist_is_refused_as_not_a_directory(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    root, h1 = _judged(tmp_path, monkeypatch, "records-certified")
+    missing = tmp_path / "no-such-development-root"
+    args = [*_args(h1.before, h1.after, h1)[:4], "--development-root", str(missing)]
+    capsys.readouterr()
+
+    assert _retest(root, args, "--verdicts", "human") == EXIT_DOMAIN_ERROR
+
+    err = capsys.readouterr().err
+    assert f"--development-root {missing} is not a directory" in err
+    assert "holds no trace" not in err
+    assert not missing.exists()
+    assert _improves(root) == []
+    assert _audits(root) == []
 
 
 def test_a_failure_mode_judged_by_two_raters_is_refused(
@@ -807,6 +1107,53 @@ def test_the_report_makes_no_aws_call(
 
     assert _report(root) == EXIT_OK
     assert "Calibrated Agent Evaluation re-test" in capsys.readouterr().out
+
+
+def test_a_claim_sample_size_above_the_arms_read_sessions_is_flagged_in_report(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    from calibrated_agent_evaluation.agentcore.audit_report import ReadSummary, render_report
+
+    # The stopped test claims 120 and 118 sessions; the stored arms read counted 2 in each arm.
+    root = _ab_root(tmp_path, monkeypatch)
+    capsys.readouterr()
+    assert _report(root) == EXIT_OK
+    out = capsys.readouterr().out
+    for arm, size in (("C", 120), ("T1", 118)):
+        assert (
+            f"warning: AgentCore's sampleSize for {arm} ({size}) is above the 2 runtime "
+            "session(s) this arms read counted"
+        ) in out
+
+    # A read that counted at least the claimed sessions raises no warning.
+    [claim] = load_records_of(root, "agentcore-abtest")
+    counted = ReadSummary(
+        read_id="arms-counted", counts={"C.runtime_sessions": 120, "T1.runtime_sessions": 118}
+    )
+    assert not any("warning:" in line for line in render_report(claim, counted))
+
+
+def test_two_claims_sharing_one_online_config_are_flagged(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    root = tmp_path / "root"
+    # The A/A and the stopped fixture tests evaluate through one online evaluation config.
+    assert _run_abtest(root, monkeypatch) == EXIT_OK
+    assert _run_abtest(root, monkeypatch) == EXIT_OK  # a re-read of the same test
+    assert _run_abtest(root, monkeypatch, "abtest_aa.json") == EXIT_OK
+    [config] = {arn for c in _claims(root) for arn in c["evaluation_config_arns"]}
+    capsys.readouterr()
+
+    aa = ["--ab-test-id", "fixture-abtest-aa"]
+    assert _report(root, subject=aa) == EXIT_OK
+    note = "note: A/B test(s) fixture-abtest-stopped also evaluate through online evaluation "
+    assert f"{note}configuration {config}" in capsys.readouterr().out
+
+    stopped = _claims(root)[0]["record_id"]
+    assert _report(root, "--claim-record", stopped) == EXIT_OK
+    out = capsys.readouterr().out
+    assert "note: A/B test(s) fixture-abtest-aa also evaluate" in out
+    assert "fixture-abtest-stopped also evaluate" not in out
 
 
 def test_a_report_takes_its_arms_read_and_counts_from_its_audit_record(
@@ -1038,6 +1385,60 @@ def test_audit_recommendation_stores_the_claim(
     assert "rec-denied" in err
 
 
+@pytest.mark.parametrize(
+    ("name", "qualifier"),
+    [
+        ("rec_failed_no_result.json", "  result: no bundle version"),
+        ("rec_system_prompt.json", None),
+    ],
+    ids=["no-result", "completed"],
+)
+def test_plain_audit_recommendation_prints_its_state_and_explain_each_line_once(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    name: str,
+    qualifier: str | None,
+) -> None:
+    from calibrated_agent_evaluation.agentcore.audit_report import recommendation_lines
+
+    monkeypatch.delenv("CALIBRATED_AGENT_EVALUATION_EXPLAIN")
+    assert _store_recommendation(tmp_path, monkeypatch, name) == EXIT_OK
+    lines = capsys.readouterr().out.splitlines()
+    [record] = load_records_of(tmp_path, "agentcore-recommendation")
+    every = recommendation_lines(record)
+    assert lines[:3] == every[:3]
+    assert (qualifier in lines) if qualifier else not any("result:" in line for line in lines)
+    assert not any(line.startswith("  input:") for line in lines)
+
+    monkeypatch.setenv("CALIBRATED_AGENT_EVALUATION_EXPLAIN", "1")
+    assert _store_recommendation(tmp_path / "explained", monkeypatch, name) == EXIT_OK
+    explained = [line for line in capsys.readouterr().out.splitlines() if line.strip()]
+    [record] = load_records_of(tmp_path / "explained", "agentcore-recommendation")
+    assert sorted(explained) == sorted(recommendation_lines(record))
+
+
+def test_plain_retest_output_names_the_audit_and_improve_ids(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    monkeypatch.delenv("CALIBRATED_AGENT_EVALUATION_EXPLAIN")
+    root = _ab_root(tmp_path, monkeypatch)
+    capsys.readouterr()
+
+    assert _retest(root, _H1(tmp_path).args(), "--verdicts", "human") == EXIT_OK
+
+    out = capsys.readouterr().out
+    [audit] = _audits(root)
+    [claim] = _claims(root)
+    recorded = (
+        f"Recorded audit {audit.audit_id} (improve record {audit.improve_id}) for "
+        f"{claim['ab_test_arn']}."
+    )
+    assert recorded in out.splitlines()
+    assert out.startswith("Fix accepted")
+    assert out.count(audit.audit_id) == 1
+
+
 def test_a_recommendation_is_retested_result_against_input(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -1188,7 +1589,7 @@ def test_a_development_trace_id_without_an_input_is_refused(
     assert "sessionSpans" in err
     assert _improves(root) == []
 
-    # A development root holding the same traces under re-keyed session ids names all 10.
+    # A development root holding the same traces under other ids (session ids, say) names all 10.
     def rekeyed(doc: dict[str, Any]) -> None:
         for item in (*doc["traces"], *doc["labels"]):
             item["trace_id"] = f"s-{item['trace_id'][:8]}"
@@ -1284,3 +1685,44 @@ def test_a_development_window_is_read_on_the_logs_insights_path_with_its_groups(
     for s in none:
         s["resource"]["attributes"].pop("aws.log.group.names", None)
     assert kept(none) == ("aws/spans",)
+
+
+def test_a_development_window_holds_each_turn_of_a_multi_turn_session_under_its_own_id(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # The development read re-keys mixed-session traces. Two turns of one runtime session, whose
+    # agent spans carry each turn's own trace id as their session, are both read, each under its
+    # own trace id, so a recommendation's trace ids find them and neither turn is left out.
+    from botocore.stub import Stubber
+
+    from _arms_fixture import stub_insights
+    from calibrated_agent_evaluation.cli.stages.audit import _window_read
+
+    turns = [captured_run()["trace_id"], "f" * 32]
+    spans: list[dict[str, Any]] = []
+    content: list[dict[str, Any]] = []
+    runtime = ""
+    for trace_id in turns:
+        captured = captured_run()
+        for span in captured["span_records"]:
+            span["traceId"] = trace_id
+            if span["name"] == "POST /invocations":
+                runtime = span["attributes"]["session.id"]
+            else:
+                span["attributes"]["session.id"] = trace_id
+            spans.append(span)
+        for record in captured["log_records"]:
+            record["traceId"] = trace_id
+            content.append(record)
+    service = spans[0]["resource"]["attributes"]["service.name"]
+    window = ("2026-11-06T18:00:00+00:00", "2026-11-06T19:00:00+00:00")
+
+    with optimization.audit_clients("us-west-2") as clients:
+        stub = Stubber(clients.client("logs"))
+        stub_insights(stub, spans, content)
+        with stub:
+            delivered = list(_window_read(clients, service, window).pull())
+
+    assert [(d.source_id, d.session_id, d.error) for d in delivered] == [
+        (trace_id, runtime, None) for trace_id in turns
+    ]

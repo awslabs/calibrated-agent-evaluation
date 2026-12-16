@@ -209,14 +209,27 @@ class ReviewContext:
             cls="hd-review-inner",
         )
 
-    def current(self, notice: str | None = None, submitted: dict[str, str] | None = None) -> Any:
-        """The trace under the view cursor, or the completion view once the queue is empty."""
+    def current(
+        self,
+        notice: str | None = None,
+        submitted: dict[str, str] | None = None,
+        *,
+        saved: Any = None,
+    ) -> Any:
+        """The trace under the view cursor, or the completion view once the queue is empty.
+
+        ``saved`` is a save confirmation to show above it, such as
+        :func:`~calibrated_agent_evaluation.review.renderers.trace_view.saved_notice`.
+        """
         cur = self.shown_id()
         if cur is None:
-            return completion_view(self.session.summary())
+            done = completion_view(self.session.summary())
+            return done if saved is None else Div(saved, done)
         trace = self.trace(cur)
         self.session.mark_shown(cur)  # time the trace actually rendered, not the queue head
         parts: list[Any] = [self.progress(cur)]
+        if saved is not None:
+            parts.append(saved)
         if notice is not None:
             parts.append(Div(notice, cls="hd-notice", role="alert"))
         rendered, fallback = self.registry.render_with_status(trace)  # guards a raising renderer

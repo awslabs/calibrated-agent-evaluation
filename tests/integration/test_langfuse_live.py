@@ -28,7 +28,7 @@ from typing import Any, cast
 
 import pytest
 
-from _helpers import langfuse_reachable
+from _helpers import langfuse_reachable, parity_sha256
 from calibrated_agent_evaluation._model import replace
 from calibrated_agent_evaluation.backends.langfuse import LangfuseBackend
 from calibrated_agent_evaluation.backends.local import LocalBackend
@@ -119,7 +119,7 @@ def test_live_trace_and_label_roundtrip_against_real_langfuse(
     # a LocalBackend round-trip of the same input — field-for-field.
     local = LocalBackend(root=tmp_path / "store")
     local.put_trace(trace)
-    assert got == trace == local.get_trace(run_id)
+    assert parity_sha256(got) == parity_sha256(trace) == parity_sha256(local.get_trace(run_id))
 
     # Scores ingest asynchronously too — poll until the gold label lands, then assert the
     # bespoke crew-attribution field survived via Score.metadata.
@@ -159,20 +159,24 @@ def test_live_re_put_trace_is_idempotent_on_read(live_backend: LangfuseBackend) 
     got = live_backend.get_trace(run_id)
     # Deduped on read: one span per span_id despite three writes.
     assert len(got.spans) == len(trace.spans)
-    assert got == trace
+    assert parity_sha256(got) == parity_sha256(trace)
 
 
-def _poll_trace(backend: LangfuseBackend, trace_id: str, want: Trace) -> Trace | None:
+def _poll_trace(backend: LangfuseBackend, trace_id: str, want: Trace) -> str:
+    """The parity hash of the trace read back, once it is ``want``'s or the wait runs out.
+
+    By hash, because ``==`` would also accept a copy whose whole-number floats came back as ints.
+    """
     got: Trace | None = None
     for _ in range(40):
         try:
             got = backend.get_trace(trace_id)
         except Exception:
             got = None
-        if got == want:
-            return got
+        if got is not None and parity_sha256(got) == parity_sha256(want):
+            break
         time.sleep(1)
-    return got
+    return parity_sha256(got)
 
 
 def test_live_re_put_of_a_changed_trace_drops_the_old_spans_and_frame(
@@ -185,9 +189,9 @@ def test_live_re_put_of_a_changed_trace_drops_the_old_spans_and_frame(
     second = replace(first, frame="production-representative", spans=first.spans[:-1])
 
     live_backend.put_trace(first)
-    assert _poll_trace(live_backend, run_id, first) == first
+    assert _poll_trace(live_backend, run_id, first) == parity_sha256(first)
     live_backend.put_trace(second)
-    assert _poll_trace(live_backend, run_id, second) == second
+    assert _poll_trace(live_backend, run_id, second) == parity_sha256(second)
 
     cell = dict(first.taxonomy_cell)
     assert run_id not in {t.trace_id for t in live_backend.query(frame="discovery", cell=cell)}
@@ -201,9 +205,9 @@ def test_live_owned_trace_re_put_as_probed_stays_readable(live_backend: Langfuse
     probed = replace(owned, ownership="probed", spans=[])
 
     live_backend.put_trace(owned)
-    assert _poll_trace(live_backend, run_id, owned) == owned
+    assert _poll_trace(live_backend, run_id, owned) == parity_sha256(owned)
     live_backend.put_trace(probed)
-    assert _poll_trace(live_backend, run_id, probed) == probed
+    assert _poll_trace(live_backend, run_id, probed) == parity_sha256(probed)
     cell = dict(owned.taxonomy_cell)
     assert run_id in {t.trace_id for t in live_backend.query(cell=cell, ownership="probed")}
 
@@ -307,8 +311,9 @@ def test_a_trace_session_reads_back_and_groups_in_langfuse(live_backend: Langfus
     for trace in turns:
         live_backend.put_trace(trace)
 
+    # ORD-1002 holds amount_usd 149.0, so the hash also checks that it comes back a float.
     for trace in turns:
-        assert _poll_trace(live_backend, trace.trace_id, trace) == trace
+        assert _poll_trace(live_backend, trace.trace_id, trace) == parity_sha256(trace)
 
     # Langfuse groups the two turns as one session (its native sessionId), not only the envelope.
     from langfuse.api import NotFoundError

@@ -278,3 +278,29 @@ def test_a_session_log_with_a_gold_source_round_trips_and_an_earlier_one_loads(
     )
 
     assert load_session_logs(tmp_path / "old", fmt="json") == [earlier]
+
+
+_GROUP = "/aws/bedrock-agentcore/runtimes/orderbot-AbCdEf1234-DEFAULT"
+
+
+def test_an_online_record_with_its_log_group_round_trips_and_an_earlier_one_still_reads(
+    tmp_path: Path,
+) -> None:
+    attached = online_record(log_group=_GROUP)
+    earlier = online_record(config_id="calibrated_agent_evaluation_live_old-ZE8rieGKWt")
+    for fmt in ("json", "csv"):
+        out = tmp_path / fmt
+        dump_online_records([attached, earlier], out, fmt=fmt)
+
+        assert [r.log_group for r in load_online_records(out, fmt=fmt)] == [_GROUP, None]
+    # A record written before attach recorded the group has no key for it at all.
+    doc = earlier.model_dump(mode="json")
+    del doc["log_group"]
+    _stored_online(tmp_path, doc)
+
+    assert load_online_records(tmp_path, fmt="json") == [earlier]
+
+
+def test_an_online_record_naming_a_group_that_is_not_a_runtimes_own_is_refused() -> None:
+    with pytest.raises(AgentCoreError, match="not a runtime's own log group"):
+        online_record(log_group="aws/spans")

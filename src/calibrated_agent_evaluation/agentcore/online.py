@@ -49,6 +49,7 @@ from calibrated_agent_evaluation.agentcore.online_record import (
     AttachedEvaluator,
     OnlineEvaluationRecord,
 )
+from calibrated_agent_evaluation.agentcore.span_groups import runtime_log_group
 from calibrated_agent_evaluation.calibrate.record import CalibrationRecord
 
 if TYPE_CHECKING:
@@ -363,8 +364,8 @@ def create_online_config(
         clock: The monotonic clock the wait is measured on (injectable for tests).
 
     Returns:
-        The record of the config, its evaluators' pins and the sessions to skip; the caller
-        stores it.
+        The record of the config, its evaluators' pins, the sessions to skip and the runtime log
+        group it reads; the caller stores it.
 
     Raises:
         AgentCoreError: A value AgentCore would refuse (before any call), or a call failed.
@@ -408,7 +409,7 @@ def create_online_config(
             raise AgentCoreRuntimeNotFound(runtime_arn) from exc
         raise
     service_name = f"{runtime['agentRuntimeName']}.{endpoint}"
-    log_group = f"/aws/bedrock-agentcore/runtimes/{runtime['agentRuntimeId']}-{endpoint}"
+    log_group = runtime_log_group(str(runtime["agentRuntimeId"]), endpoint)
     if name in _config_names(clients):
         raise AgentCoreResourceExists("online evaluation config", name)
 
@@ -468,6 +469,7 @@ def create_online_config(
         session_timeout_minutes=int(session_timeout_minutes),
         created_at=_iso(created.get("createdAt")),
         filtered=bool(filters),
+        log_group=log_group,
     )
 
 

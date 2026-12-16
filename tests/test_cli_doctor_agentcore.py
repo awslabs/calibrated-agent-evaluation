@@ -29,41 +29,58 @@ def test_doctor_without_the_flag_makes_no_network_call(
     assert "AgentCore readiness" not in out
 
 
-def test_missing_credentials_stop_before_any_check_and_name_the_fix(
-    monkeypatch: pytest.MonkeyPatch, capsys: Any, tmp_path: Any
-) -> None:
-    pytest.importorskip("boto3")
-    for var in ("AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY", "AWS_SESSION_TOKEN", "AWS_PROFILE"):
+def _no_aws(monkeypatch: pytest.MonkeyPatch, tmp_path: Any) -> None:
+    """No profile, keys or config anywhere, and the plain output a user sees."""
+    for var in (
+        "AWS_ACCESS_KEY_ID",
+        "AWS_SECRET_ACCESS_KEY",
+        "AWS_SESSION_TOKEN",
+        "AWS_PROFILE",
+        "AWS_DEFAULT_PROFILE",
+    ):
         monkeypatch.delenv(var, raising=False)
     monkeypatch.setenv("AWS_CONFIG_FILE", str(tmp_path / "config"))
     monkeypatch.setenv("AWS_SHARED_CREDENTIALS_FILE", str(tmp_path / "credentials"))
     monkeypatch.setenv("AWS_EC2_METADATA_DISABLED", "true")
+    monkeypatch.delenv("CALIBRATED_AGENT_EVALUATION_EXPLAIN", raising=False)
+
+
+def test_missing_credentials_stop_before_any_check_and_name_the_fix(
+    monkeypatch: pytest.MonkeyPatch, capsys: Any, tmp_path: Any
+) -> None:
+    pytest.importorskip("boto3")
+    _no_aws(monkeypatch, tmp_path)
 
     code = main(["doctor", "--agentcore", "--region", "us-west-2"])
 
     err = capsys.readouterr().err
     assert code == 1
-    assert "AWS_PROFILE" in err
-    assert "--profile" in err
+    assert "No AWS credentials were found" in err
+    assert "Next: set AWS_PROFILE to a profile that can reach the account, or pass --profile" in err
     assert "[pass]" not in err
     assert "Traceback" not in err
 
 
-def test_a_nonexistent_profile_is_the_same_plain_refusal(capsys: Any) -> None:
+@pytest.mark.parametrize("source", ["--profile", "AWS_PROFILE"])
+def test_a_nonexistent_profile_is_named_with_where_it_came_from(
+    monkeypatch: pytest.MonkeyPatch, capsys: Any, tmp_path: Any, source: str
+) -> None:
     pytest.importorskip("boto3")
+    _no_aws(monkeypatch, tmp_path)
+    argv = ["doctor", "--agentcore", "--region", "us-west-2"]
+    if source == "--profile":
+        argv += ["--profile", "calibrated-agent-evaluation-nope"]
+    else:
+        monkeypatch.setenv("AWS_PROFILE", "calibrated-agent-evaluation-nope")
 
-    code = main(
-        [
-            "doctor",
-            "--agentcore",
-            "--region",
-            "us-west-2",
-            "--profile",
-            "calibrated-agent-evaluation-nope",
-        ]
-    )
+    code = main(argv)
 
     err = capsys.readouterr().err
     assert code == 1
-    assert "--profile" in err
+    assert "'calibrated-agent-evaluation-nope'" in err
+    assert source in err.splitlines()[0]
+    assert "doesn't exist in your AWS config" in err
+    assert "No AWS credentials" not in err
+    assert "None" not in err
+    assert "[pass]" not in err
     assert "Traceback" not in err

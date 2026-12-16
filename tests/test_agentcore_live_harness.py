@@ -27,6 +27,8 @@ from calibrated_agent_evaluation.agentcore import (
 from calibrated_agent_evaluation.agentcore.errors import AgentCoreError
 from calibrated_agent_evaluation.agentcore.guards import BilledCallBudget
 
+pytest_plugins = ["pytester"]
+
 _REPO = Path(__file__).resolve().parents[1]
 _LIVE_DIR = _REPO / "tests" / "integration" / "agentcore"
 _ROLE = "arn:aws:iam::111122223333:role/calibrated-agent-evaluation-agentcore-live-test"
@@ -151,6 +153,68 @@ def test_running_as_the_role_returns_the_caller() -> None:
 
     with stub:
         assert require_role(clients, _ROLE) == caller
+
+
+# Stands in for an account reached through a profile that assumes the live-test role. Like real
+# STS, every assume names a fresh role session, so two profile loads report two caller ARNs. Every
+# call but the identity one is denied, which the doctor reports as unknown with a next step.
+_FAKE_STS_CONFTEST = """
+import itertools
+
+import boto3
+from botocore.awsrequest import AWSResponse
+
+from calibrated_agent_evaluation.agentcore import session as _session
+
+_ACCOUNT = "111122223333"
+_ROLE_NAME = "calibrated-agent-evaluation-agentcore-live-test"
+_ASSUMES = itertools.count(1)
+
+
+def _account(session_name):
+    def answer(model, **_kwargs):
+        if model.name == "GetCallerIdentity":
+            arn = f"arn:aws:sts::{_ACCOUNT}:assumed-role/{_ROLE_NAME}/{session_name}"
+            identity = {"UserId": f"AROA:{session_name}", "Account": _ACCOUNT, "Arn": arn}
+            return AWSResponse("https://sts.invalid", 200, {}, None), identity
+        denied = {"Error": {"Code": "AccessDeniedException", "Message": "fake account"}}
+        return AWSResponse("https://aws.invalid", 403, {}, None), denied
+
+    return answer
+
+
+def _from_profile(cls, *, region=None, profile=None, handlers=(), **kwargs):
+    session_name = f"botocore-session-{next(_ASSUMES)}"
+    session = boto3.Session(
+        region_name=region, aws_access_key_id="testing", aws_secret_access_key="testing"
+    )
+    return cls(session, handlers=[*handlers, _account(session_name)], **kwargs)
+
+
+_session.AwsClients.from_profile = classmethod(_from_profile)
+"""
+
+
+def test_two_sessions_of_the_live_role_pass_the_doctor_live_tests_identity_check(
+    pytester: pytest.Pytester, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    pytester.makeini("[pytest]\nmarkers =\n    integration: live\n    agentcore: live\n")
+    pytester.makeconftest(_FAKE_STS_CONFTEST)
+    live = pytester.mkpydir("live")
+    for name in ("conftest.py", "test_doctor_live.py"):
+        (live / name).write_text((_LIVE_DIR / name).read_text(encoding="utf-8"), encoding="utf-8")
+    for name in [k for k in os.environ if k.startswith("CALIBRATED_AGENT_EVALUATION_AGENTCORE_")]:
+        monkeypatch.delenv(name)
+    for name in ("AWS_PROFILE", "AWS_DEFAULT_PROFILE"):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setenv("AWS_CONFIG_FILE", str(pytester.path / "no-aws-config"))
+    monkeypatch.setenv("CALIBRATED_AGENT_EVALUATION_AGENTCORE_LIVE", "1")
+    monkeypatch.setenv("CALIBRATED_AGENT_EVALUATION_AGENTCORE_LIVE_ROLE_ARN", _ROLE)
+    monkeypatch.setenv("CALIBRATED_AGENT_EVALUATION_AGENTCORE_REGION", "us-west-2")
+
+    result = pytester.runpytest_subprocess("-p", "no:cacheprovider", "live")
+
+    result.assert_outcomes(passed=1)
 
 
 @pytest.mark.parametrize(("raw", "limit"), [("", None), ("0", 0), (" 25 ", 25)])

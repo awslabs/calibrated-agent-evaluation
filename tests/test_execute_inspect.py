@@ -164,12 +164,13 @@ class TestValidation:
         mock_log = MagicMock()
         mock_log.status = "success"
         mock_log.location = None
+        mock_log.eval.eval_id = "eval-1"
         mock_eval = MagicMock(return_value=[mock_log])
 
         eval_file = tmp_log_dir / "test.eval"
         eval_file.touch()
 
-        def mock_normalize_log(self_inner: Any, log_path: Path) -> Trace:
+        def mock_normalize_log(self_inner: Any, log_path: Path, **_: Any) -> Trace:
             raise ExecutionError(
                 "normalized trace failed validation: SchemaError: duplicate span_id 'dup'"
             )
@@ -378,6 +379,7 @@ class TestFramePropagation:
         mock_log = MagicMock()
         mock_log.status = "success"
         mock_log.location = None
+        mock_log.eval.eval_id = "eval-1"
         mock_eval = MagicMock(return_value=[mock_log])
         (tmp_log_dir / "test.eval").touch()
 
@@ -427,3 +429,83 @@ class TestBoundary:
             assert "inspect_ai" not in hint_str, f"vendor type in {name}: {hint_str}"
             assert "boto3" not in hint_str, f"vendor type in {name}: {hint_str}"
             assert "langfuse" not in hint_str, f"vendor type in {name}: {hint_str}"
+
+
+class TestRunScopedTraceIds:
+    """Inspect numbers a task's samples 1, 2, ... in every run, so the sample id alone names a
+    trace only within one run. The executor qualifies it with the eval's own id."""
+
+    @staticmethod
+    def _task(*texts: str, metadata: dict[str, Any] | None = None) -> Any:
+        pytest.importorskip("inspect_ai")
+        from inspect_ai import Task
+        from inspect_ai.dataset import Sample
+        from inspect_ai.solver import generate
+
+        samples = [Sample(input=t, metadata=dict(metadata or {})) for t in texts]
+        return Task(dataset=samples, solver=generate())
+
+    @staticmethod
+    def _run(tmp_path: Path, name: str, task: Any) -> list[Trace]:
+        with InspectExecutor(model="mockllm/model", log_dir=tmp_path / name) as executor:
+            return executor.run(task)
+
+    def test_a_second_inspect_run_never_lands_on_the_first_runs_trace_ids(
+        self, tmp_path: Path
+    ) -> None:
+        from calibrated_agent_evaluation.backends.local import LocalBackend
+        from calibrated_agent_evaluation.schema.types import Label
+
+        inputs = ("where is my order?", "refund order 7", "cancel order 9")
+        first = self._run(tmp_path, "first", self._task(*inputs))
+        second = self._run(tmp_path, "second", self._task(*inputs))
+        first_ids = [t.trace_id for t in first]
+        second_ids = [t.trace_id for t in second]
+        assert len(set(first_ids)) == len(inputs)
+        assert set(first_ids).isdisjoint(second_ids)
+        # Each id still names its sample, after the run it came from.
+        assert {i.rsplit("/", 1)[1] for i in first_ids} == {"1", "2", "3"}
+
+        root = tmp_path / "store"
+        with LocalBackend(root=root) as backend:
+            for trace in first:
+                backend.put_trace(trace)
+            backend.put_score(
+                Label(
+                    trace_id=first_ids[0],
+                    span_id=None,
+                    kind="human",
+                    outcome="FAIL",
+                    critique="reviewed the first run",
+                )
+            )
+            for trace in second:
+                backend.put_trace(trace)
+        with LocalBackend(root=root) as backend:
+            for trace in first:
+                assert backend.get_trace(trace.trace_id) == trace
+            (label,) = backend.get_scores(first_ids[0])
+            assert label.critique == "reviewed the first run"
+            assert backend.get_scores(second_ids[0]) == []
+
+    def test_a_one_sample_run_gets_a_run_scoped_id_too(self, tmp_path: Path) -> None:
+        (first,) = self._run(tmp_path, "first", self._task("refund order 7"))
+        (second,) = self._run(tmp_path, "second", self._task("refund order 7"))
+        assert first.trace_id != second.trace_id
+        assert first.trace_id.endswith("/1")
+
+    def test_a_trace_id_the_sample_carries_is_kept(self, tmp_path: Path) -> None:
+        (one,) = self._run(tmp_path, "one", self._task("q", metadata={"trace_id": "ORD-1"}))
+        assert one.trace_id == "ORD-1"
+
+    def test_a_log_with_no_eval_id_is_refused(self, tmp_log_dir: Path) -> None:
+        executor = _make_executor(model="bedrock/claude", log_dir=tmp_log_dir)
+        mock_log = MagicMock()
+        mock_log.status = "success"
+        mock_log.location = None
+        mock_log.eval.eval_id = None
+        (tmp_log_dir / "test.eval").touch()
+        mock_eval = MagicMock(return_value=[mock_log])
+        with patch.object(executor, "_load_inspect", return_value=(mock_eval, None)):
+            with pytest.raises(ExecutionError, match="no eval id"):
+                executor.run("task")

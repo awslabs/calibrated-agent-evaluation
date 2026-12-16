@@ -256,7 +256,8 @@ def test_each_judge_run_is_recorded_with_the_ledger_head_it_ran_against(trusted,
 
     assert _judge("--trace", "ORD-1001") == EXIT_OK
     assert main(["improve", "--register", "over_refund", "--min-reduction", "0.05"]) == EXIT_OK
-    assert _judge("--trace", "ORD-1001") == EXIT_OK
+    # Another trace: ORD-1001 already holds this judge's verdict, so judging it again sends nothing.
+    assert _judge("--trace", "ORD-1002") == EXIT_OK
 
     first, second = load_records_of(trusted, "judge")
     assert first.run_id != second.run_id
@@ -264,7 +265,25 @@ def test_each_judge_run_is_recorded_with_the_ledger_head_it_ran_against(trusted,
     head = load_ledger(trusted).entries[-1].content_hash
     assert (second.ledger_head, second.ledger_entries) == (head, 1)
     assert second.judge_id == _JUDGE.judge_id
-    assert second.trace_ids == ("ORD-1001",)
+    assert second.trace_ids == ("ORD-1002",)
+
+
+def test_rerunning_the_judge_skips_a_trace_that_already_holds_its_verdict(trusted, capsys):
+    from calibrated_agent_evaluation.cli.records import load_records_of
+
+    assert _judge("--trace", "ORD-1001") == EXIT_OK
+    capsys.readouterr()
+
+    assert _judge("--trace", "ORD-1001") == EXIT_OK
+
+    out = capsys.readouterr().out
+    rater = f"{_JUDGE.judge_id}@{_JUDGE.fingerprint}"
+    assert (
+        "Nothing to score: 1 trace(s) that already hold a trusted_broken_policy_tool verdict "
+        f"from {rater}. No verdict was written and nothing sent." in out
+    )
+    assert len(_judge_labels(trusted, "ORD-1001")) == 1
+    assert len(load_records_of(trusted, "judge")) == 1
 
 
 def test_a_refused_judge_records_no_judge_run(seeded_local_root, capsys):

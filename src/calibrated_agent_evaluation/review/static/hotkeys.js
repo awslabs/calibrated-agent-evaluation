@@ -115,9 +115,11 @@
           var status = resp.headers.get("HD-Label-Status");
           return resp.text().then(function (html) {
             submitting = false;
-            // `recorded` after an optimistic advance: the view already shows the truth. Every
-            // other status, or a non-optimistic submit, takes the server's fragment (04).
+            // `recorded` after an optimistic advance: the view already shows the next trace, and
+            // the body is only the server's save confirmation, shown above it. Every other status,
+            // or a non-optimistic submit, takes the server's fragment (04).
             if (status !== "recorded" || !optimistic) swap(html);
+            else if (html) env.confirm(html);
           });
         })
         .catch(function () {
@@ -327,6 +329,17 @@
       n.setAttribute("role", "alert");
       n.textContent = text;
       r.insertBefore(n, r.firstChild);
+    },
+    // The server's "Saved ..." confirmation, above the trace the optimistic advance put on
+    // screen. One at a time: the next one replaces it.
+    confirm: function (html) {
+      var r = root();
+      if (!r) return;
+      var old = r.querySelector(".hd-saved");
+      if (old) old.remove();
+      // nosemgrep: insecure-innerhtml,insecure-document-method  -- `html` is the server-rendered
+      // FastHTML confirmation from this app's own /label endpoint (auto-escaped), as in `swap`.
+      r.insertAdjacentHTML("afterbegin", html);
     },
   };
 

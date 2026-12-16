@@ -16,7 +16,10 @@ the first and is suffixed `` #2``, `` #3`` on the later ones, so every cluster s
 
 The model call goes through the same guarded stack as the detector's: a live call past
 ``max_live_calls`` is refused before it is sent, a cassette records and replays it, and whatever
-it raises reaches the caller as a typed error with the original chained.
+it raises reaches the caller as a typed error with the original chained. A prompt over the
+detector library's own size estimate is refused before the call, and one the model refuses as over
+its input limit after it, both with
+:class:`~calibrated_agent_evaluation.agentcore.DraftNamingTooLarge`.
 """
 
 from __future__ import annotations
@@ -32,11 +35,16 @@ from typing import Any, Literal
 
 from strands.models.model import Model
 from strands.types.content import Messages
+from strands_evals.detectors.chunking import would_exceed_context
 
 from calibrated_agent_evaluation._provenance import capture_provenance
 from calibrated_agent_evaluation.agentcore.detectors._payload import PayloadPickError, pick_one_json
 from calibrated_agent_evaluation.agentcore.detectors.models import (
+    OUTPUT_LIMIT_STOP_REASON,
+    RECORD_MODE,
+    cached_answer,
     call_error,
+    overflow_cause,
     prepare_model,
     run_stream,
 )
@@ -46,7 +54,13 @@ from calibrated_agent_evaluation.agentcore.detectors.types import (
     NamingResult,
 )
 from calibrated_agent_evaluation.agentcore.detectors.vocabulary import template_provenance
-from calibrated_agent_evaluation.agentcore.errors import DetectorConfigError, DraftNamingError
+from calibrated_agent_evaluation.agentcore.errors import (
+    DetectorCallError,
+    DetectorConfigError,
+    DetectorOutputCutOff,
+    DraftNamingError,
+    DraftNamingTooLarge,
+)
 from calibrated_agent_evaluation.execute.cassette import Mode
 
 __all__ = ["NAMER_PROMPT_SHA256", "NAMER_PROMPT_VERSION", "DetectorDraftNamer"]
@@ -185,9 +199,15 @@ class DetectorDraftNamer:
             DraftNamingError: ``clusters`` is empty or holds an empty cluster (refused before
                 any call), or the response holds no JSON array of exactly one vocabulary name
                 per cluster.
+            DetectorOutputCutOff: The model stopped its answer at its output limit, so the answer
+                is incomplete; it is refused whatever it holds.
+            DraftNamingTooLarge: The prompt is over the detector library's own size estimate for
+                one call (refused before any call), or the model refused it as over its input
+                limit.
             DetectorCallLimitExceeded: The call would be a live call past ``max_live_calls``;
                 it was not sent.
-            DetectorCallError: The model or the cassette failed; the original error is chained.
+            DetectorCallError: The model or the cassette failed, or the prompt's size could not
+                be estimated and no call was made; the original error is chained.
             DetectorConfigError: The model's config now names another model id than the one the
                 namer was built for, or cannot be read; nothing was sent.
         """
@@ -196,6 +216,7 @@ class DetectorDraftNamer:
             (min(len(cluster), self._max_critiques), len(cluster)) for cluster in clusters
         )
         prompt = _render_prompt(self._vocabulary, clusters, self._max_critiques)
+        self._check_size(prompt, len(clusters))
         messages: Messages = [{"role": "user", "content": [{"text": prompt}]}]
         with self._lock:
             # Read before the call, so the result records the configuration it was made with.
@@ -205,11 +226,39 @@ class DetectorDraftNamer:
             try:
                 text = run_stream(stack, messages)
             except Exception as exc:
+                overflow = overflow_cause(exc)
+                if overflow is not None:
+                    raise DraftNamingTooLarge(
+                        f"{self._prompt_for(len(clusters))}, was refused by the model as over its "
+                        f"input limit ({type(overflow).__name__}): pass fewer clusters, build the "
+                        "namer with a lower max_critiques_per_cluster, or use a model that reads "
+                        "more"
+                    ) from overflow
                 error = call_error(exc)
                 if error is exc:
                     raise
                 raise error from error.__cause__
-            names = _suffix_repeats(_parse_names(text, known=self._known, count=len(clusters)))
+            cassette = self._prepared.cassette_path
+            if stack.cut_off:
+                # Refused whatever it holds: a whole array in it is no sign the model had finished.
+                # With a cassette, a raised limit is another model stamp, which record mode records.
+                past_cassette = (
+                    ""
+                    if cassette is None
+                    else f" {RECORD_MODE}: the cassette {cassette} holds this answer"
+                )
+                raise DetectorOutputCutOff(
+                    f"the namer's answer for {_count(len(clusters), 'cluster')} was cut off at the "
+                    f"model's output limit (stop reason {OUTPUT_LIMIT_STOP_REASON!r}), so it is "
+                    "incomplete and no draft names were made: raise the limit, for example with "
+                    "detector_bedrock_model(model_id, max_tokens=...), or pass fewer clusters, "
+                    f"then name the clusters again{past_cassette}"
+                )
+            names = _suffix_repeats(
+                _parse_names(
+                    text, known=self._known, count=len(clusters), again=_name_again(cassette)
+                )
+            )
             self.results.append(
                 NamingResult(
                     names=names,
@@ -221,6 +270,32 @@ class DetectorDraftNamer:
                 )
             )
         return list(names)
+
+    def _check_size(self, prompt: str, count: int) -> None:
+        """Refuse a prompt over the detector library's own size estimate, before any call."""
+        try:
+            too_large = would_exceed_context(prompt)
+        except Exception as exc:
+            # Only the type name of the cause is given: its text can quote the prompt.
+            raise DetectorCallError(
+                f"estimating the size of the namer's prompt failed ({type(exc).__name__}), so no "
+                "model call was made. The original error is chained as the cause and says what is "
+                "wrong"
+            ) from exc
+        if too_large:
+            raise DraftNamingTooLarge(
+                f"{self._prompt_for(count)}, is over the detector library's own size estimate for "
+                "one model call, so nothing was sent: pass fewer clusters, or build the namer with "
+                "a lower max_critiques_per_cluster"
+            )
+
+    def _prompt_for(self, count: int) -> str:
+        """The namer's prompt, named by the two things that set its size."""
+        return (
+            f"the namer's prompt for {_count(count, 'cluster')}, showing up to "
+            f"{_count(self._max_critiques, 'critique')} of each "
+            f"(max_critiques_per_cluster={self._max_critiques})"
+        )
 
     def _provenance(self, config_sent: dict[str, Any]) -> DetectorProvenance:
         return DetectorProvenance(
@@ -267,12 +342,27 @@ def _is_name_array(value: Any) -> bool:
     return isinstance(value, list) and bool(value) and all(isinstance(v, str) for v in value)
 
 
-def _parse_names(text: str, *, known: frozenset[str], count: int) -> list[str]:
+def _name_again(cassette: Path | None) -> str:
+    """What a refusal of the namer's answer says to do next.
+
+    Without a cassette, name the clusters again. With one, the refused answer is cached in it and
+    naming again in auto or replay mode replays it, so the advice is record mode.
+    """
+    if cassette is None:
+        return "name the clusters again"
+    return (
+        f"name the clusters again {RECORD_MODE} to ask the model again, since "
+        f"{cached_answer(cassette)}"
+    )
+
+
+def _parse_names(text: str, *, known: frozenset[str], count: int, again: str) -> list[str]:
     """The one array of exactly one vocabulary name per cluster that the response holds.
 
     Only such an array is a candidate answer, so an example the model quotes beside its answer,
     such as ``["other"]``, is not counted against it. When there is none, the one array of
-    strings the response does hold, if any, says what was wrong with it.
+    strings the response does hold, if any, says what was wrong with it. ``again`` is what each
+    refusal says to do next.
     """
 
     def is_answer(value: Any) -> bool:
@@ -282,18 +372,20 @@ def _parse_names(text: str, *, known: frozenset[str], count: int) -> list[str]:
         return pick_one_json(text, opener="[", accept=is_answer)
     except PayloadPickError as exc:
         refused = exc
-    problem = None if refused.candidates else _answer_problem(text, known=known, count=count)
+    problem = (
+        None if refused.candidates else _answer_problem(text, known=known, count=count, again=again)
+    )
     if problem is None:
         raise DraftNamingError(
             f"the namer's response cannot be read as cluster names ({refused}); it must hold one "
             f"JSON array of exactly {_count(count, 'vocabulary name')}, one per cluster, bare, "
             "in one fenced block, or as the only such array in the text. No draft names were "
-            "made: name the clusters again"
+            f"made: {again}"
         ) from refused
     raise DraftNamingError(problem)
 
 
-def _answer_problem(text: str, *, known: frozenset[str], count: int) -> str | None:
+def _answer_problem(text: str, *, known: frozenset[str], count: int, again: str) -> str | None:
     """What is wrong with the one array of strings ``text`` holds; ``None`` without just one."""
     try:
         names: list[str] = pick_one_json(text, opener="[", accept=_is_name_array)
@@ -303,14 +395,14 @@ def _answer_problem(text: str, *, known: frozenset[str], count: int) -> str | No
         return (
             f"the namer's response gives {_count(len(names), 'name')} for "
             f"{_count(count, 'cluster')}; every cluster needs exactly one name, so no draft "
-            "names were made: name the clusters again"
+            f"names were made: {again}"
         )
     unknown = list(dict.fromkeys(name for name in names if name not in known))
     if unknown:
         return (
             f"the namer's response gives {_count(len(unknown), 'name')} that the vocabulary "
             f"does not hold: {', '.join(_quote(name) for name in unknown)}; every cluster must be "
-            "named from the vocabulary, so no draft names were made: name the clusters again"
+            f"named from the vocabulary, so no draft names were made: {again}"
         )
     return None
 

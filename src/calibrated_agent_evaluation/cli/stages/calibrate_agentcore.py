@@ -85,8 +85,14 @@ class AgentCoreCalibrateRun:
         self.session_ids = run.session_ids
         return run.calibration_set
 
-    def judge_traces(self, traces: Sequence[Any]) -> AgentCoreJudgeRun | StageOutcome:
-        """Score ``traces`` for ``judge``: the run, or the outcome when it is declined."""
+    def judge_traces(
+        self, traces: Sequence[Any], *, skipped: str | None = None
+    ) -> AgentCoreJudgeRun | StageOutcome:
+        """Score ``traces`` for ``judge``: the run, or the outcome when it is declined.
+
+        ``skipped`` says which traces in scope were left out because they already hold this
+        judge's verdict; the plan of a declined run prints it.
+        """
         from calibrated_agent_evaluation.agentcore.errors import AgentCoreRunDeclined
         from calibrated_agent_evaluation.agentcore.evaluate import run_agentcore_judge_with_sessions
         from calibrated_agent_evaluation.cli.agentcore_route import scoring_progress
@@ -103,7 +109,9 @@ class AgentCoreCalibrateRun:
         except AgentCoreRunDeclined:
             if self.args.yes or not self.estimates:
                 raise
-            return self._declined("judge", f"Judging with {self.judge_file.path}", len(traces), "")
+            return self._declined(
+                "judge", f"Judging with {self.judge_file.path}", len(traces), "", skipped=skipped
+            )
         self.session_ids = run.session_ids
         return run
 
@@ -141,7 +149,9 @@ class AgentCoreCalibrateRun:
         self.estimates.append(estimate)
         return bool(self.args.yes)
 
-    def _declined(self, stage: str, doing: str, count: int, kind: str) -> StageOutcome:
+    def _declined(
+        self, stage: str, doing: str, count: int, kind: str, *, skipped: str | None = None
+    ) -> StageOutcome:
         """The outcome of a run declined at its estimate: what it would send, and how to send it."""
         return StageOutcome(
             stage=stage,
@@ -150,6 +160,7 @@ class AgentCoreCalibrateRun:
                 [
                     f"{doing} scores {count} {kind}trace(s) through AgentCore:",
                     f"  {self.estimates[0].describe()}",
+                    *([f"  It skips {skipped}."] if skipped else []),
                     "Nothing was sent. Run the same command with --yes to make the billed calls.",
                 ]
             ),

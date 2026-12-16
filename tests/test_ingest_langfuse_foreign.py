@@ -20,6 +20,7 @@ from typing import Any, cast
 
 import pytest
 
+from _helpers import parity_sha256
 from calibrated_agent_evaluation.backends.langfuse import LangfuseBackend, LangfuseLike
 from calibrated_agent_evaluation.backends.local import LocalBackend
 from calibrated_agent_evaluation.cli.dispatch import main
@@ -245,7 +246,8 @@ def test_calibrated_agent_evaluation_authored_and_foreign_traces_ingest_side_by_
     report = ingest_langfuse(source, backend=dest)
 
     assert report.exit_code == 0, report.results
-    assert dest.get_trace("OWN-1") == own
+    # Read through its prefixed envelope, not mapped as a foreign trace, and number types kept.
+    assert parity_sha256(dest.get_trace("OWN-1")) == parity_sha256(own)
     assert dest.get_trace("f" * 32).ownership == "owned"
 
 

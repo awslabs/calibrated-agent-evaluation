@@ -17,6 +17,17 @@ class ScorerError(Exception):
     """
 
 
+class ScorerInputError(ScorerError):
+    """The trace's own output holds nothing this scorer can score.
+
+    Raised by the execution scorers for a content refusal: the output carries no code or query to
+    run, or code in a language the scorer does not run. It says nothing about the scorer, its oracle
+    or its sandbox, so a caller scoring many traces can leave this one unscored, name it, and score
+    the rest. Any other ``ScorerError`` (a broken oracle, a sandbox that could not run) is not
+    about one trace's content and should stop the run.
+    """
+
+
 class ScorerLaneError(Exception):
     """Raised when an EXPLORATION scorer is used in a CI-gate context.
 

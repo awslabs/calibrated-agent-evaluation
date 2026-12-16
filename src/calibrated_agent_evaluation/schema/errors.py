@@ -14,6 +14,7 @@ from __future__ import annotations
 from calibrated_agent_evaluation._errors import (
     CalibratedAgentEvaluationDataError as CalibratedAgentEvaluationDataError,
 )
+from calibrated_agent_evaluation._errors import Interrupted as Interrupted
 from calibrated_agent_evaluation._errors import MissingExtraError as MissingExtraError
 
 

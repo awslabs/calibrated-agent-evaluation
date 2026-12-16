@@ -177,6 +177,121 @@ class TestRefusals:
         assert "runs.actor.json" in err
 
 
+class TestLiveStrandsConversations:
+    """A live multi-turn run on a local Strands agent spends model calls, so it needs ``--yes``."""
+
+    @pytest.fixture
+    def spies(self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> dict[str, list[Any]]:
+        """Count the agents and simulated users built and the model calls made.
+
+        The agent is the real Strands agent of ``cli_agents``, its model's stream answered here
+        with one short reply instead of a Bedrock call; the simulated user is a fake strands actor
+        that sends one follow-up, then stops.
+        """
+        pytest.importorskip("strands")
+        pytest.importorskip("strands_evals")
+        import strands.models.bedrock as bedrock_mod
+
+        import calibrated_agent_evaluation.synth.borrow.simulator as simulator
+        import cli_agents
+        from test_synth_helpers import FakeActorSimulator
+
+        for name in ("AWS_PROFILE", "CALIBRATED_AGENT_EVALUATION_CASSETTE_MODE"):
+            monkeypatch.delenv(name, raising=False)
+        monkeypatch.setenv("AWS_CONFIG_FILE", str(tmp_path / "no-aws-config"))
+        seen: dict[str, list[Any]] = {"agents": [], "users": [], "model_calls": []}
+        agent = cli_agents.support_agent
+
+        def build_agent(model: Any) -> Any:
+            seen["agents"].append(model)
+            return agent(model)
+
+        def build_user(**kwargs: Any) -> Any:
+            seen["users"].append(kwargs)
+            return FakeActorSimulator(n_turns=1, **kwargs)
+
+        async def stream(self: Any, messages: Any, *_args: Any, **_kwargs: Any) -> Any:
+            seen["model_calls"].append(messages)
+            for event in (
+                {"messageStart": {"role": "assistant"}},
+                {"contentBlockDelta": {"contentBlockIndex": 0, "delta": {"text": "Which order?"}}},
+                {"contentBlockStop": {"contentBlockIndex": 0}},
+                {"messageStop": {"stopReason": "end_turn"}},
+            ):
+                yield event
+
+        monkeypatch.setattr(cli_agents, "support_agent", build_agent)
+        monkeypatch.setattr(simulator, "_load_actor_simulator", lambda: build_user)
+        monkeypatch.setattr(bedrock_mod.BedrockModel, "stream", stream)
+        return seen
+
+    def _stored(self, root: Path) -> int:
+        from calibrated_agent_evaluation.backends.local import LocalBackend
+
+        if not root.exists():
+            return 0
+        with LocalBackend(root=root) as backend:
+            return len(backend.query())
+
+    def test_a_live_multi_turn_strands_run_prints_a_plan_and_calls_no_model_without_yes(
+        self,
+        root: Path,
+        taxonomy: Path,
+        spies: dict[str, list[Any]],
+        capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        argv = _argv(
+            root,
+            taxonomy,
+            "--run",
+            "--executor",
+            "strands",
+            "--agent",
+            "cli_agents:support_agent",
+            "--max-turns",
+            "2",
+        )
+
+        assert main(argv) == EXIT_DOMAIN_ERROR
+
+        err = capsys.readouterr().err
+        assert "calibrated-agent-evaluation generate: plan (nothing has run): " in err
+        assert "agent turn(s) on the strands agent cli_agents:support_agent (up to 2 each)" in err
+        assert "simulated-user model call(s) through the strands simulator" in err
+        assert "needs --yes" in err
+        assert spies == {"agents": [], "users": [], "model_calls": []}
+        assert self._stored(root) == 0
+
+        assert main([*argv, "--yes"]) == EXIT_OK
+
+        conversations = self._stored(root)
+        assert conversations > 0
+        assert len(spies["users"]) == conversations
+        # Two agent turns each: the opening and the simulated user's one follow-up.
+        assert len(spies["model_calls"]) == 2 * conversations
+        assert spies["agents"]
+
+    def test_yes_is_still_refused_on_a_single_turn_strands_run(
+        self, root: Path, taxonomy: Path, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        argv = [
+            "--root",
+            str(root),
+            "generate",
+            "--taxonomy",
+            str(taxonomy),
+            "--run",
+            "--executor",
+            "strands",
+            "--agent",
+            "cli_agents:support_agent",
+            "--yes",
+        ]
+
+        assert main(argv) == EXIT_USAGE
+        assert "--yes only applies to --executor agentcore" in capsys.readouterr().err
+
+
 class TestInjections:
     """What the CLI hands the engine: the real per-turn task builder and a real persona."""
 

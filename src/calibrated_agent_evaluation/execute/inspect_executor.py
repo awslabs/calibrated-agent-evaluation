@@ -126,7 +126,7 @@ class InspectExecutor:
                     f"eval did not succeed: status={eval_log.status}, error={error_detail}"
                 )
             log_path = self._resolve_log_path(eval_log, effective_log_dir)
-            traces.extend(self._normalize_log(log_path))
+            traces.extend(self._normalize_log(log_path, trace_id=_run_scoped_trace_id(eval_log)))
 
         return traces
 
@@ -178,20 +178,25 @@ class InspectExecutor:
             )
         raise ExecutionError(f"eval completed but no .eval log found in {log_dir}")
 
-    def _normalize_log(self, log_path: Path) -> list[Trace]:
+    def _normalize_log(self, log_path: Path, *, trace_id: str | None = None) -> list[Trace]:
         """Normalize an .eval log into validated Traces: ONE PER SAMPLE.
 
         `normalize_all`, not `normalize`: a Task's dataset has one Sample per row, so an eval over N
         rows writes a log with N samples. This used to call `normalize`, which read the first sample
         and drained the rest, so `run()` returned 1 trace for an N-row eval and every rate computed
         downstream came from 1/N of the data with no error anywhere.
+
+        ``trace_id`` names the log (see :func:`_run_scoped_trace_id`): on a multi-sample log each
+        sample's trace id is ``<trace_id>/<sample id>`` unless the sample carries its own.
         """
         from calibrated_agent_evaluation.normalize import normalize_all
         from calibrated_agent_evaluation.normalize.sources import InspectEvalLog
         from calibrated_agent_evaluation.schema.validate import validate
 
         try:
-            traces = normalize_all(InspectEvalLog(path=log_path, frame=self._frame))
+            traces = normalize_all(
+                InspectEvalLog(path=log_path, trace_id=trace_id, frame=self._frame)
+            )
         except Exception as exc:
             raise ExecutionError(
                 f"normalization failed for {log_path}: {type(exc).__name__}: {exc}"
@@ -219,3 +224,33 @@ class InspectExecutor:
                 f"inspect-ai is not installed. Install via: {install_hint('inspect')}"
             ) from exc
         return eval_fn, read_eval_log
+
+
+def _run_scoped_trace_id(eval_log: Any) -> str:
+    """The id that names this run's log, so its traces don't reuse an earlier run's ids.
+
+    Inspect numbers a task's samples 1, 2, ... in every run, so a trace id taken from the sample id
+    alone would land a second run on the first run's traces, and on the labels attached to them.
+    The eval's own id (``EvalLog.eval.eval_id``, unique per eval) qualifies it: a multi-sample log's
+    traces are ``<eval id>/<sample id>`` (with ``#e<epoch>`` on a run with several epochs). A
+    one-sample log's single trace is named here, the same way, since the normalizer takes a
+    one-sample log's trace id as given. A ``trace_id`` the sample's metadata carries is the
+    caller's own and is kept.
+
+    Raises:
+        ExecutionError: the log carries no eval id, so this run's traces could not be told apart
+            from another run's.
+    """
+    eval_id = getattr(getattr(eval_log, "eval", None), "eval_id", None)
+    if not isinstance(eval_id, str) or not eval_id:
+        raise ExecutionError(
+            "the Inspect eval log carries no eval id, so this run's trace ids could not be told "
+            "apart from an earlier run's (Inspect numbers samples 1, 2, ... in every run); check "
+            "the installed inspect-ai, which this executor was written against at 0.3.242"
+        )
+    samples = getattr(eval_log, "samples", None) or []
+    if len(samples) != 1:
+        return eval_id
+    sample = samples[0]
+    own = (getattr(sample, "metadata", None) or {}).get("trace_id")
+    return str(own) if own else f"{eval_id}/{getattr(sample, 'id', 'eval')}"

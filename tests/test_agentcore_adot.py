@@ -6,12 +6,17 @@
 from __future__ import annotations
 
 import json
+from pathlib import Path
+from typing import Any
 
 import pytest
 
+from _agentcore_capture import captured_run
 from calibrated_agent_evaluation.agentcore.adot import adot_to_otlp, xray_trace_id_to_otel
 from calibrated_agent_evaluation.agentcore.errors import AgentCoreContentMissing, AgentCoreError
-from calibrated_agent_evaluation.normalize import otlp_json
+from calibrated_agent_evaluation.ingest.detect import detect_source
+from calibrated_agent_evaluation.normalize import OTelSpans, StrandsSession, normalize, otlp_json
+from calibrated_agent_evaluation.schema.types import Trace
 
 
 def _span(
@@ -212,23 +217,42 @@ def test_a_leaf_tool_with_no_content_degrades_instead_of_failing_the_trace() -> 
     assert not tool.get("events")
 
 
-def test_inline_content_already_on_the_span_is_not_treated_as_missing() -> None:
-    # Content-extraction-on: the span already carries its events; the converter leaves it alone.
+def _normalized(otlp: dict, tmp_path: Path) -> Trace:
+    """Normalize ``otlp`` the way the ingest does.
+
+    A lone agent span with no tools and no step events is a terminal envelope, so its content is
+    the trace's input and output; the assertions read it there.
+    """
+    path = tmp_path / "run.otlp.json"
+    path.write_text(json.dumps(otlp), encoding="utf-8")
+    return normalize(detect_source(path, trace_id="t1"))
+
+
+def test_inline_content_already_on_the_span_is_not_treated_as_missing(tmp_path: Path) -> None:
+    # Content-extraction-on: the span already carries its events; the converter leaves them alone,
+    # and the normalized agent keeps them as its input and output.
     spans = [_span("a", "invoke_agent")]
     spans[0]["events"] = [
         {
             "name": "gen_ai.user.message",
-            "attributes": [{"key": "content", "value": {"stringValue": "hi"}}],
-        }
+            "attributes": [{"key": "content", "value": {"stringValue": "the question"}}],
+        },
+        {
+            "name": "gen_ai.choice",
+            "attributes": [{"key": "message", "value": {"stringValue": "the answer"}}],
+        },
     ]
-    otlp = adot_to_otlp(spans, [])  # must not raise
-    assert len(otlp_json.iter_spans(otlp)) == 1
+    trace = _normalized(adot_to_otlp(spans, []), tmp_path)
+    assert trace.input == {"answer": "the question"}
+    assert "the answer" in json.dumps(trace.output)
 
 
-def test_legacy_content_attributes_on_the_span_are_not_treated_as_missing() -> None:
+def test_legacy_content_attributes_on_the_span_are_not_treated_as_missing(tmp_path: Path) -> None:
     # A pipeline that keeps attributes but drops events leaves the legacy single-blob
     # gen_ai.input.content / gen_ai.output.content as the only content placement. The gate must
-    # recognize it (as the normalizer does), not refuse a trace the pipeline could still read.
+    # recognize it (as the normalizer does), not refuse a trace the pipeline could still read, and
+    # the normalized agent must come back with that content. The placement is the generic OTel
+    # one, so the record names a generic instrumentation scope.
     spans = [
         _span(
             "a",
@@ -236,8 +260,75 @@ def test_legacy_content_attributes_on_the_span_are_not_treated_as_missing() -> N
             **{"gen_ai.input.content": "the question", "gen_ai.output.content": "the answer"},
         )
     ]
-    otlp = adot_to_otlp(spans, [])  # must not raise AgentCoreContentMissing
-    assert len(otlp_json.iter_spans(otlp)) == 1
+    spans[0]["scope"] = {"name": "opentelemetry.instrumentation.example"}
+    trace = _normalized(adot_to_otlp(spans, []), tmp_path)
+    assert trace.input == {"answer": "the question"}
+    assert trace.output == {"answer": "the answer"}
+
+
+_CONVERSE_INPUT = [{"role": "user", "content": [{"text": "the question"}]}]
+_CONVERSE_OUTPUT = [{"role": "assistant", "content": [{"text": "the answer"}]}]
+
+
+@pytest.mark.parametrize("encode", [lambda v: v, json.dumps], ids=["list", "json-string"])
+def test_converse_shape_messages_on_a_strands_agent_span_are_read(
+    encode: Any, tmp_path: Path
+) -> None:
+    # The Bedrock Converse message shape ({"role", "content": [{"text"}]}) on the agent span's own
+    # attributes, read with the Strands grammar, which reads only the OTel {"role", "parts"} shape.
+    spans = [
+        _span(
+            "a",
+            "invoke_agent",
+            **{
+                "gen_ai.input.messages": encode(_CONVERSE_INPUT),
+                "gen_ai.output.messages": encode(_CONVERSE_OUTPUT),
+            },
+        )
+    ]
+    spans[0]["scope"] = {"name": "strands.telemetry.tracer"}
+    trace = _normalized(adot_to_otlp(spans, []), tmp_path)
+    assert trace.input == {"answer": "the question"}
+    assert trace.output == {"answer": "the answer"}
+
+
+def test_an_empty_content_attribute_is_not_content() -> None:
+    # The attribute is present but holds no message: the agent's conversation was still lost.
+    spans = [_span("a", "invoke_agent", **{"gen_ai.input.messages": "[]"})]
+    with pytest.raises(AgentCoreContentMissing):
+        adot_to_otlp(spans, [])
+
+
+def test_each_span_keeps_the_instrumentation_scope_it_was_recorded_under() -> None:
+    run = captured_run()
+    otlp = adot_to_otlp(run["span_records"], run["log_records"])
+    by_scope = {
+        group["scope"].get("name"): len(group["spans"])
+        for resource in otlp["resourceSpans"]
+        for group in resource["scopeSpans"]
+    }
+    recorded: dict[str, int] = {}
+    for span in run["span_records"]:
+        recorded[span["scope"]["name"]] = recorded.get(span["scope"]["name"], 0) + 1
+    assert by_scope == recorded
+    assert "strands.telemetry.tracer" in by_scope
+
+
+def test_a_non_strands_scope_is_not_read_with_the_strands_grammar(tmp_path: Path) -> None:
+    generic = [
+        _span("a", "invoke_agent", **{"gen_ai.input.content": "q", "gen_ai.output.content": "a"})
+    ]
+    generic[0]["scope"] = {"name": "opentelemetry.instrumentation.example"}
+    path = tmp_path / "generic.otlp.json"
+    path.write_text(json.dumps(adot_to_otlp(generic, [])), encoding="utf-8")
+    assert isinstance(detect_source(path), OTelSpans)
+
+    run = captured_run()
+    strands = tmp_path / "strands.otlp.json"
+    strands.write_text(
+        json.dumps(adot_to_otlp(run["span_records"], run["log_records"])), encoding="utf-8"
+    )
+    assert isinstance(detect_source(strands), StrandsSession)
 
 
 def test_a_non_content_bearing_span_without_a_record_is_kept() -> None:

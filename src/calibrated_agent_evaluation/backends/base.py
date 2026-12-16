@@ -218,3 +218,54 @@ def scan_traces(
     if frame is None and cell is None and ownership is None:
         return TraceScan(traces=backend.query())
     return TraceScan(traces=backend.query(frame=frame, cell=cell, ownership=ownership))
+
+
+class SkippedLabel(CalibratedAgentEvaluationModel):
+    """A label of a trace that a read left out, and why."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+    invalid_error: ClassVar[type[Exception]] = BackendError
+
+    trace_id: str
+    reason: str
+
+
+class LabelScan(CalibratedAgentEvaluationModel):
+    """One trace's labels as a store could read them: the labels, and each one it left out.
+
+    A store that keeps each label in a record of its own can hold one it cannot read back, such as
+    a Langfuse score whose envelope was damaged. ``skipped`` names each such label, so a caller
+    that copies the trace's labels copies the rest and says which it could not.
+    """
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+    invalid_error: ClassVar[type[Exception]] = BackendError
+
+    labels: list[Label]
+    skipped: tuple[SkippedLabel, ...] = ()
+
+
+@runtime_checkable
+class LabelScanningBackend(Protocol):
+    """A store that can hold a label it cannot read back."""
+
+    def scan_scores(self, trace_id: str) -> LabelScan:
+        """``get_scores``, but a stored label it cannot read is a :class:`SkippedLabel`.
+
+        Raises ``BackendError`` when the store itself can't be read.
+        """
+        ...
+
+
+def scan_labels(backend: TraceStoreBackend, trace_id: str) -> LabelScan:
+    """Read a trace's labels from ``backend``, reporting each one it leaves out.
+
+    A backend that can hold a label it cannot read (:class:`LabelScanningBackend`, e.g.
+    ``LangfuseBackend``) scans; any other returns everything ``get_scores`` does and skips nothing.
+
+    Raises:
+        BackendError: The store can't be read.
+    """
+    if isinstance(backend, LabelScanningBackend):
+        return backend.scan_scores(trace_id)
+    return LabelScan(labels=backend.get_scores(trace_id))

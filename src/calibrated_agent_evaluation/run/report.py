@@ -24,9 +24,15 @@ correction carries ``point=None`` + ``refusal_reason`` rather than a fabricated 
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import ClassVar, Literal, Self
+from typing import Any, ClassVar, Literal, Self
 
-from pydantic import ConfigDict, model_validator
+from pydantic import (
+    ConfigDict,
+    ValidationInfo,
+    ValidatorFunctionWrapHandler,
+    field_validator,
+    model_validator,
+)
 
 from calibrated_agent_evaluation._model import CalibratedAgentEvaluationModel
 from calibrated_agent_evaluation._provenance import ProvenanceStamp, capture_provenance
@@ -255,6 +261,24 @@ class ModeGate(CalibratedAgentEvaluationModel):
     threshold: float
     passed: bool
 
+    @model_validator(mode="after")
+    def _check_counts(self) -> Self:
+        # The gate refuses a mode with no verdicts, so a gated mode with none, or with more FAILs
+        # than verdicts, is a damaged record; its pass rate would divide by zero or leave [0, 1].
+        key = self.mode
+        mode = f"{key.agent}/{key.failure_type}" if key.agent else key.failure_type
+        if self.n_total < 1:
+            raise RunError(
+                f"gated mode {mode!r} has n_total={self.n_total}; a gated mode counts at least one "
+                "verdict"
+            )
+        if not 0 <= self.n_fail <= self.n_total:
+            raise RunError(
+                f"gated mode {mode!r} has n_fail={self.n_fail}, outside 0 to its "
+                f"n_total={self.n_total}"
+            )
+        return self
+
 
 class RunGateDecision(CalibratedAgentEvaluationModel):
     """The hard CI pass/fail verdict.
@@ -399,6 +423,21 @@ class RunRecord(CalibratedAgentEvaluationModel):
     schema_version: str = RUN_SCHEMA_VERSION
     # Seed/resamples of the trend's corrected rates and the gate threshold applied.
     provenance: ProvenanceStamp
+
+    @field_validator("gate_modes", mode="wrap")
+    @classmethod
+    def _name_the_run_of_a_damaged_gate_mode(
+        cls, value: Any, handler: ValidatorFunctionWrapHandler, info: ValidationInfo
+    ) -> Any:
+        # A gated mode's own check knows its mode but not the run; a store holds many runs.
+        try:
+            return handler(value)
+        except RunError as exc:
+            run_id = info.data.get("run_id")
+            raise RunError(
+                f"RunRecord(run_id={run_id!r}) gate_modes: {exc}. The record is damaged; restore "
+                "it from a copy, or run `calibrated-agent-evaluation run` again to record a new one"
+            ) from exc
 
     @model_validator(mode="after")
     def _check_invariants(self) -> Self:

@@ -80,10 +80,13 @@ def close_all() -> None:
 class Account:
     """Guarded clients for one region with a stubbed control plane.
 
-    ``fail`` maps an operation name to the transport error it raises.
+    ``fail`` maps an operation name to the transport error, or the Ctrl-C, it raises. The stub
+    takes only a queued call, so queue that call's answer too; the failure comes before it.
     """
 
-    def __init__(self, *, region: str | None = REGION, fail: dict[str, Exception] | None = None):
+    def __init__(
+        self, *, region: str | None = REGION, fail: dict[str, BaseException] | None = None
+    ):
         session = boto3.Session(
             region_name=region, aws_access_key_id="testing", aws_secret_access_key="testing"
         )
@@ -100,6 +103,24 @@ class Account:
         self.stub = Stubber(self.clients.client(SERVICE)) if region else Stubber(None)  # pyright: ignore[reportArgumentType]
         if region:
             self.stub.activate()
+
+    def without_schema_type(self) -> Account:
+        """Drop ``schemaType`` from every ``GetDataset`` answer and ``ListDatasets`` summary.
+
+        Seen live: AgentCore leaves the field out of both, although its botocore model marks it
+        required, so the stub (which checks every answer against the model) can't queue such an
+        answer. The answers are queued whole and the field is removed once the call returns.
+        """
+
+        def drop(parsed: dict[str, Any], **_: Any) -> None:
+            parsed.pop("schemaType", None)
+            for summary in parsed.get("datasets", []):
+                summary.pop("schemaType", None)
+
+        events = self.clients.client(SERVICE).meta.events
+        for operation in ("GetDataset", "ListDatasets"):
+            events.register(f"after-call.{SERVICE}.{operation}", drop)
+        return self
 
     def respond(self, method: str, response: dict[str, Any], params: Any = None) -> Account:
         self.stub.add_response(method, response, params)
@@ -119,7 +140,19 @@ class Account:
             response["nextToken"] = next_token
         return self.respond("list_datasets", response)
 
-    def existing(self, *, schema: str = PREDEFINED, dataset_id: str = DATASET_ID) -> Account:
+    def existing(
+        self,
+        *,
+        schema: str = PREDEFINED,
+        dataset_id: str = DATASET_ID,
+        status: str = "ACTIVE",
+        draft: str = "UNMODIFIED",
+        count: int = 2,
+    ) -> Account:
+        """The dataset's ``ListDatasets`` summary; ``draft`` and ``count`` describe its draft.
+
+        The defaults are a draft that matches a two-example newest version, as ``versions`` lists.
+        """
         return self.respond(
             "list_datasets",
             {
@@ -128,9 +161,10 @@ class Account:
                         "datasetArn": ARN,
                         "datasetId": dataset_id,
                         "datasetName": NAME,
-                        "status": "ACTIVE",
+                        "status": status,
+                        "draftStatus": draft,
                         "schemaType": schema,
-                        "exampleCount": 2,
+                        "exampleCount": count,
                         "createdAt": WHEN,
                         "updatedAt": WHEN,
                     }
@@ -138,12 +172,13 @@ class Account:
             },
         )
 
-    def versions(self, *numbers: int) -> Account:
+    def versions(self, *numbers: int, count: int = 2) -> Account:
+        """``ListDatasetVersions`` listing ``numbers``, each holding ``count`` examples."""
         return self.respond(
             "list_dataset_versions",
             {
                 "versions": [
-                    {"datasetVersion": str(n), "exampleCount": 2, "createdAt": WHEN}
+                    {"datasetVersion": str(n), "exampleCount": count, "createdAt": WHEN}
                     for n in numbers
                 ]
             },

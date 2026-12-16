@@ -39,6 +39,7 @@ from calibrated_agent_evaluation.agentcore.errors import (
     AgentCoreEvaluatorUnreadable,
     AgentCoreNoPassDirection,
     AgentCoreRatingScaleMalformed,
+    AgentCoreRatingScaleUnsupported,
     AgentCoreScoreOffScale,
 )
 from calibrated_agent_evaluation.schema.types import Outcome
@@ -164,11 +165,17 @@ def _qualified_lambda(config: dict[str, Any]) -> str | None:
     Only a version-qualified ARN (``…:function:name:3``) pins the code that was certified; an
     unqualified ARN or a ``$LATEST``/alias qualifier can be repointed, so it cannot be certified.
     """
-    arn = ((config.get("codeBased") or {}).get("lambdaConfig") or {}).get("lambdaArn")
-    if not isinstance(arn, str) or ":" not in arn:
+    arn = _lambda_arn(config)
+    if arn is None or ":" not in arn:
         return None
     qualifier = arn.rsplit(":", 1)[-1]
     return arn if qualifier.isdigit() else None
+
+
+def _lambda_arn(config: dict[str, Any]) -> str | None:
+    """A ``CustomCode`` evaluator's Lambda ARN as its configuration gives it, qualified or not."""
+    arn = ((config.get("codeBased") or {}).get("lambdaConfig") or {}).get("lambdaArn")
+    return arn if isinstance(arn, str) and arn else None
 
 
 def _rating_scale(config: dict[str, Any]) -> tuple[ScaleValue, ...]:
@@ -212,6 +219,56 @@ def _rating_scale(config: dict[str, Any]) -> tuple[ScaleValue, ...]:
     return tuple(rungs)
 
 
+# Why each kind of rating scale AgentCore publishes besides a numerical one gives no verdict.
+_UNREADABLE_SCALES = {
+    "categorical": "its labels have no published order or pass side",
+    "multiDimensional": (
+        "it scores several dimensions, none with a published pass side, and a judge gives one "
+        "verdict per trace"
+    ),
+}
+
+
+def _non_numerical_scale(config: dict[str, Any]) -> str | None:
+    """The kind of rating scale ``config`` publishes when it is not numerical, else ``None``.
+
+    AgentCore publishes ``numerical``, ``categorical`` or ``multiDimensional``; any kind but
+    ``numerical`` that holds anything is returned (the first by name, should there be several).
+    """
+    scale = (config.get("llmAsAJudge") or {}).get("ratingScale")
+    if not isinstance(scale, dict):
+        return None
+    kinds = sorted(str(kind) for kind, rungs in scale.items() if kind != "numerical" and rungs)
+    return kinds[0] if kinds else None
+
+
+def _require_numerical_scale(config: dict[str, Any], *, name: str, base_id: str | None) -> None:
+    """Refuse a judge whose scoring evaluator publishes a rating scale that is not numerical.
+
+    Raises :class:`AgentCoreRatingScaleUnsupported` naming the evaluator, the kind of scale and,
+    for a categorical one, its labels.
+    """
+    kind = _non_numerical_scale(config)
+    if kind is None:
+        return
+    rungs = ((config.get("llmAsAJudge") or {}).get("ratingScale") or {}).get(kind)
+    labels = [
+        str(rung["label"])
+        for rung in (rungs if isinstance(rungs, list) else [])
+        if isinstance(rung, dict) and rung.get("label")
+    ]
+    shown = f" (labels {', '.join(map(repr, labels))})" if kind == "categorical" and labels else ""
+    whose = f"its base evaluator {base_id!r} publishes" if base_id else "it publishes"
+    why = _UNREADABLE_SCALES.get(kind, "it is not an ordered numerical scale")
+    raise AgentCoreRatingScaleUnsupported(
+        f"evaluator {name!r} cannot be a judge: {whose} a {kind} rating scale{shown}, and a judge "
+        f"reads its verdict from a value's place on a numerical scale. Here {why}, so reading a "
+        "result as PASS or FAIL would be a guess, and the judge is refused before any billed "
+        "call. Use an evaluator with a numerical rating scale, such as a Custom evaluator whose "
+        "rungs are scored values (0.0 for a fail and 1.0 for a pass, say)"
+    )
+
+
 def outcome_for_value(
     value: float, rating_scale: tuple[ScaleValue, ...], *, inverted: bool = False
 ) -> Outcome:
@@ -246,8 +303,12 @@ def classify_evaluator(evaluator: dict[str, Any]) -> CalibratabilityClass:
     ``Custom`` is calibratable; ``CustomDerived`` only with a pinned model; ``CustomCode`` only when
     pinned to a qualified Lambda version. Everything else — ``Builtin``, ``ThirdParty``, or an
     evaluator type this version does not recognise — is advisory-only, the conservative default.
+    An evaluator whose rating scale is not numerical (categorical or multi-dimensional) is
+    advisory-only whatever its type, since no judge can read its verdicts.
     """
     config = evaluator.get("evaluatorConfig") or {}
+    if _non_numerical_scale(config) is not None:
+        return CalibratabilityClass.ADVISORY_ONLY
     return _calibratability(
         evaluator.get("evaluatorType"), _pinned_model(config), _qualified_lambda(config)
     )
@@ -266,22 +327,42 @@ def _calibratability(
     return CalibratabilityClass.ADVISORY_ONLY
 
 
+_CERTIFIABLE = (
+    "Use a Custom evaluator, a CustomDerived one with a pinned model, or a CustomCode one pinned "
+    "to a qualified Lambda version to certify"
+)
+
+
 def require_calibratable(judge: AgentCoreJudge) -> None:
     """Refuse an advisory-only evaluator, naming why it can never be certified.
 
     An advisory-only evaluator can never obtain a certifying calibration record, so the existing
-    score gate refuses it like any uncertified judge. This check makes the reason explicit (the
-    evaluator type AWS can change) rather than a bare "no calibration". Nothing in Calibrated Agent
-    Evaluation calls it yet: certifying and calibrating AgentCore judges comes in a later feature,
-    which is expected to call it before calibrating.
+    score gate refuses it like any uncertified judge. This check makes the reason explicit rather
+    than a bare "no calibration": an evaluator type AWS can change, or, for a ``CustomCode``
+    evaluator, a Lambda function not pinned to a published version, whose code its owner can
+    change, or no Lambda function named at all. Calibrating an AgentCore judge and attaching it
+    online call it before any billed call.
     """
-    if judge.calibratability is CalibratabilityClass.ADVISORY_ONLY:
-        raise AgentCoreAdvisoryOnly(
-            f"evaluator {judge.evaluator_id!r} is {judge.evaluator_type!r}, which AWS can change "
-            "without notice; it stays advisory and cannot be certified or used as a gate. Use a "
-            "Custom evaluator, a CustomDerived one with a pinned model, or a CustomCode one pinned "
-            "to a qualified Lambda version to certify"
+    if judge.calibratability is not CalibratabilityClass.ADVISORY_ONLY:
+        return
+    if judge.evaluator_type == "CustomCode" and judge.lambda_arn is None:
+        reason = (
+            "but its configuration names no Lambda function, so no published version pins the "
+            "code that decides its verdicts"
         )
+    elif judge.evaluator_type == "CustomCode":
+        # Its Lambda is unqualified, $LATEST or an alias: the function's owner, not AWS, can
+        # change the code that decides its verdicts.
+        reason = (
+            "on a Lambda function that is not pinned to a published version (its ARN names no "
+            "version, or $LATEST or an alias), so whoever owns the function can change its code"
+        )
+    else:
+        reason = "which AWS can change without notice"
+    raise AgentCoreAdvisoryOnly(
+        f"evaluator {judge.evaluator_id!r} is {judge.evaluator_type!r}, {reason}; it stays "
+        f"advisory and cannot be certified or used as a gate. {_CERTIFIABLE}"
+    )
 
 
 def _iso(value: Any) -> str:
@@ -362,6 +443,9 @@ class AgentCoreJudge:
     config_digest: str
     pinned_model: str | None = None
     lambda_version_arn: str | None = None
+    # The Lambda ARN a CustomCode evaluator's configuration names, pinned or not; None when it
+    # names none. Only says why such an evaluator stays advisory; the fingerprint leaves it out.
+    lambda_arn: str | None = None
     rating_scale: tuple[ScaleValue, ...] = ()
     # The evaluator (or a derived evaluator's base) scores failures high, so its outcome is flipped.
     inverted: bool = False
@@ -427,8 +511,9 @@ def judge_from_evaluator(
     derived evaluator comes without its base's document (or with another evaluator's),
     :class:`AgentCoreEvaluatorLevelUnsupported` for an evaluator whose own level is not ``TRACE``,
     :class:`AgentCoreEvaluatorUnreadable` for a ``Custom`` evaluator read without its instructions
-    or rating scale, :class:`AgentCoreNoPassDirection` for an evaluator whose score has no pass
-    direction, and
+    or rating scale, :class:`AgentCoreRatingScaleUnsupported` for an evaluator (or a derived
+    evaluator's base) whose rating scale is categorical or multi-dimensional,
+    :class:`AgentCoreNoPassDirection` for an evaluator whose score has no pass direction, and
     :class:`AgentCoreRatingScaleMalformed` for a scale that cannot be read.
     """
     raw_level = evaluator.get("level")
@@ -451,6 +536,9 @@ def judge_from_evaluator(
         scoring = base_evaluator.get("evaluatorConfig") or {}
         base_updated_at = _iso(base_evaluator.get("updatedAt"))
         names.add(base_id)
+    _require_numerical_scale(
+        scoring, name=name, base_id=base_id if isinstance(base_id, str) and base_id else None
+    )
     inverted = scores_inverted(names)
     return AgentCoreJudge(
         judge_id=judge_id,
@@ -461,6 +549,7 @@ def judge_from_evaluator(
         config_digest=config_digest(evaluator),
         pinned_model=_pinned_model(config),
         lambda_version_arn=_qualified_lambda(config),
+        lambda_arn=_lambda_arn(config),
         rating_scale=_rating_scale(scoring),
         inverted=inverted,
         base_updated_at=base_updated_at,

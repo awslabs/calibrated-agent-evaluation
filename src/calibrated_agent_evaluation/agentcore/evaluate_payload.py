@@ -58,6 +58,8 @@ from calibrated_agent_evaluation.agentcore.errors import (
 )
 
 if TYPE_CHECKING:
+    from collections.abc import Sequence
+
     from calibrated_agent_evaluation.schema.types import Span, Trace
 
 # The boto3 ``evaluationInput`` wire shape (``sessionSpans`` and friends). A plain dict confined to
@@ -376,6 +378,33 @@ MAX_ASSERTIONS = 100
 _TURN_PREFIX = re.compile(r"t([1-9][0-9]*):")
 
 
+def require_sendable_assertions(assertions: Sequence[str], *, owner: str) -> None:
+    """Refuse assertions one ``Evaluate`` reference input cannot carry, before any billed call.
+
+    A caller that holds a conversation's assertions before the conversation runs (a scenario)
+    checks them here, so a run that judging would refuse is refused before it starts.
+
+    Args:
+        assertions: The assertions, in order.
+        owner: What holds them, as the message names it, e.g. ``"scenario 'ORD-1'"``.
+
+    Raises:
+        AgentCoreBlankAssertion: An assertion is empty or only whitespace.
+        AgentCoreEvaluateLimitExceeded: More than :data:`MAX_ASSERTIONS` assertions.
+    """
+    blank = [index for index, text in enumerate(assertions, start=1) if not text.strip()]
+    if blank:
+        raise AgentCoreBlankAssertion(
+            f"{owner} has a blank assertion (number {', '.join(map(str, blank))}), which asserts "
+            "nothing; give it text or remove it from the scenario. Refused before any billed call"
+        )
+    if len(assertions) > MAX_ASSERTIONS:
+        raise AgentCoreEvaluateLimitExceeded(
+            f"{owner} has {len(assertions)} assertions, and one Evaluate reference input takes at "
+            f"most {MAX_ASSERTIONS}; refused before any billed call"
+        )
+
+
 def is_conversation_trace(trace: Trace) -> bool:
     """Whether ``trace`` is a simulated conversation: its input carries the transcript."""
     return isinstance(trace.input.get("conversation"), list)
@@ -418,19 +447,7 @@ def conversation_to_evaluation_input(
         raise AgentCoreNotAConversation(
             f"conversation trace {trace.trace_id!r} has assertions that are not a list of strings"
         )
-    blank = [index for index, text in enumerate(assertions, start=1) if not text.strip()]
-    if blank:
-        raise AgentCoreBlankAssertion(
-            f"conversation trace {trace.trace_id!r} has a blank assertion (number "
-            f"{', '.join(map(str, blank))}), which asserts nothing; give it text or remove it from "
-            "the scenario. Refused before any billed call"
-        )
-    if len(assertions) > MAX_ASSERTIONS:
-        raise AgentCoreEvaluateLimitExceeded(
-            f"conversation trace {trace.trace_id!r} has {len(assertions)} assertions, and one "
-            f"Evaluate reference input takes at most {MAX_ASSERTIONS}; refused before any billed "
-            "call"
-        )
+    require_sendable_assertions(assertions, owner=f"conversation trace {trace.trace_id!r}")
     documents = trace_to_evaluation_input(trace)["sessionSpans"]
     if len(documents) > MAX_SESSION_SPANS:
         raise AgentCoreEvaluateLimitExceeded(

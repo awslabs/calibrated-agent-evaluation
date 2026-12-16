@@ -12,13 +12,14 @@ from typing import Any
 
 import pytest
 
-from _helpers import FIXTURES, load_corpus_trace, load_quickstart_trace
+from _helpers import FIXTURES, load_corpus_trace, load_quickstart_trace, parity_sha256
 from calibrated_agent_evaluation.agentcore.errors import AgentCoreContentUnserializable
 from calibrated_agent_evaluation.agentcore.evaluate_payload import (
     aws_span_id,
     aws_trace_id,
     trace_to_evaluation_input,
 )
+from calibrated_agent_evaluation.backends.base import TraceStoreBackend
 from calibrated_agent_evaluation.schema.types import Span, ToolCall, Trace
 
 _SYNTHETIC = "calibrated_agent_evaluation.timestamps.synthetic"
@@ -179,6 +180,19 @@ def test_one_trace_ingested_from_two_sources_serializes_to_the_same_document_sha
     assert shared, "the two captures share tool calls"
     assert shared <= tools(strands_docs)
     assert shared <= tools(inspect_docs)
+
+
+def test_a_stored_copy_of_a_trace_builds_the_same_evaluate_request_from_either_store(
+    either_store: TraceStoreBackend,
+) -> None:
+    # ORD-1002 holds amount_usd 149.0, which the request carries as JSON text: a store that hands
+    # the number back as 149 changes the text the Evaluate call scores.
+    original = load_corpus_trace("ORD-1002")
+    either_store.put_trace(original)
+
+    from_store = trace_to_evaluation_input(either_store.get_trace("ORD-1002"))
+
+    assert parity_sha256(from_store) == parity_sha256(trace_to_evaluation_input(original))
 
 
 def test_a_single_span_trace_serializes_to_just_that_span() -> None:

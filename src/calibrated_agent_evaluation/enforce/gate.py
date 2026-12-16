@@ -62,6 +62,8 @@ def enforce_score_gate(record: CalibrationRecord, judge: Judge) -> None:
 def warn_error_analysis_first(judge_id: str, human_label_count: int) -> EnforcementDecision | None:
     """Warn that error analysis precedes scoring when no human labels exist yet.
 
+    ``judge_id`` is the id of whatever is scoring: a judge, or a code scorer's rater id
+    (``scorer:<name>@<hash>``). The message names it by that id and does not call it a judge.
     Returns a ``warning`` decision when ``human_label_count == 0`` (observe -> open-code -> cluster
     -> evaluate comes before pick-metric -> score); returns ``None`` when labels already exist.
     """
@@ -73,7 +75,7 @@ def warn_error_analysis_first(judge_id: str, human_label_count: int) -> Enforcem
         inputs={"judge_id": judge_id, "human_label_count": str(human_label_count)},
         outcome="warned",
         message=(
-            f"scoring judge {judge_id!r} before any human labels exist: error analysis "
+            f"scoring with {judge_id!r} before any human labels exist: error analysis "
             "(observe -> open-code -> cluster -> evaluate) precedes scoring."
         ),
         nudge="Run error analysis and record human labels before requesting a score.",

@@ -15,7 +15,7 @@ from typing import TYPE_CHECKING
 if TYPE_CHECKING:
     from calibrated_agent_evaluation._install import InstallSource
 
-__all__ = ["CalibratedAgentEvaluationDataError", "MissingExtraError"]
+__all__ = ["CalibratedAgentEvaluationDataError", "Interrupted", "MissingExtraError"]
 
 
 class CalibratedAgentEvaluationDataError(Exception):
@@ -41,7 +41,17 @@ class MissingExtraError(CalibratedAgentEvaluationDataError):
         super().__init__(f"{purpose} needs the {names} extra; install it with: {self.hint}")
 
 
+class Interrupted(KeyboardInterrupt):
+    """A Ctrl-C that says what the interrupted work left behind and how to finish it.
+
+    It is still a ``KeyboardInterrupt``, so code that stops on Ctrl-C stops on it. Its message,
+    such as "dataset 'x' (x-AbC) was created but holds no version yet; publish again to finish",
+    is what the CLI prints after saying the command was interrupted.
+    """
+
+
 # Public home is calibrated_agent_evaluation.schema.errors, which re-exports them; tracebacks and
 # the reference say so.
 CalibratedAgentEvaluationDataError.__module__ = "calibrated_agent_evaluation.schema.errors"
 MissingExtraError.__module__ = "calibrated_agent_evaluation.schema.errors"
+Interrupted.__module__ = "calibrated_agent_evaluation.schema.errors"

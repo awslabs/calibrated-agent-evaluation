@@ -23,6 +23,7 @@ from _agentcore_runtime_fakes import (
     add_invocation_response,
     add_preflight_responses,
     add_stop_response,
+    sse_body,
 )
 from calibrated_agent_evaluation.agentcore import (
     AgentCoreRuntimeExecutor,
@@ -30,7 +31,15 @@ from calibrated_agent_evaluation.agentcore import (
     RuntimeInvocationError,
     RuntimeTarget,
 )
-from calibrated_agent_evaluation.synth.conversation import ConversationTurn
+from calibrated_agent_evaluation.normalize.content import as_object
+from calibrated_agent_evaluation.schema.types import Trace
+from calibrated_agent_evaluation.synth.conversation import (
+    ConversationTurn,
+    UserTurn,
+    assemble_conversation_trace,
+    message_text,
+    run_simulated_conversation,
+)
 
 _CONVERSATION = "ORD-1001-sim"
 
@@ -280,3 +289,64 @@ def test_a_turn_on_a_session_id_that_is_not_a_runs_is_refused() -> None:
     )
     with pytest.raises(RuntimeInvocationError, match="session ID"):
         turn_run_ids("not-a-session")
+
+
+class _ListeningUser:
+    """A simulated user that asks one follow-up, then stops, and keeps what the agent told it."""
+
+    def __init__(self) -> None:
+        self.heard: list[str] = []
+
+    def act(self, agent_message: str) -> UserTurn:
+        self.heard.append(agent_message)
+        if len(self.heard) == 1:
+            return UserTurn(message="and for floats?", stop=False)
+        return UserTurn(message=None, stop=True, stop_reason="goal_completed")
+
+
+_FIRST_REPLY = {"code": "def add(a, b):\n    return a + b", "language": "python"}
+_LAST_REPLY = {"code": "def add(a: float, b: float):\n    return a + b", "language": "python"}
+
+
+def test_a_conversation_whose_replies_are_json_objects_keeps_their_keys(
+    tmp_path: Path, clients: StubbedAwsClients
+) -> None:
+    add_preflight_responses(clients)
+    for reply in (_FIRST_REPLY, _LAST_REPLY):
+        add_invocation_response(clients, sse_body({"response": json.dumps(reply)}))
+    add_stop_response(clients)
+    user = _ListeningUser()
+
+    with _executor(clients, tmp_path) as executor:
+
+        def agent_turn(turn: ConversationTurn, history: list[dict[str, Any]]) -> Trace:
+            task = AgentCoreRuntimeTask(prompt=message_text(history[-1]), conversation=turn)
+            [trace] = executor.run(task)
+            return trace
+
+        run = run_simulated_conversation(
+            user,
+            agent_turn,
+            conversation_id=_CONVERSATION,
+            opening="write me an add function",
+            max_turns=4,
+            on_end=lambda: executor.end_conversation(_CONVERSATION),
+        )
+    trace = assemble_conversation_trace(
+        run,
+        scenario_id=_CONVERSATION,
+        goal="Get an add function.",
+        assertions=[],
+        simulator="agentcore",
+        frame="discovery",
+        taxonomy_cell={},
+    )
+
+    # The simulated user and the transcript get each reply as the JSON the agent sent, keys and
+    # all, not its values run together.
+    replies = [m["text"] for m in run.transcript if m["role"] == "assistant"]
+    assert [json.loads(text) for text in replies] == [_FIRST_REPLY, _LAST_REPLY]
+    assert [json.loads(text) for text in user.heard] == [_FIRST_REPLY, _LAST_REPLY]
+    # The stored output is the last reply as that object, as a single-turn run stores it.
+    assert trace.output == _LAST_REPLY == run.turn_traces[-1].output
+    assert trace.output == as_object(json.dumps(_LAST_REPLY))

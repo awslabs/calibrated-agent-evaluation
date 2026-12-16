@@ -150,6 +150,34 @@ def test_the_bedrock_model_is_built_with_explicit_timeouts(bedrock: _RecordingBe
     assert built_custom["boto_client_config"].read_timeout == 7.5
 
 
+def test_an_output_limit_is_sent_to_bedrock_and_recorded_in_the_config(
+    bedrock: _RecordingBedrock,
+) -> None:
+    limited = models.detector_bedrock_model("m-bedrock", max_tokens=8192)
+    unlimited = models.detector_bedrock_model("m-bedrock")
+
+    _call(_wrap(limited, model_id="m-bedrock", max_live_calls=1))
+    _call(_wrap(unlimited, model_id="m-bedrock", max_live_calls=1))
+
+    built_limited, built_unlimited = bedrock.builds
+    assert built_limited["max_tokens"] == 8192
+    # Left out, the model's own default limit applies, and the config records none.
+    assert "max_tokens" not in built_unlimited
+    assert limited.get_config() == {"model_id": "m-bedrock", "max_tokens": 8192}
+    assert unlimited.get_config() == {"model_id": "m-bedrock"}
+
+
+@pytest.mark.parametrize("max_tokens", [0, -1, 2.5, True, "4096"])
+def test_an_output_limit_that_is_not_a_positive_whole_number_is_refused(max_tokens: Any) -> None:
+    with pytest.raises(DetectorConfigError) as refused:
+        models.detector_bedrock_model("m-bedrock", max_tokens=max_tokens)
+
+    assert str(refused.value) == (
+        f"max_tokens={max_tokens!r} is not an output limit: pass a whole number of tokens, 1 or "
+        "more, or leave max_tokens out to use the model's own limit"
+    )
+
+
 def test_a_throttled_live_call_is_sent_once_whatever_retries_the_environment_sets(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -183,6 +211,21 @@ def test_a_throttled_live_call_is_sent_once_whatever_retries_the_environment_set
 def test_a_non_positive_timeout_is_refused(timeout_seconds: float) -> None:
     with pytest.raises(DetectorConfigError, match="timeout_seconds"):
         models.detector_bedrock_model("m-bedrock", timeout_seconds=timeout_seconds)
+
+
+@pytest.mark.parametrize(
+    "region", ["", "US-EAST-1", 5, " us-east-1"], ids=["empty", "upper-case", "not-text", "spaced"]
+)
+def test_a_region_that_is_not_a_lowercase_region_name_is_refused_at_build(region: Any) -> None:
+    # Left unchecked, an empty region silently used the default one, an upper-case one was sent
+    # and refused by Bedrock, and a number failed inside botocore: each only at the first call.
+    with pytest.raises(DetectorConfigError) as refused:
+        models.detector_bedrock_model("m-bedrock", region=region)
+
+    assert str(refused.value) == (
+        f"region={region!r} is not an AWS region name: pass one in lower case, such as "
+        "'us-east-1', or leave region out to use the region your AWS configuration sets"
+    )
 
 
 def test_a_replay_builds_no_bedrock_model_and_opens_no_connection(
@@ -240,9 +283,19 @@ def test_a_recorded_call_replays_with_its_model_stamp(tmp_path: Path) -> None:
 
     (entry,) = _entries(path)
     assert entry["model"] == {"id": "m-1", "config": {"temperature": 0.0}}
+    # The whole stream is recorded, as Bedrock sent it, stop reason and usage included.
     assert entry["response"]["events"] == [
-        {"contentBlockDelta": {"delta": {"text": "the recor"}}},
-        {"contentBlockDelta": {"delta": {"text": "ded answer"}}},
+        {"messageStart": {"role": "assistant"}},
+        {"contentBlockDelta": {"contentBlockIndex": 0, "delta": {"text": "the recor"}}},
+        {"contentBlockDelta": {"contentBlockIndex": 0, "delta": {"text": "ded answer"}}},
+        {"contentBlockStop": {"contentBlockIndex": 0}},
+        {"messageStop": {"stopReason": "end_turn"}},
+        {
+            "metadata": {
+                "usage": {"inputTokens": 11, "outputTokens": 6, "totalTokens": 17},
+                "metrics": {"latencyMs": 0},
+            }
+        },
     ]
 
     replayer = _wrap(
@@ -332,6 +385,15 @@ def _config_with_a_key_json_cannot_hold(tmp_path: Path, monkeypatch: pytest.Monk
     models.prepare_model(_ConfiguredAs({"model_id": "m-1", "stop": {("a", "b"): 1}}))
 
 
+def _config_with_an_object_value(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    # Recorded as its str(), the value would carry a memory address no later process matches.
+    models.prepare_model(_ConfiguredAs({"model_id": "m-1", "client": object()}))
+
+
+def _config_with_a_nan_value(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    models.prepare_model(_ConfiguredAs({"model_id": "m-1", "temperature": float("nan")}))
+
+
 class _Unsearchable(type(Path())):
     """A path whose existence cannot be checked, as when a directory on it cannot be searched."""
 
@@ -387,6 +449,17 @@ def _cassette_that_cannot_be_loaded(tmp_path: Path, monkeypatch: pytest.MonkeyPa
             "configure the model with plain JSON data under string keys",
         ),
         (
+            _config_with_an_object_value,
+            "the model's configuration cannot be recorded as JSON (TypeError: Object of type "
+            "object is not JSON serializable)",
+            "configure the model with plain JSON data under string keys",
+        ),
+        (
+            _config_with_a_nan_value,
+            "the model's configuration cannot be recorded as JSON (ValueError",
+            "configure the model with plain JSON data under string keys",
+        ),
+        (
             _cassette_path_that_cannot_be_checked,
             "cannot be checked (PermissionError",
             "check that the path and the directories above it can be read, or pass another "
@@ -404,6 +477,8 @@ def _cassette_that_cannot_be_loaded(tmp_path: Path, monkeypatch: pytest.MonkeyPa
         "a configured model id that is not text",
         "an empty passed model id",
         "a config JSON cannot hold",
+        "a config holding an object",
+        "a config holding NaN",
         "a cassette path that cannot be checked",
         "a cassette that cannot be loaded",
     ],

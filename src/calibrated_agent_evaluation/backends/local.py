@@ -98,6 +98,11 @@ def _rekey_spans(conn: sqlite3.Connection) -> None:
             )
 
 
+def store_file(root: str | Path) -> Path:
+    """The database file a :class:`LocalBackend` rooted at ``root`` opens (or creates)."""
+    return Path(root) / "store.sqlite3"
+
+
 def _trace_from_doc(doc: str) -> Trace:
     """A stored trace doc decoded, a corrupt one raised as the store's typed error."""
     try:
@@ -126,7 +131,7 @@ class LocalBackend:
         else:
             root_path = Path(root)
             root_path.mkdir(parents=True, exist_ok=True)
-            self._db_path = str(root_path / "store.sqlite3")
+            self._db_path = str(store_file(root_path))
         # One connection, used from the thread that opened it (sqlite3's default check).
         self._conn = sqlite3.connect(self._db_path)
         self._conn.executescript(_SCHEMA)

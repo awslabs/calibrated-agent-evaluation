@@ -581,6 +581,44 @@ def test_a_trial_that_matched_on_its_last_read_before_the_bound_gets_its_confirm
     assert len(source.read_decisions(trials)) == 20
 
 
+def test_a_trial_confirmed_after_the_deadline_returns_its_decisions_past_the_bound(
+    clock: dict[str, float],
+) -> None:
+    trial, record = _run("0" * 31 + "5", 1)
+    spans = _settled_spans(record.w3c_trace_id)
+    # Each read takes 40 s (two 20 s queries): the first one matches, past the 30 s bound, and the
+    # read that confirms it starts after the bound.
+    logs = _TimedLogs(
+        {record.w3c_trace_id: [spans]}, {record.w3c_trace_id: spans}, clock=clock, cost=20.0
+    )
+    source = AgentCorePolicyDecisionSource(
+        cast(Any, logs), run_records=lambda: [record], settle_deadline_seconds=30
+    )
+
+    [decision] = source.read_decisions([trial])[trial.probe_trace_id].decisions
+
+    assert decision.decision == "deny"
+    assert logs.per_trace[record.w3c_trace_id] == 2
+    # The bound is not a ceiling: the read ends well past it, after its confirming read.
+    assert clock["t"] > 30 + 40
+
+
+def test_an_empty_trial_whose_reads_take_time_ends_past_the_bound(
+    clock: dict[str, float],
+) -> None:
+    trial, record = _run("0" * 31 + "6", 1)
+    # Each read takes 8 s: the one in progress at the 30 s bound finishes before the trial settles.
+    logs = _TimedLogs({}, {}, clock=clock, cost=4.0)
+    source = AgentCorePolicyDecisionSource(
+        cast(Any, logs), run_records=lambda: [record], settle_deadline_seconds=30
+    )
+
+    answer = source.read_decisions([trial])
+
+    assert answer[trial.probe_trace_id].decisions == ()
+    assert clock["t"] > 30
+
+
 def test_a_settled_trial_is_not_read_again(clock: dict[str, float]) -> None:
     trials, records = _runs(2)
     fast, slow = (r.w3c_trace_id for r in records)

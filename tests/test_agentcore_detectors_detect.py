@@ -15,6 +15,8 @@ from __future__ import annotations
 
 import hashlib
 import json
+import subprocess
+import sys
 from datetime import UTC, datetime
 from importlib.metadata import version
 from pathlib import Path
@@ -25,13 +27,14 @@ import pytest
 pytest.importorskip("strands_evals")
 
 from botocore.exceptions import EndpointConnectionError, ReadTimeoutError
+from strands.types.event_loop import StopReason
 from strands.types.exceptions import ContextWindowOverflowException
 from strands_evals.detectors import failure_detector
 from strands_evals.detectors.chunking import would_exceed_context
 from strands_evals.detectors.prompt_templates.failure_detection import failure_detection_v0
 
 from _detector_fakes import ScriptedModel, spy_connections
-from _helpers import FIXTURES, make_span, make_tool_call, make_trace
+from _helpers import FIXTURES, load_corpus_trace, make_span, make_tool_call, make_trace
 from calibrated_agent_evaluation.agentcore.detectors import detect
 from calibrated_agent_evaluation.agentcore.detectors.detect import FailureDetector
 from calibrated_agent_evaluation.agentcore.detectors.session import (
@@ -45,10 +48,13 @@ from calibrated_agent_evaluation.agentcore.errors import (
     DetectorCallError,
     DetectorCallLimitExceeded,
     DetectorConfigError,
+    DetectorLibraryMismatch,
+    DetectorOutputCutOff,
     DetectorOutputError,
     DetectorSessionTooLarge,
     SessionConversionError,
 )
+from calibrated_agent_evaluation.backends.base import TraceStoreBackend
 from calibrated_agent_evaluation.execute import CassetteMiss, CassetteModelMismatch, Mode
 from calibrated_agent_evaluation.normalize import OTelSpans, normalize
 from calibrated_agent_evaluation.schema.types import Trace
@@ -88,9 +94,12 @@ def _answer(*entries: dict[str, Any]) -> str:
 
 
 def _detector(
-    *responses: str | BaseException, config: dict[str, Any] | None = None, **options: Any
+    *responses: str | BaseException,
+    config: dict[str, Any] | None = None,
+    stop_reason: StopReason = "end_turn",
+    **options: Any,
 ) -> tuple[FailureDetector, ScriptedModel]:
-    scripted = ScriptedModel(responses, config=config)
+    scripted = ScriptedModel(responses, config=config, stop_reason=stop_reason)
     options.setdefault("max_live_calls", 1)
     options.setdefault("now", NOW)
     return FailureDetector(scripted, **options), scripted
@@ -337,8 +346,34 @@ def test_a_prompt_over_the_check_only_with_its_instructions_is_refused_before_an
     [
         ContextWindowOverflowException("the request is over the model's input limit"),
         RuntimeError("Input is too long for requested model"),
+        RuntimeError("prompt is too long: 250000 tokens > 200000 maximum"),
+        RuntimeError(
+            "This model's maximum context length is 8192 tokens. Please reduce the length of the "
+            "prompt"
+        ),
+        # Bedrock's own messages about the input's size, as Strands' Bedrock model lists them.
+        RuntimeError(
+            "An error occurred (ValidationException) when calling the ConverseStream operation: "
+            "input length and `max_tokens` exceed context limit"
+        ),
+        RuntimeError(
+            "An error occurred (ValidationException) when calling the ConverseStream operation: "
+            "too many total text bytes"
+        ),
+        RuntimeError(
+            "An error occurred (ValidationException) when calling the ConverseStream operation: "
+            "Input Tokens Exceeded"
+        ),
     ],
-    ids=["context window overflow", "too-long message"],
+    ids=[
+        "context window overflow",
+        "too-long input",
+        "too-long prompt",
+        "context length",
+        "input and max_tokens over the context limit",
+        "too many text bytes",
+        "input tokens exceeded",
+    ],
 )
 def test_a_model_context_overflow_is_refused_without_a_second_call(
     corpus_ord: Trace, overflow: Exception
@@ -352,16 +387,66 @@ def test_a_model_context_overflow_is_refused_without_a_second_call(
     assert len(scripted.calls) == 1
 
 
+@pytest.mark.parametrize(
+    "refusal",
+    [
+        RuntimeError("ValidationException: max_tokens: 64000 > 32000, the most this model allows"),
+        RuntimeError("ValidationException: a stop sequence is too long for this model"),
+    ],
+    ids=["max_tokens over the model's maximum", "a stop sequence too long"],
+)
+def test_a_max_tokens_configuration_error_is_a_call_error_not_too_large(
+    corpus_ord: Trace, refusal: Exception
+) -> None:
+    # The library reads "max_tokens" and "too long" anywhere as an overflow; these are about the
+    # request's settings, so a smaller trace would not help.
+    detector, scripted = _detector(refusal, _answer(), max_live_calls=2)
+
+    with pytest.raises(DetectorCallError, match="ORD-1001") as refused:
+        detector.detect(corpus_ord)
+    assert refused.value.__cause__ is refusal
+    assert CALL_FAILED in str(refused.value)
+    assert "smaller trace" not in str(refused.value)
+    assert len(scripted.calls) == 1
+
+
+def _assert_names_the_library_and_the_surface_check(message: str) -> None:
+    assert f"The installed strands-agents-evals {version('strands-agents-evals')}" in message
+    assert "install strands-agents-evals 1.6.0" in message
+    assert "tests/test_agentcore_detectors_surface.py" in message
+    assert "smaller trace" not in message
+
+
+def test_a_vendor_prompt_change_while_the_preflight_fits_names_vendor_drift_and_the_surface_check(
+    corpus_ord: Trace, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    real_call_model = failure_detector._call_model  # pyright: ignore[reportPrivateUsage]
+
+    def one_space_more(model: Any, *, system_prompt: str, user_prompt: str) -> str:
+        # A release that builds its prompt differently, here by one trailing space.
+        return real_call_model(model, system_prompt=system_prompt, user_prompt=f"{user_prompt} ")
+
+    monkeypatch.setattr(failure_detector, "_call_model", one_space_more)
+    detector, scripted = _detector(_answer(), max_live_calls=2)
+
+    with pytest.raises(DetectorLibraryMismatch, match="ORD-1001") as refused:
+        detector.detect(corpus_ord)
+    _assert_names_the_library_and_the_surface_check(str(refused.value))
+    assert scripted.calls == []
+
+
 def test_the_vendors_chunked_path_is_refused_before_any_call(
     corpus_ord: Trace, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     # The library chunks when its own check says the prompt is too long; the trace has 4 spans,
-    # enough for it to split.
+    # enough for it to split. The detector's own check, the same function, let it through, so the
+    # library's sizing is not the one the adapter was checked against.
     monkeypatch.setattr(failure_detector, "would_exceed_context", lambda *_a, **_k: True)
     detector, scripted = _detector(_answer(), max_live_calls=2)
 
-    with pytest.raises(DetectorSessionTooLarge, match="ORD-1001"):
+    with pytest.raises(DetectorLibraryMismatch, match="ORD-1001") as refused:
         detector.detect(corpus_ord)
+    _assert_names_the_library_and_the_surface_check(str(refused.value))
     assert scripted.calls == []
 
 
@@ -480,6 +565,106 @@ def test_unreadable_or_malformed_responses_are_refused(
         _detect(corpus_ord, response)
     assert problem in str(refused.value)
     assert "Detect the trace again" in str(refused.value)
+    assert "cassette" not in str(refused.value)
+
+
+# How a refusal says to ask the model again past an answer a cassette holds.
+RECORD_AGAIN = (
+    "in record mode (cassette_mode='record', or CALIBRATED_AGENT_EVALUATION_CASSETTE_MODE=record)"
+)
+
+
+@pytest.mark.parametrize(
+    "rejected",
+    [
+        "not json",
+        _answer(_entry("ORD-1001/orderbot", _finding("made-up-category", "high", "evidence"))),
+    ],
+    ids=["an unreadable answer", "an unknown category"],
+)
+def test_a_rejected_answer_in_a_cassette_says_it_is_cached_and_how_to_record_it_again(
+    corpus_ord: Trace, tmp_path: Path, rejected: str
+) -> None:
+    path = tmp_path / "detector.cassette.json"
+    first, scripted = _detector(
+        rejected, _answer(), cassette_path=path, cassette_mode=Mode.AUTO, max_live_calls=2
+    )
+
+    with pytest.raises(DetectorOutputError, match="ORD-1001") as refused:
+        first.detect(corpus_ord)
+    message = str(refused.value)
+    assert f"This answer is cached in the cassette {path}" in message
+    assert f"detect the trace again {RECORD_AGAIN} to ask the model again" in message
+
+    # In auto mode the cassette replays the answer, the same detector's and a fresh one's.
+    with pytest.raises(DetectorOutputError):
+        first.detect(corpus_ord)
+    fresh, unasked = _detector(_answer(), cassette_path=path, cassette_mode=Mode.AUTO)
+    with pytest.raises(DetectorOutputError):
+        fresh.detect(corpus_ord)
+    assert (len(scripted.calls), unasked.calls) == (1, [])
+
+    # Following the advice asks the model again, and its answer replaces the cached one.
+    recorder, asked = _detector(_answer(), cassette_path=path, cassette_mode=Mode.RECORD)
+    detection = recorder.detect(corpus_ord)
+    assert len(asked.calls) == 1
+    replayer, _ = _detector(cassette_path=path, cassette_mode=Mode.AUTO, max_live_calls=0)
+    assert replayer.detect(corpus_ord) == detection
+    assert len(_entries(path)) == 1
+
+
+def test_a_cut_off_answer_in_a_cassette_says_to_record_again_under_a_higher_limit(
+    corpus_ord: Trace, tmp_path: Path
+) -> None:
+    path = tmp_path / "detector.cassette.json"
+    detector, _ = _detector(
+        '{"errors": [', stop_reason="max_tokens", cassette_path=path, cassette_mode=Mode.AUTO
+    )
+
+    with pytest.raises(DetectorOutputCutOff) as refused:
+        detector.detect(corpus_ord)
+
+    assert f"then detect the trace again {RECORD_AGAIN}" in str(refused.value)
+    assert f"the cassette {path} holds this answer" in str(refused.value)
+
+
+@pytest.mark.parametrize(
+    "response",
+    [
+        '{"errors": [{"location": "ORD-1001/orderbot", "category": ["' + PREMATURE,
+        _answer(_entry("ORD-1001/orderbot", _finding(PREMATURE, "low", "refunded"))),
+    ],
+    ids=["cut off inside the object", "cut off after a whole object"],
+)
+def test_a_reply_cut_off_at_max_tokens_is_reported_as_cut_off(
+    corpus_ord: Trace, response: str
+) -> None:
+    # A whole object in the answer is no sign the model had finished: it may have gone on.
+    detector, scripted = _detector(response, stop_reason="max_tokens")
+
+    with pytest.raises(DetectorOutputCutOff, match="ORD-1001") as refused:
+        detector.detect(corpus_ord)
+
+    message = str(refused.value)
+    assert isinstance(refused.value, DetectorOutputError)
+    assert "cut off at the model's output limit (stop reason 'max_tokens')" in message
+    assert "detector_bedrock_model(model_id, max_tokens=...)" in message
+    assert len(scripted.calls) == 1
+
+
+def test_a_reply_cut_off_at_max_tokens_does_not_advise_detecting_again_as_it_was(
+    corpus_ord: Trace,
+) -> None:
+    # Asked again under the same limit, the model is cut off the same way.
+    detector, _ = _detector('{"errors": [', stop_reason="max_tokens")
+
+    with pytest.raises(DetectorOutputCutOff) as refused:
+        detector.detect(corpus_ord)
+
+    message = str(refused.value)
+    assert "cannot be read as one JSON object" not in message
+    assert "a model can answer in another shape" not in message
+    assert "Raise the limit" in message
 
 
 def test_a_quoted_response_fragment_is_cut_to_200_characters(corpus_ord: Trace) -> None:
@@ -753,6 +938,10 @@ def _naive_now(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> dict[str, Any
     return {"now": NOW.replace(tzinfo=None)}
 
 
+def _object_in_the_config(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> dict[str, Any]:
+    return {"config": {"model_id": "m-1", "client": object()}}
+
+
 @pytest.mark.parametrize(
     ("configure", "problem"),
     [
@@ -767,6 +956,7 @@ def _naive_now(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> dict[str, Any
         (_no_threshold, "confidence_threshold=None"),
         (_negative_limit, "max_live_calls=-1"),
         (_naive_now, "timezone"),
+        (_object_in_the_config, "cannot be recorded as JSON"),
     ],
     ids=[
         "no model id anywhere",
@@ -780,6 +970,7 @@ def _naive_now(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> dict[str, Any
         "no threshold",
         "a negative live-call limit",
         "a now without a timezone",
+        "a config value that is not JSON",
     ],
 )
 def test_an_unusable_configuration_is_refused_at_construction(
@@ -870,6 +1061,71 @@ def test_one_detector_records_and_replays_every_trace_in_one_cassette(
     assert scripted.calls == []
 
 
+# Replays one detection of ORD-1001 from a cassette in a process of its own, and prints it.
+_REPLAY_IN_A_NEW_PROCESS = """
+import json, sys
+from datetime import datetime
+from _detector_fakes import ScriptedModel
+from _helpers import load_corpus_trace
+from calibrated_agent_evaluation.agentcore.detectors.detect import FailureDetector
+from calibrated_agent_evaluation.execute import Mode
+
+path, config, now = sys.argv[1], json.loads(sys.argv[2]), datetime.fromisoformat(sys.argv[3])
+detector = FailureDetector(
+    ScriptedModel([], config=config), cassette_path=path, cassette_mode=Mode.REPLAY, now=now
+)
+print(detector.detect(load_corpus_trace("ORD-1001")).model_dump_json())
+"""
+
+
+def test_a_recording_replays_in_a_new_process(corpus_ord: Trace, tmp_path: Path) -> None:
+    # The model stamp holds only JSON values, so another process computes the same one.
+    path = tmp_path / "detector.cassette.json"
+    config = {"model_id": "m-1", "temperature": 0.0, "max_tokens": 2048}
+    response = _answer(_entry("ORD-1001/orderbot", _finding(PREMATURE, "low", "refunded")))
+    recorder, _ = _detector(response, config=config, cassette_path=path, cassette_mode=Mode.RECORD)
+    recorded = recorder.detect(corpus_ord)
+
+    replayed = subprocess.run(
+        [sys.executable, "-c", _REPLAY_IN_A_NEW_PROCESS, str(path), json.dumps(config), str(NOW)],
+        cwd=Path(__file__).parent,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+
+    assert replayed.returncode == 0, replayed.stderr
+    assert Detection.model_validate_json(replayed.stdout) == recorded
+
+
+def test_one_cassette_keeps_two_models_detections_of_one_trace(
+    corpus_ord: Trace, tmp_path: Path
+) -> None:
+    path = tmp_path / "detector.cassette.json"
+    answers = {
+        "m-1": _answer(),
+        "m-2": _answer(_entry("ORD-1001/orderbot", _finding(PREMATURE, "low", "refunded"))),
+    }
+    recorded: dict[str, Detection] = {}
+    for model_id, answer in answers.items():
+        recorder, _ = _detector(
+            answer, config={"model_id": model_id}, cassette_path=path, cassette_mode=Mode.RECORD
+        )
+        recorded[model_id] = recorder.detect(corpus_ord)
+
+    assert [entry["model"]["id"] for entry in _entries(path)] == ["m-1", "m-2"]
+    for model_id, detection in recorded.items():
+        replayer, scripted = _detector(
+            config={"model_id": model_id},
+            cassette_path=path,
+            cassette_mode=Mode.REPLAY,
+            max_live_calls=0,
+        )
+        assert replayer.detect(corpus_ord) == detection
+        assert scripted.calls == []
+    assert recorded["m-1"].failures != recorded["m-2"].failures
+
+
 @pytest.mark.parametrize(
     "vendor_default",
     [None, "global.anthropic.claude-sonnet-4-6"],
@@ -928,6 +1184,27 @@ def test_a_detection_identifies_the_trace_and_its_time_source(corpus_ord: Trace)
         == hashlib.sha256(canonical_json(corpus_ord.model_dump(mode="json")).encode()).hexdigest()
     )
     assert recorded.trace_sha256 != from_fixture.trace_sha256
+
+
+# ORD-1002 holds amount_usd 149.0, a whole-number float, which a store can hand back as 149.
+@pytest.mark.parametrize("trace_id", ["ORD-1001", "ORD-1002", "CLM-4471"])
+def test_trace_sha256_is_the_same_for_a_trace_read_from_either_store(
+    either_store: TraceStoreBackend, trace_id: str
+) -> None:
+    original = load_corpus_trace(trace_id)
+    either_store.put_trace(original)
+    store_detector, store_model = _detector(_answer())
+    fixture_detector, fixture_model = _detector(_answer())
+
+    from_store = store_detector.detect(either_store.get_trace(trace_id))
+    from_fixture = fixture_detector.detect(original)
+
+    assert from_store.trace_sha256 == from_fixture.trace_sha256
+    assert from_fixture.trace_sha256 == (
+        hashlib.sha256(canonical_json(original.model_dump(mode="json")).encode()).hexdigest()
+    )
+    # The prompt is what the cassette keys a recording by, so it must not depend on the store.
+    assert store_model.calls == fixture_model.calls
 
 
 def test_the_live_call_limit_reaches_the_caller_through_the_vendor(

@@ -21,6 +21,13 @@ judge file's agent, rendered with its ancestor path from the root
 ``(trace_id, span_id)``: the judged span is the one the verdict is about, which is how
 ``calibrated-agent-evaluation run`` assigns it to an agent.
 
+A target that already holds a verdict for the file's mode from this judge version (its
+``rater_id``) is left out, so a rerun scores, and bills, only what this version has not judged;
+the output, and an AgentCore judge's plan, say how many were left out. With nothing left, the stage
+sends nothing and writes no verdict and no run record. A run that records a cassette
+(``--cassette-mode record``) leaves nothing out: it calls the live model for every target, so the
+cassette holds a reply for each, and its output says how many it judged again.
+
 ``--frame production-representative`` scores only the random sample, so a store that also holds
 a hunted calibration set gets verdicts where ``calibrated-agent-evaluation run`` reads its rate and
 its gate.
@@ -163,6 +170,34 @@ def _judge(args: argparse.Namespace, path: str, held: contextlib.ExitStack) -> S
                 f"{scope_note(args, len(traces))} "
                 "for the span judge to score"
             )
+        # A target that already holds this judge version's verdict for the mode is not scored
+        # again: it would be billed again for a verdict the store has.
+        judged = _already_judged(backend, traces, judge, jf.failure_mode)
+        sent: list[Any] = []
+        rejudge_note: str | None = None
+        if agentcore_run is None:
+            fresh = [t for t in targets if (t.trace_id, t.span_id) not in judged]
+            skipped, unit, left = len(targets) - len(fresh), _unit(targets), len(fresh)
+            if skipped and _recording(args):
+                # Recording calls the live model for every target, so the cassette holds a reply
+                # for each one and a replay of it reproduces the whole run.
+                rejudge_note = _rejudge_note(skipped, unit, judge, jf.failure_mode, args.cassette)
+                skipped, left = 0, len(targets)
+            else:
+                targets = fresh
+        else:
+            # An AgentCore verdict is one per trace, with no span.
+            sent = [t for t in traces if (t.trace_id, None) not in judged]
+            skipped, unit, left = len(traces) - len(sent), "trace", len(sent)
+            kept = {t.trace_id for t in sent}
+            targets = [t for t in targets if t.trace_id in kept]
+        skip_note = _skip_note(skipped, unit, judge, jf.failure_mode) if skipped else None
+        if skip_note is not None and not left:
+            return StageOutcome(
+                stage="judge",
+                exit_code=EXIT_OK,
+                summary=f"Nothing to score: {skip_note}. No verdict was written and nothing sent.",
+            )
         if agentcore_run is None:
             from calibrated_agent_evaluation.judges import run_judge
 
@@ -182,7 +217,7 @@ def _judge(args: argparse.Namespace, path: str, held: contextlib.ExitStack) -> S
             )
             labels, record = list(result.labels), result.record
         else:
-            scored = agentcore_run.judge_traces(traces)
+            scored = agentcore_run.judge_traces(sent, skipped=skip_note)
             if isinstance(scored, StageOutcome):
                 return scored
             labels = _with_rater(scored.labels, judge)
@@ -204,6 +239,8 @@ def _judge(args: argparse.Namespace, path: str, held: contextlib.ExitStack) -> S
         f"wrote {len(verdicts)} verdict(s) for {mode} on {_targets_note(targets, traces, args)}: "
         f"{outcomes['FAIL']} FAIL, {outcomes['PASS']} PASS (run {record.run_id})",
         f"recorded judge run {run_record.run_id} in {records_dir(root, 'judge')}",
+        *([f"skipped {skip_note}"] if skip_note else []),
+        *([rejudge_note] if rejudge_note else []),
         *skip_lines(scan),
         f"these are raw verdicts, not a rate: `calibrated-agent-evaluation run --judge {jf.path}` "
         "corrects them with "
@@ -219,6 +256,10 @@ def _judge(args: argparse.Namespace, path: str, held: contextlib.ExitStack) -> S
         judge_path=str(jf.path),
         root=plain.carried_flags(args)["root"],
     )
+    if skip_note:
+        summary.insert(1, f"Skipped {skip_note}.")
+    if rejudge_note:
+        summary.insert(1, f"{rejudge_note[0].upper()}{rejudge_note[1:]}.")
     summary += plain.skipped(scan)
     return StageOutcome(
         stage="judge", exit_code=EXIT_OK, summary="\n".join(summary), detail="\n".join(lines)
@@ -277,6 +318,58 @@ def _targets_note(targets: list[Any], traces: list[Any], args: argparse.Namespac
         return f"{len(targets)} span(s) of {scope}"
     judged = len({t.trace_id for t in targets})
     return f"{len(targets)} span(s) in {judged} of {scope}"
+
+
+def _already_judged(
+    backend: Any, traces: Sequence[Any], judge: Any, failure_mode: str
+) -> set[tuple[str, str | None]]:
+    """The ``(trace_id, span_id)`` keys that hold a verdict for ``failure_mode`` from ``judge``.
+
+    A verdict names the judge version that made it in its ``rater_id``
+    (``"<judge_id>@<fingerprint>"``), so a verdict from an edited judge, or for another mode, is
+    not one of them.
+    """
+    from calibrated_agent_evaluation.judges import verdict_rater_id
+
+    rater = verdict_rater_id(judge)
+    return {
+        (label.trace_id, label.span_id)
+        for trace in traces
+        for label in backend.get_scores(trace.trace_id)
+        if label.kind == "llm-judge"
+        and label.rater_id == rater
+        and label.failure_mode == failure_mode
+    }
+
+
+def _recording(args: argparse.Namespace) -> bool:
+    """Whether the run records a cassette, which calls the live model for every judge call."""
+    return str(getattr(args, "cassette_mode", None) or "replay") == "record"
+
+
+def _rejudge_note(count: int, unit: str, judge: Any, failure_mode: str, cassette: str) -> str:
+    """How many targets a recording run judges again, though this judge version judged them."""
+    from calibrated_agent_evaluation.judges import verdict_rater_id
+
+    return (
+        f"re-judged {count} {unit}(s) that already hold a {failure_mode} verdict from "
+        f"{verdict_rater_id(judge)}, because the cassette {cassette} is being recorded"
+    )
+
+
+def _unit(targets: Sequence[Any]) -> str:
+    """What a judge's targets are: whole traces, or spans."""
+    return "trace" if all(t.span_id is None for t in targets) else "span"
+
+
+def _skip_note(count: int, unit: str, judge: Any, failure_mode: str) -> str:
+    """How many targets are left out because this judge version has already judged them."""
+    from calibrated_agent_evaluation.judges import verdict_rater_id
+
+    return (
+        f"{count} {unit}(s) that already hold a {failure_mode} verdict from "
+        f"{verdict_rater_id(judge)}"
+    )
 
 
 def _with_rater(labels: Sequence[Label], judge: AgentCoreJudge) -> list[Label]:

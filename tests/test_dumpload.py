@@ -183,7 +183,13 @@ def _traces(draw: st.DrawFn) -> Trace:
     )
 
 
-@settings(max_examples=50, suppress_health_check=[HealthCheck.function_scoped_fixture])
+# Each example writes and reads a SQLite store and a dump on disk, so its time depends on the
+# machine's load; the property is about the round trip, not its speed.
+@settings(
+    max_examples=50,
+    deadline=None,
+    suppress_health_check=[HealthCheck.function_scoped_fixture],
+)
 @given(trace=_traces())
 def test_arbitrary_trace_roundtrips_put_get_and_dump_load(trace: Trace, tmp_path) -> None:
     _reset_registry()

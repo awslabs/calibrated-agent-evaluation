@@ -5,8 +5,9 @@
 
 The public surface: ``Scorer`` (the protocol), concrete scorer classes (ExactMatch, Levenshtein,
 etc.), ``ScorerLane`` (CI_GATE vs EXPLORATION), ``score_traces()`` (batch helper), and the typed
-error family (``ScorerError``, ``ScorerLaneError``). The ``autoevals`` dependency is lazy-imported
-so ``import calibrated_agent_evaluation.scorers`` succeeds without the ``[scorers]`` extra.
+error family (``ScorerError``, its ``ScorerInputError`` subclass, ``ScorerLaneError``). The
+``autoevals`` dependency is lazy-imported so ``import calibrated_agent_evaluation.scorers``
+succeeds without the ``[scorers]`` extra.
 """
 
 from __future__ import annotations
@@ -14,7 +15,11 @@ from __future__ import annotations
 from typing import TYPE_CHECKING
 
 from calibrated_agent_evaluation.scorers.base import Scorer, ScorerLane
-from calibrated_agent_evaluation.scorers.errors import ScorerError, ScorerLaneError
+from calibrated_agent_evaluation.scorers.errors import (
+    ScorerError,
+    ScorerInputError,
+    ScorerLaneError,
+)
 from calibrated_agent_evaluation.scorers.lane import enforce_ci_gate
 
 if TYPE_CHECKING:
@@ -50,6 +55,7 @@ __all__ = [
     "NumericDiffScorer",
     "Scorer",
     "ScorerError",
+    "ScorerInputError",
     "ScorerLane",
     "ScorerLaneError",
     "SqlExecutionScorer",

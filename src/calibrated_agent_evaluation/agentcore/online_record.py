@@ -21,7 +21,7 @@ from collections.abc import Sequence
 from pathlib import Path
 from typing import ClassVar, Literal
 
-from pydantic import ConfigDict, Field
+from pydantic import ConfigDict, Field, field_validator
 
 from calibrated_agent_evaluation._model import CalibratedAgentEvaluationModel
 from calibrated_agent_evaluation._recordstore import RecordStore
@@ -92,6 +92,10 @@ class OnlineEvaluationRecord(CalibratedAgentEvaluationModel):
         filtered: Whether the config scores only sessions its filters admit; its sessions are then
             not a random sample of the agent's traffic. The record type and this field ship
             together, so no stored record of a filtered config predates it.
+        log_group: The runtime's own log group the config was attached to,
+            ``/aws/bedrock-agentcore/runtimes/<runtime id>-<endpoint>``, which ``online read``
+            reads the agent's spans from beside ``aws/spans``. ``None`` on a record written before
+            attach recorded it; its read finds the group from ``runtime_service_name``.
     """
 
     model_config = ConfigDict(frozen=True, extra="forbid", defer_build=True)
@@ -107,6 +111,19 @@ class OnlineEvaluationRecord(CalibratedAgentEvaluationModel):
     session_timeout_minutes: int = Field(ge=1, le=1440)
     created_at: str
     filtered: bool = False
+    log_group: str | None = None
+
+    @field_validator("log_group")
+    @classmethod
+    def _runtime_group(cls, value: str | None) -> str | None:
+        from calibrated_agent_evaluation.agentcore.span_groups import is_runtime_log_group
+
+        if value is not None and not is_runtime_log_group(value):
+            raise ValueError(
+                f"log group {value!r} is not a runtime's own log group "
+                "(/aws/bedrock-agentcore/runtimes/<runtime id>-<endpoint>)"
+            )
+        return value
 
 
 class AgentCoreSessionLog(CalibratedAgentEvaluationModel):

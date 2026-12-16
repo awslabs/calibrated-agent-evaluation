@@ -4,15 +4,19 @@
 """Read-only readiness checks for an AgentCore account: `doctor --agentcore`.
 
 Each check reports pass, fail or unknown with a next step. Unknown means the check couldn't decide
-(denied, throttled, unreachable); it is never reported as pass. Every client the checks use carries
+(denied, throttled, unreachable); it is never reported as pass, and it fails the report unless it
+is informational: it found nothing wrong and needs nothing, as an empty Omni domain listing in an
+account whose Omni reads name no domain. Every client the checks use carries
 a :class:`~calibrated_agent_evaluation.agentcore.guards.ReadOnlyGuard` built from the operations the
 checks declare, so a check can't change the account even by mistake.
 """
 
 from __future__ import annotations
 
+import re
 import socket
 from collections.abc import Callable, Iterator, Sequence
+from dataclasses import dataclass
 from typing import Any, ClassVar, Literal, Protocol
 from urllib.parse import urlparse
 
@@ -74,12 +78,21 @@ class _DoctorModel(CalibratedAgentEvaluationModel):
 
 
 class CheckResult(_DoctorModel):
-    """One check's outcome. ``next_step`` is required unless the check passed."""
+    """One check's outcome. ``next_step`` is required unless the check passed.
+
+    ``finding`` is what a passing check found that the plain report names beside it, such as
+    where an endpoint's spans land; ``observed`` stays the detail ``--explain`` adds.
+    ``informational`` marks an unknown result that found nothing wrong and needs nothing done,
+    such as an empty Omni domain listing in an account whose Omni reads name no domain: it does
+    not fail the report. Only an unknown result can be informational.
+    """
 
     name: str
     status: CheckStatus
     observed: str
     next_step: str | None = Field(default=None, validate_default=True)
+    finding: str | None = None
+    informational: bool = False
 
     @field_validator("next_step")
     @classmethod
@@ -89,14 +102,42 @@ class CheckResult(_DoctorModel):
             raise ValueError(f"check {info.data.get('name')!r} is {status} but gives no next step")
         return value
 
+    @field_validator("informational")
+    @classmethod
+    def _only_an_unknown_is_informational(cls, value: bool, info: ValidationInfo) -> bool:
+        if value and info.data.get("status") != "unknown":
+            raise ValueError(
+                f"check {info.data.get('name')!r} is {info.data.get('status')}, and only an "
+                "unknown result can be informational"
+            )
+        return value
+
 
 class DoctorTarget(_DoctorModel):
-    """The account slice to check, from the CLI flags."""
+    """The account slice to check, from the CLI flags.
+
+    ``runtime_name`` is the runtime's name, its id (``<name>-<10 letters or digits>``) or its
+    ARN, as ``--runtime`` takes any of them. ``endpoint`` is the runtime endpoint whose spans are
+    checked, ``DEFAULT`` unless one is named: each endpoint of a runtime has its own log group.
+    """
 
     region: str
     profile: str | None = None
     runtime_name: str | None = None
     omni_domain: str | None = None
+    endpoint: str = "DEFAULT"
+
+    @field_validator("endpoint")
+    @classmethod
+    def _endpoint_name(cls, value: str) -> str:
+        from calibrated_agent_evaluation.agentcore.runtime import ENDPOINT_NAME
+
+        if re.fullmatch(ENDPOINT_NAME, value) is None:
+            raise ValueError(
+                f"endpoint {value!r} is not an AgentCore endpoint name: a letter, then up to 47 "
+                "letters, digits or underscores (for example DEFAULT)"
+            )
+        return value
 
 
 class DoctorReport(_DoctorModel):
@@ -108,8 +149,17 @@ class DoctorReport(_DoctorModel):
 
     @property
     def ok(self) -> bool:
-        """True only when every check passed."""
-        return all(r.status == "pass" for r in self.results)
+        """True when every check passed, or could not decide and found nothing wrong.
+
+        An unknown check is otherwise a gap (a denied or throttled call, a value not set), so
+        it fails the report as a failed check does; only an ``informational`` one does not.
+        """
+        return all(r.status == "pass" or r.informational for r in self.results)
+
+    @property
+    def informational(self) -> tuple[CheckResult, ...]:
+        """The checks that could not decide and need nothing, in order."""
+        return tuple(r for r in self.results if r.informational)
 
 
 class Check(Protocol):
@@ -129,10 +179,32 @@ def _pages(client: Any, method: str, key: str, **params: Any) -> Iterator[dict[s
         yield from page.get(key, [])
 
 
-def _find_runtime(clients: AwsClients, name: str) -> dict[str, Any] | None:
+def _runtime_arn_parts(value: str) -> tuple[str, str] | None:
+    """``(region, runtime id)`` of a runtime ARN, or ``None`` when ``value`` is not one."""
+    from calibrated_agent_evaluation.agentcore.runtime import AGENT_RUNTIME_ARN
+
+    if re.fullmatch(AGENT_RUNTIME_ARN, value) is None:
+        return None
+    return value.split(":")[3], value.rsplit("/", 1)[-1]
+
+
+def _find_runtime(clients: AwsClients, name_or_id: str) -> dict[str, Any] | None:
+    """The runtime ``--runtime`` names, by its name, its id or its ARN.
+
+    An ARN names one runtime in one region and account, so it is matched whole, and one of
+    another region than the clients' is not looked for (:func:`_no_runtime` names its region).
+    """
+    arn = _runtime_arn_parts(name_or_id)
+    if arn is not None and arn[0] != clients.region:
+        return None
     control = clients.client("bedrock-agentcore-control")
     for runtime in _pages(control, "list_agent_runtimes", "agentRuntimes"):
-        if runtime.get("agentRuntimeName") == name:
+        names = (
+            (runtime.get("agentRuntimeArn"),)
+            if arn is not None
+            else (runtime.get("agentRuntimeName"), runtime.get("agentRuntimeId"))
+        )
+        if name_or_id in names:
             return runtime
     return None
 
@@ -143,13 +215,23 @@ def _no_runtime(check: str, name: str | None, region: str) -> CheckResult:
             name=check,
             status="unknown",
             observed="no runtime named",
-            next_step="pass --runtime NAME to check a deployed AgentCore Runtime",
+            next_step=(
+                "pass --runtime NAME (or its id or ARN) to check a deployed AgentCore Runtime"
+            ),
+        )
+    arn = _runtime_arn_parts(name)
+    if arn is not None and arn[0] != region:
+        return CheckResult(
+            name=check,
+            status="fail",
+            observed=f"runtime {name} is in {arn[0]}, and the check reads {region}",
+            next_step=f"pass --region {arn[0]}, the runtime ARN's region",
         )
     return CheckResult(
         name=check,
         status="fail",
-        observed=f"no runtime named {name!r} in {region}",
-        next_step="check the runtime name and --region",
+        observed=f"no runtime with the name, id or ARN {name!r} in {region}",
+        next_step="check the runtime's name, id or ARN, and --region",
     )
 
 
@@ -325,41 +407,126 @@ class SpanLogGroupCheck:
 
 
 class RuntimeLogGroupCheck:
-    """The named runtime writes to its own log group."""
+    """The ingest reader finds the endpoint's own log group, and where the endpoint's spans land.
+
+    A runtime's spans land in ``aws/spans`` (split telemetry) or in the ``spans`` stream of the
+    endpoint's own log group (unified telemetry); the Logs Insights ingest reads both, finding the
+    endpoint's group from the runtime's service name. So the check passes only when that group
+    exists and is among the groups the ingest's lookup finds (a runtime created again under the
+    same name leaves its old group behind, which the ingest reads too, and which is named), and it
+    says which layout the endpoint writes: a ``spans`` stream in the group means unified.
+    """
 
     name: ClassVar[str] = "runtime_log_group"
     operations: ClassVar[frozenset[Operation]] = frozenset(
-        {("bedrock-agentcore-control", "ListAgentRuntimes"), ("logs", "DescribeLogGroups")}
+        {
+            ("bedrock-agentcore-control", "ListAgentRuntimes"),
+            ("logs", "DescribeLogGroups"),
+            ("logs", "DescribeLogStreams"),
+        }
     )
 
     def run(self, clients: AwsClients, target: DoctorTarget) -> CheckResult:
-        """Resolve the runtime id by name, then look for its log groups."""
+        """Find the runtime, its endpoint's group and the group's ``spans`` stream."""
+        from calibrated_agent_evaluation.agentcore.errors import AgentCoreLogGroupUnresolved
+        from calibrated_agent_evaluation.agentcore.span_groups import (
+            SHARED_SPANS_GROUP,
+            SPANS_STREAM,
+            discover_runtime_log_groups,
+            runtime_log_group,
+        )
+
         runtime = _find_runtime(clients, target.runtime_name) if target.runtime_name else None
         if runtime is None:
             return _no_runtime(self.name, target.runtime_name, target.region)
-        # agentRuntimeId is required in the ListAgentRuntimes response shape.
-        prefix = f"/aws/bedrock-agentcore/runtimes/{runtime['agentRuntimeId']}"
-        groups = [
-            g.get("logGroupName", "")
-            for g in _pages(
-                clients.client("logs"),
-                "describe_log_groups",
-                "logGroups",
-                logGroupNamePrefix=prefix,
+        # agentRuntimeId and agentRuntimeName are required in the ListAgentRuntimes shape.
+        endpoint = target.endpoint
+        group = runtime_log_group(str(runtime["agentRuntimeId"]), endpoint)
+        service = f"{runtime['agentRuntimeName']}.{endpoint}"
+        logs = clients.client("logs")
+        prefix = group.removesuffix(endpoint)
+        groups = sorted(
+            str(g.get("logGroupName", ""))
+            for g in _pages(logs, "describe_log_groups", "logGroups", logGroupNamePrefix=prefix)
+        )
+        if group not in groups:
+            others = [g.removeprefix(prefix) for g in groups if g.startswith(prefix)]
+            ran = f"; the endpoints with a group are {', '.join(others)}" if others else ""
+            return CheckResult(
+                name=self.name,
+                status="fail",
+                observed=f"no log group {group} for endpoint {endpoint}{ran}",
+                next_step=(
+                    f"invoke endpoint {endpoint} once (AgentCore creates its log group on first "
+                    "use), or pass --endpoint with an endpoint of the runtime that has run"
+                ),
             )
-        ]
-        if groups:
-            return CheckResult(name=self.name, status="pass", observed=", ".join(sorted(groups)))
+        try:
+            found = discover_runtime_log_groups(logs, service)
+        except AgentCoreLogGroupUnresolved as exc:
+            return CheckResult(
+                name=self.name,
+                status="fail",
+                observed=str(exc),
+                next_step=f"check that runtime {service} is named by a name AgentCore accepts",
+            )
+        except AgentCoreError as exc:
+            _raise_aws_cause(exc)
+            raise
+        if group not in found:
+            listed = ", ".join(found) or "none"
+            return CheckResult(
+                name=self.name,
+                status="fail",
+                observed=(
+                    f"the ingest's lookup of {service} lists {listed}, not {group}, so it would "
+                    "not read this runtime's group"
+                ),
+                next_step=f"check that --runtime names the runtime whose group is {group}",
+            )
+        # A runtime created again under the same name left its old group behind; the ingest reads
+        # it too, so it is named, not refused.
+        earlier = [g for g in found if g != group]
+        also = (
+            f", and {', '.join(earlier)}, the group of an earlier runtime of this name"
+            if earlier
+            else ""
+        )
+        streams = _pages(
+            logs,
+            "describe_log_streams",
+            "logStreams",
+            logGroupName=group,
+            logStreamNamePrefix=SPANS_STREAM,
+        )
+        if any(s.get("logStreamName") == SPANS_STREAM for s in streams):
+            where = f"the {SPANS_STREAM} stream of {group} (unified telemetry)"
+        else:
+            where = f"{SHARED_SPANS_GROUP} (split telemetry: {group} has no {SPANS_STREAM} stream)"
+        finding = f"endpoint {endpoint}'s spans land in {where}"
+        reads = f"the ingest reads {SHARED_SPANS_GROUP} and {group}{also}"
         return CheckResult(
             name=self.name,
-            status="fail",
-            observed=f"no log group under {prefix}",
-            next_step="invoke the runtime once; AgentCore creates its log groups on first use",
+            status="pass",
+            observed=f"{finding}; {reads}",
+            finding=f"{finding}; {reads}" if earlier else finding,
         )
 
 
+def _raise_aws_cause(exc: AgentCoreError) -> None:
+    """Raise the AWS error under ``exc``, so the check reports it as unknown with its action."""
+    cause = exc.__cause__
+    if isinstance(cause, ClientError | BotoCoreError):
+        raise cause from exc
+
+
 class OmniDomainCheck:
-    """A CloudWatch Omni domain is active."""
+    """A CloudWatch Omni domain is active.
+
+    The Omni reads query the account's default telemetry and name no domain, and an account they
+    work in can list none, so an empty listing is unknown, not a failure. Telling it apart would
+    take a billed query, which the doctor never sends.
+    """
 
     name: ClassVar[str] = "omni_domain"
     operations: ClassVar[frozenset[Operation]] = frozenset({("cloudwatchomni", "ListDomains")})
@@ -367,6 +534,18 @@ class OmniDomainCheck:
     def run(self, clients: AwsClients, target: DoctorTarget) -> CheckResult:
         """Find the named domain (or any domain) across all pages."""
         domains = list(_pages(clients.client("cloudwatchomni"), "list_domains", "items"))
+        if not domains:
+            return CheckResult(
+                name=self.name,
+                status="unknown",
+                observed=f"no Omni domain listed in {target.region}; Omni reads may still work",
+                next_step=(
+                    "no Omni domain listed; Omni reads may still work, since they read the "
+                    "account's default telemetry and name no domain: try a read with --omni (each "
+                    "query is billed)"
+                ),
+                informational=True,
+            )
         wanted = [d for d in domains if target.omni_domain in (None, d.get("name"))]
         active = [d for d in wanted if d.get("status") == "ACTIVE"]
         if active:
@@ -460,11 +639,162 @@ def read_only_guard(checks: Sequence[Check]) -> ReadOnlyGuard:
     return ReadOnlyGuard(allowed_operations(checks))
 
 
+# The services only an AgentCore account answers on. Once the region check finds AgentCore isn't
+# offered, a check calling one of them can only fail to connect, so it is not run. Omni is read
+# here only for AgentCore's traces.
+_AGENTCORE_SERVICES = frozenset(
+    {"bedrock-agentcore", "bedrock-agentcore-control", "cloudwatchomni"}
+)
+
+
 def run_checks(checks: Sequence[Check], clients: AwsClients, target: DoctorTarget) -> DoctorReport:
-    """Confirm the identity, then run every check, isolating each one's AWS failures."""
-    identity = clients.caller_identity()
-    results = tuple(_run_one(check, clients, target) for check in checks)
-    return DoctorReport(target=target, identity=identity, results=results)
+    """Confirm the identity, then run every check, isolating each one's AWS failures.
+
+    When STS in the target region refuses the credentials as an invalid token, as it does in an
+    opt-in region the account has not enabled, and the global STS endpoint accepts them, the
+    region is what is wrong: the region check fails saying so, and no other check runs, since
+    every regional call would be refused the same way. When STS answers that it is deactivated in
+    the region (``RegionDisabledException``), the identity is confirmed through the global
+    endpoint, the region check fails saying STS is turned off there in the account's settings,
+    and the other checks run, since only STS is off. Once the region check finds AgentCore isn't
+    offered in the region, the checks that call an AgentCore service are not run: each is
+    unknown, saying AgentCore isn't offered there.
+
+    Raises:
+        AwsCredentialsMissing: No credentials were found, or both STS endpoints refused them.
+        AgentCoreError: The identity could not be confirmed for another reason, a throttled
+            call included.
+    """
+    identity, region_failure = _identity(clients, target)
+    if region_failure is not None and not region_failure.others_run:
+        return DoctorReport(
+            target=target,
+            identity=identity,
+            results=tuple(
+                region_failure.result
+                if isinstance(c, RegionCheck)
+                else _region_not_enabled(c, target)
+                for c in checks
+            ),
+        )
+    results: list[CheckResult] = []
+    offered = True
+    for check in checks:
+        if not offered and any(service in _AGENTCORE_SERVICES for service, _ in check.operations):
+            results.append(_not_offered(check, target))
+            continue
+        if isinstance(check, RegionCheck) and region_failure is not None:
+            results.append(region_failure.result)
+            continue
+        result = _run_one(check, clients, target)
+        if isinstance(check, RegionCheck) and result.status == "fail":
+            offered = False
+        results.append(result)
+    return DoctorReport(target=target, identity=identity, results=tuple(results))
+
+
+@dataclass(frozen=True)
+class _RegionFailure:
+    """The region check's failure found while confirming the identity, and whether to go on."""
+
+    result: CheckResult
+    others_run: bool
+
+
+# What STS in an opt-in region the account has not enabled answers credentials valid elsewhere.
+_INVALID_TOKEN = frozenset({"InvalidClientTokenId", "UnrecognizedClientException"})
+# What STS answers in a region where the account has turned its regional endpoint off.
+_STS_DEACTIVATED = "RegionDisabledException"
+
+
+def _identity(clients: AwsClients, target: DoctorTarget) -> tuple[str, _RegionFailure | None]:
+    """The caller's ARN, and the region check's failure when STS in the region is the fault.
+
+    STS in a region the account has not enabled refuses credentials that work everywhere else as
+    an invalid token, which reads as no credentials at all. So that answer, and STS's answer that
+    it is deactivated in the region, are asked again of the global endpoint; when it accepts the
+    credentials, the region is what is wrong, and the global identity is the caller's. Any other
+    answer, a throttled call included, is the regional call's own failure and is raised.
+    """
+    from calibrated_agent_evaluation.agentcore.session import GLOBAL_STS_REGION
+
+    try:
+        return clients.caller_identity(), None
+    except AgentCoreError as exc:
+        refusal = exc.__cause__
+        code = (
+            refusal.response.get("Error", {}).get("Code")
+            if isinstance(refusal, ClientError)
+            else None
+        )
+        if code not in _INVALID_TOKEN and code != _STS_DEACTIVATED:
+            raise
+        regional = exc
+    try:
+        identity = clients.caller_identity(region=GLOBAL_STS_REGION)
+    except AgentCoreError:
+        # Refused everywhere: the credentials are what is wrong, as the regional answer said.
+        raise regional from refusal
+    region = target.region
+    if code == _STS_DEACTIVATED:
+        return identity, _RegionFailure(
+            CheckResult(
+                name=RegionCheck.name,
+                status="fail",
+                observed=(
+                    f"STS answered {code} in {region}, and the global STS endpoint confirmed the "
+                    f"caller as {identity}: STS is deactivated for {region} in this account's "
+                    "settings"
+                ),
+                next_step=(
+                    f"STS is deactivated for {region} in this account's settings, so commands "
+                    "that confirm the identity there fail: activate the region's STS endpoint "
+                    "(IAM account settings, Security Token Service), or pass --region another "
+                    "region"
+                ),
+            ),
+            others_run=True,
+        )
+    return identity, _RegionFailure(
+        CheckResult(
+            name=RegionCheck.name,
+            status="fail",
+            observed=(
+                f"STS in {region} refused the credentials ({code}), and the global STS endpoint "
+                f"accepted them as {identity}: {region} is not enabled for this account"
+            ),
+            next_step=(
+                f"{region} isn't enabled for this account: enable it (an opt-in region, in the "
+                "account's AWS Regions settings), or pass --region a region the account has "
+                "enabled"
+            ),
+        ),
+        others_run=False,
+    )
+
+
+def _region_not_enabled(check: Check, target: DoctorTarget) -> CheckResult:
+    return CheckResult(
+        name=check.name,
+        status="unknown",
+        observed=f"not checked: {target.region} isn't enabled for this account",
+        next_step=(
+            f"{target.region} isn't enabled for this account; enable it, or pass --region a "
+            "region the account has enabled"
+        ),
+    )
+
+
+def _not_offered(check: Check, target: DoctorTarget) -> CheckResult:
+    return CheckResult(
+        name=check.name,
+        status="unknown",
+        observed=f"not checked: AgentCore isn't offered in {target.region}",
+        next_step=(
+            f"AgentCore isn't offered in {target.region}; pick a region where it is and pass it "
+            "with --region"
+        ),
+    )
 
 
 def _run_one(check: Check, clients: AwsClients, target: DoctorTarget) -> CheckResult:
