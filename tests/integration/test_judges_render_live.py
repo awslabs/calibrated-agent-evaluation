@@ -3,11 +3,12 @@
 
 """Opt-in live test: a judge reads one prompt for a trace in either world.
 
-Langfuse returns a whole-number float such as ``149.0`` as ``149``. The traces compare equal, but
-the judge prompt used to differ by world, so the committed OrderBot cassette missed on a trace
-read back from Langfuse and a live judge saw different text for the same trace. Here a fresh copy
-of ORD-1002 (whose amounts are ``149.0``) is written to the dev stack, read back, and rendered:
-the prompt, the cassette fingerprint and the replayed verdict match the local read.
+The Langfuse server parses JSON metadata with JavaScript numbers, so a whole-number float such as
+``149.0`` used to come back as ``149``, and the judge prompt differed by world. The store now
+writes its envelopes as prefixed strings the server does not parse. Here a fresh copy of ORD-1002
+(whose amounts are ``149.0``) is written to the dev stack and read back: it keeps ``149.0`` in
+both worlds, and the prompt, the cassette fingerprint and the replayed verdict match the local
+read.
 
 Skipped unless the stack is up: ``just langfuse-up`` then ``just test-integration``.
 """
@@ -125,13 +126,14 @@ def test_a_trace_renders_and_replays_the_same_from_either_world(langfuse, tmp_pa
         lf.put_trace(trace)
         from_langfuse = _read_back(lf, trace)
 
-    # The defect's precondition, so this test cannot pass vacuously: the worlds disagree on type.
+    # The trace holds a whole-number float, so this test cannot pass vacuously, and the real
+    # server now returns it as written in both worlds.
     lf_lookup = from_langfuse.spans[0].tool_calls[0].result
     local_lookup = from_local.spans[0].tool_calls[0].result
     assert isinstance(local_lookup, dict)
     assert isinstance(lf_lookup, dict)
     assert repr(local_lookup["amount_usd"]) == "149.0"
-    assert repr(lf_lookup["amount_usd"]) == "149"
+    assert repr(lf_lookup["amount_usd"]) == "149.0"
 
     assert render_trace(from_langfuse) == render_trace(from_local)
     span = from_langfuse.spans[0]

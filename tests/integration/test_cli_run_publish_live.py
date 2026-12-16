@@ -29,7 +29,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 from calibrated_agent_evaluation.cli import main
 from calibrated_agent_evaluation.cli.dispatch import EXIT_OK
 from calibrated_agent_evaluation.cli.records import load_records_of
-from cli_store_helpers import owned_trace, seed_traces
+from cli_store_helpers import admit_default_judge, owned_trace, seed_traces
 
 pytestmark = pytest.mark.integration
 
@@ -66,6 +66,8 @@ def test_published_drift_scores_are_readable_in_langfuse(tmp_path, monkeypatch, 
     baseline, now = tmp_path / "baseline", tmp_path / "now"
     seed_traces(baseline, [owned_trace(f"B{i}", chars=80 + i % 20) for i in range(60)])
     seed_traces(now, [owned_trace(f"T{i}", chars=300 + i % 20) for i in range(60)], n_fail=2)
+    # `run` gates judge verdicts only from an admitted judge; this test's subject is publishing.
+    admit_default_judge(now)
 
     argv = ["--root", str(now), "run", "--n-resamples", "199", "--publish", "langfuse"]
     argv += ["--drift-baseline", str(baseline), "--drift-feature", "input-chars"]

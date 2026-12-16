@@ -9,7 +9,9 @@ budget. It needs the runtime variables the runtime executor's live test reads, a
 naming the unset ones, without them:
 
 - ``CALIBRATED_AGENT_EVALUATION_AGENTCORE_RUNTIME_ARN``: a runtime that accepts AWS IAM (SigV4)
-  calls; its ``DEFAULT`` endpoint is invoked twice, two billed calls.
+  calls; its endpoint is invoked twice, two billed calls.
+- ``CALIBRATED_AGENT_EVALUATION_AGENTCORE_ENDPOINT``: that endpoint (``DEFAULT`` when unset), the
+  one the live-test role is scoped to.
 - ``CALIBRATED_AGENT_EVALUATION_AGENTCORE_PAYLOAD_FORMAT``: the named payload format the runtime
   reads.
 - ``CALIBRATED_AGENT_EVALUATION_AGENTCORE_QUESTION``: the conversation's opening message.
@@ -34,7 +36,8 @@ pytestmark = [pytest.mark.integration, pytest.mark.agentcore]
 RUNTIME_ARN = "CALIBRATED_AGENT_EVALUATION_AGENTCORE_RUNTIME_ARN"
 PAYLOAD_FORMAT = "CALIBRATED_AGENT_EVALUATION_AGENTCORE_PAYLOAD_FORMAT"
 QUESTION = "CALIBRATED_AGENT_EVALUATION_AGENTCORE_QUESTION"
-_QUALIFIER = "DEFAULT"
+ENDPOINT = "CALIBRATED_AGENT_EVALUATION_AGENTCORE_ENDPOINT"
+_QUALIFIER = os.environ.get(ENDPOINT, "").strip() or "DEFAULT"
 _FOLLOW_UP = "Thanks. Can you explain that answer more simply, in one sentence?"
 _JUDGE_FILE = (
     Path(__file__).resolve().parents[3] / "fixtures" / "judge-files" / "agentcore-goal-success.json"

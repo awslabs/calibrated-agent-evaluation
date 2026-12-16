@@ -94,7 +94,11 @@ def test_calibrated_agent_evaluation_ingest_from_langfuse_reads_a_trace_written_
     ):
         monkeypatch.setenv(name, os.environ.get(name, default))
     code = main(["ingest", "--from-langfuse", project_id])
-    out = capsys.readouterr().out
+    # The pull reads the whole shared dev project, so another test's trace there can be refused;
+    # the command then exits 1 and prints its report on stderr. This trace's line is in one of the
+    # two either way.
+    captured = capsys.readouterr()
+    out = captured.out + captured.err
 
     line = next((ln for ln in out.splitlines() if f"langfuse:{trace_id}" in ln), None)
     assert line is not None, out
